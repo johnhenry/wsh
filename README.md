@@ -2086,6 +2086,18 @@ all gateway and endpoint data (`GatewayData`: TCP, unix sockets, named endpoints
 (#155; the JS client's `sealSession: true` and the CLI's `--sealed` seal it against a JS host that offers it). Pin the host key, require channel binding, use `wss://` to a relay you trust, or seal the session. It can drop, delay or
 cut a connection, and it sees who dials which id and how much they send.
 
+*A relay on your own computer (#343).* `wsh pipe-relay` runs this same relay in the Rust CLI, for a page and a `wsh` on one
+machine: `wsh pipe-relay --origin https://app.example` listens on `ws://127.0.0.1:7690` (`--listen PORT`, `HOST:PORT` or
+`[V6]:PORT`), the page dials `ws://127.0.0.1:7690/r/<id>?role=host` (an `https:` page may dial plain `ws://` to loopback;
+Chromium may ask the person once, under Local Network Access), and `wsh --via ws://127.0.0.1:7690/r/<id> ...` reaches it.
+It speaks the protocol of `createPipeRelay` (paths, `&paired=1`, binary frames only, the `PIPE_CLOSE_REASONS` texts and
+the same defaults; test/rust/wsh-cli-pipe-relay.test.mjs checks the refusals against both relays) and is narrower in two ways:
+it listens on a loopback address only, and since any web page in any browser on the machine can open a WebSocket to
+loopback, a request with an `Origin` header is refused (HTTP 403) unless that origin was named with `--origin`
+(repeatable). A command-line client sends no `Origin` and is let through: as everywhere, the rendezvous id is the capability,
+and the host still authenticates the operator. `--rendezvous-timeout-secs` (default 120) and `--quiet` are the only other
+options; the other limits are `createPipeRelay`'s defaults.
+
 *CLI side (#145).* `wsh --via wss://relay/r/<id> user@host [command...]` dials the operator side
 (`pipeUrl(relay, id)`; the URL must end in `/r/<22-128 base64url characters>`, may sit under a base path, and must not
 be the `?role=host` URL). `user@host` stays the identity: the host key is recorded in `~/.wsh/known_hosts` under

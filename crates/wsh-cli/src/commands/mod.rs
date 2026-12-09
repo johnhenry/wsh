@@ -14,6 +14,7 @@ pub mod keys;
 pub mod ls;
 pub mod mcp;
 pub mod objects;
+pub mod pipe_relay;
 pub mod relay;
 pub(crate) mod reverse_gateway;
 pub mod reverse_host;

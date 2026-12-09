@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Rust CLI: `wsh pipe-relay`, a pipe relay on loopback (#343; Rust CLI)
+
+- `wsh pipe-relay [--listen 127.0.0.1:7690] [--origin https://app.example ...]` runs the pipe relay of
+  `@johnhenry/wsh/pipe-relay` in the CLI, so a browser page that hosts wsh and a `wsh --via` on the same computer meet
+  with no Node process and no server elsewhere.
+- Same wire protocol, defaults and close texts as `createPipeRelay`; a malformed id or role is HTTP 404, as with its `listen()`.
+- Loopback only (anything else is refused at start, exit 2). A request carrying an `Origin` header is refused with HTTP 403
+  unless `--origin` names it; command-line clients send none.
+- Tests: Rust unit tests in `pipe_relay.rs`; `test/rust/wsh-cli-pipe-relay.test.mjs` (the JS host and the built `wsh`, plain
+  and `--sealed` to a host that requires sealing with the command checked absent from the wire; the paired signal; origins;
+  binding; and the refusals and close texts checked against both the Rust and the JS relay).
+
 ## 0.64.0 / Rust `rust-v0.28.0`
 
 ### Rust: an `f64` field accepts an integer item, so a JS peer's `cpu: 1` is no longer refused (#335; Rust)
