@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## Rust `rust-v0.29.0` (npm unchanged at 0.64.0)
+
 ### Rust CLI: `wsh pipe-relay`, a pipe relay on loopback (#343; Rust CLI)
 
 - `wsh pipe-relay [--listen 127.0.0.1:7690] [--origin https://app.example ...]` runs the pipe relay of
