@@ -373,6 +373,24 @@ enum Command {
         relay_host: Option<String>,
     },
 
+    /// Run a pipe relay on loopback (#343): a browser page that hosts wsh dials
+    /// `ws://127.0.0.1:PORT/r/<id>?role=host`, and `wsh --via ws://127.0.0.1:PORT/r/<id> ...` reaches it.
+    /// Copies bytes only (no keys, nothing parsed or run). Web pages must be named with --origin.
+    PipeRelay {
+        /// PORT, HOST:PORT or [V6]:PORT on a loopback address (default 127.0.0.1:7690)
+        #[arg(long, default_value = "127.0.0.1:7690")]
+        listen: String,
+        /// A web origin allowed to dial (`https://app.example`); repeatable. Requests with no Origin header (CLIs) are always allowed
+        #[arg(long = "origin")]
+        origins: Vec<String>,
+        /// How long a half waits for its partner, in seconds
+        #[arg(long, default_value_t = 120)]
+        rendezvous_timeout_secs: u64,
+        /// Do not log pairings and closes
+        #[arg(long)]
+        quiet: bool,
+    },
+
     /// Run self-checks for common relay/bootstrap failures
     Check {
         #[command(subcommand)]
@@ -906,6 +924,38 @@ async fn main() {
                 transport.as_deref(),
             )
             .await
+        }
+        Some(Command::PipeRelay {
+            listen,
+            origins,
+            rendezvous_timeout_secs,
+            quiet,
+        }) => {
+            let built = (|| -> anyhow::Result<commands::pipe_relay::PipeRelayOptions> {
+                let listen = commands::pipe_relay::parse_listen(&listen)?;
+                let origins = origins
+                    .iter()
+                    .map(|o| commands::pipe_relay::normalize_origin(o))
+                    .collect::<anyhow::Result<Vec<_>>>()?;
+                let mut limits = commands::pipe_relay::Limits::default();
+                if rendezvous_timeout_secs == 0 {
+                    anyhow::bail!("--rendezvous-timeout-secs must be at least 1");
+                }
+                limits.rendezvous_timeout = std::time::Duration::from_secs(rendezvous_timeout_secs);
+                Ok(commands::pipe_relay::PipeRelayOptions {
+                    listen,
+                    origins,
+                    limits,
+                    quiet,
+                })
+            })();
+            match built {
+                Ok(opts) => commands::pipe_relay::run(opts).await,
+                Err(e) => {
+                    eprintln!("wsh pipe-relay: {e:#}");
+                    std::process::exit(2);
+                }
+            }
         }
         Some(Command::Check { command }) => match command {
             CheckCommand::Relay { relay_host, json } => {

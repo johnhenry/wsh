@@ -21,6 +21,9 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 clap = { version = "4", features = ["derive"] }
+# `wsh pipe-relay` (#343): already in the graph through wsh-client.
+futures-util = "0.3"
+tokio-tungstenite = "0.24"
 crossterm = "0.28"
 dialoguer = "0.11"
 dirs = "6"
