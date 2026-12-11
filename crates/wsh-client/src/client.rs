@@ -388,13 +388,43 @@ pub struct GatewayHandle {
 }
 
 impl GatewayHandle {
+    /// What the host offers: its `ServerHello.features`, or, bridged to a host behind a relay (wsh #350), what that host
+    /// stated in its `ReverseAccept` (the relay's `ServerHello` describes the relay).
     async fn features(&self) -> Vec<String> {
-        self.features.lock().await.clone()
+        match self.hub.bridge() {
+            Some(bridge) => bridge.features,
+            None => self.features.lock().await.clone(),
+        }
     }
 
-    /// Does the host offer `feature` (as listed in its `ServerHello`)?
+    /// Does the host offer `feature` (as listed in its `ServerHello`, or, bridged, in its `ReverseAccept`)?
     pub async fn has_feature(&self, feature: &str) -> bool {
-        self.features.lock().await.iter().any(|f| f == feature)
+        self.features().await.iter().any(|f| f == feature)
+    }
+
+    /// Is this a bridge to a host behind a relay (wsh #350)?
+    pub fn bridged(&self) -> bool {
+        self.hub.bridge().is_some()
+    }
+
+    /// A gateway request may go out: the host offers `feature`, and, bridged, the bridge carries the gateway's requests
+    /// (`relay-gateway` from the relay and the host, wsh #289) and the request is one a relay carries (TCP, UDP, names,
+    /// TCP listening: no unix sockets, no named endpoints). Otherwise a sentence, and nothing is sent.
+    async fn may_send(&self, feature: &str, what: &str, crosses_a_relay: bool) -> WshResult<()> {
+        if let Some(bridge) = self.hub.bridge() {
+            if !crosses_a_relay {
+                return Err(WshError::Other(format!(
+                    "{what} is not carried over a relay bridge (only TCP connections, UDP, names and TCP listening are) -- nothing was sent"
+                )));
+            }
+            if !bridge.carries_gateway {
+                return Err(WshError::Other(format!(
+                    "the host behind this relay does not offer {what} over the bridge (the relay and the host must both state \"{}\": the host's owner turns its gateway on with --relay-gateway-allow) -- nothing was sent",
+                    wsh_core::RELAY_GATEWAY_FEATURE
+                )));
+            }
+        }
+        crate::gateway::require_feature(&self.features().await, feature, what)
     }
 
     /// Offer folders to the host (`wsh --share`, #159): sends the `ShareOffer` and answers the
@@ -416,11 +446,8 @@ impl GatewayHandle {
         host: &str,
         port: u16,
     ) -> WshResult<crate::gateway::GatewayStream> {
-        crate::gateway::require_feature(
-            &self.features().await,
-            crate::gateway::GATEWAY_FEATURE,
-            "TCP forwarding",
-        )?;
+        self.may_send(crate::gateway::GATEWAY_FEATURE, "TCP forwarding", true)
+            .await?;
         let host = host.to_string();
         self.hub
             .open(move |id| crate::gateway::open_tcp_msg(id, &host, port))
@@ -430,11 +457,12 @@ impl GatewayHandle {
     /// Connect to a unix-domain socket on the HOST's file system (OpenSSH streamlocal). Needs the
     /// host's `gateway-unix` feature and a path its policy lists.
     pub async fn open_unix(&self, path: &str) -> WshResult<crate::gateway::GatewayStream> {
-        crate::gateway::require_feature(
-            &self.features().await,
+        self.may_send(
             crate::gateway::GATEWAY_UNIX_FEATURE,
             "unix-socket forwarding",
-        )?;
+            false,
+        )
+        .await?;
         let path = path.to_string();
         self.hub
             .open(move |id| crate::gateway::open_unix_msg(id, &path))
@@ -449,11 +477,12 @@ impl GatewayHandle {
                 "{name:?} is not a valid endpoint name (letters, digits, \".\", \"_\", \"-\"; at most 64)"
             )));
         }
-        crate::gateway::require_feature(
-            &self.features().await,
+        self.may_send(
             crate::gateway::GATEWAY_ENDPOINTS_FEATURE,
             "named endpoints",
-        )?;
+            false,
+        )
+        .await?;
         let name = name.to_string();
         self.hub
             .open(move |id| crate::gateway::open_endpoint_msg(id, &name))
@@ -468,11 +497,12 @@ impl GatewayHandle {
         path: &str,
         replace: bool,
     ) -> WshResult<crate::gateway::GatewayListener> {
-        crate::gateway::require_feature(
-            &self.features().await,
+        self.may_send(
             crate::gateway::GATEWAY_UNIX_FEATURE,
             "unix-socket listening",
-        )?;
+            false,
+        )
+        .await?;
         let path = path.to_string();
         self.hub
             .listen(move |id| crate::gateway::listen_unix_msg(id, &path, replace))
@@ -486,11 +516,8 @@ impl GatewayHandle {
         port: u16,
         bind_addr: &str,
     ) -> WshResult<crate::gateway::GatewayListener> {
-        crate::gateway::require_feature(
-            &self.features().await,
-            crate::gateway::GATEWAY_FEATURE,
-            "TCP listening",
-        )?;
+        self.may_send(crate::gateway::GATEWAY_FEATURE, "TCP listening", true)
+            .await?;
         let bind_addr = bind_addr.to_string();
         self.hub
             .listen(move |id| crate::gateway::listen_tcp_msg(id, port, &bind_addr))
@@ -848,6 +875,10 @@ impl WshClient {
         reject_rx: oneshot::Receiver<Envelope>,
         challenge_rx: &mut oneshot::Receiver<Envelope>,
     ) -> WshResult<ReverseOutcome> {
+        let stated_lossless = request.features.as_ref().is_some_and(|f| {
+            f.iter()
+                .any(|f| f == wsh_core::gateway_credit::GATEWAY_LOSSLESS_FEATURE)
+        });
         self.send_control_message(Envelope {
             msg_type: MsgType::ReverseConnect,
             payload: Payload::ReverseConnect(request),
@@ -919,6 +950,7 @@ impl WshClient {
             self.trust_relay_peer(peer).await;
         }
         let Some(seal) = opts.sealed else {
+            self.enter_bridge(accept, stated_lossless, false).await;
             return Ok(ReverseOutcome {
                 response,
                 peer_proven: verified,
@@ -962,11 +994,41 @@ impl WshClient {
             v.session_id.clone(),
             crate::e2e_frame::RoleTag::Initiator,
         ));
+        self.enter_bridge(accept, stated_lossless, true).await;
         Ok(ReverseOutcome {
             response,
             peer_proven: verified,
             sealed: true,
         })
+    }
+
+    /// The peer accepted: from now on this connection is a bridge to it (wsh #350). Its gateway follows what the HOST stated
+    /// in its `ReverseAccept`, not the relay's `ServerHello`: the gateway's requests cross only when the relay and the host both
+    /// state `relay-gateway` (#289), which implies `gateway-credit` (the host meters every bridged connection); `released`
+    /// (#286) is used only when this side stated `gateway-lossless-close` in its `ReverseConnect` and the host acknowledged
+    /// it (`gateway-lossless-close-ack`). On a sealed bridge the statement would have to be signed (#318), which this client
+    /// does not do, so there it is off.
+    async fn enter_bridge(
+        &self,
+        accept: &ReverseAcceptPayload,
+        stated_lossless: bool,
+        sealed: bool,
+    ) {
+        let features = accept.features.clone().unwrap_or_default();
+        let host_states = |f: &str| features.iter().any(|g| g == f);
+        let carries_gateway = self.has_feature(wsh_core::RELAY_GATEWAY_FEATURE).await
+            && host_states(wsh_core::RELAY_GATEWAY_FEATURE);
+        self.gateway.set_credit(carries_gateway);
+        self.gateway.set_lossless(
+            carries_gateway
+                && stated_lossless
+                && !sealed
+                && host_states(wsh_core::gateway_credit::GATEWAY_LOSSLESS_ACK_FEATURE),
+        );
+        self.gateway.set_bridge(crate::gateway::Bridge {
+            features,
+            carries_gateway,
+        });
     }
 
     /// Seal this whole connection end to end (wsh #155): a `KeyExchange` for the connection's
@@ -2705,7 +2767,8 @@ impl WshClient {
                         // which hears them only if its owner turned its gateway on): nobody else is sent one by an honest relay.
                         Ok(inner)
                             if is_relay_forwardable(inner.msg_type)
-                                || (relay_message_tx.is_some()
+                                || ((relay_message_tx.is_some()
+                                    || gateway.carries_relay_gateway())
                                     && is_relay_gateway_forwardable(inner.msg_type)) =>
                         {
                             // A sealed bridge (#117, #145): `from_fingerprint` is whatever the relay stamped, so
@@ -2742,9 +2805,12 @@ impl WshClient {
                                     return;
                                 }
                             }
-                            // A request of the gateway has no handler in this client: it goes to the host's own.
+                            // A request of the gateway has no handler in this client: it goes to the host's own. An operator
+                            // bridged to a host that serves its gateway over the relay (wsh #350) hears the host's ANSWERS
+                            // (`ListenOk`, `InboundOpen`, `DnsResult`, ...): its own gateway hub takes them, below.
                             if is_relay_gateway_forwardable(inner.msg_type)
                                 && !is_relay_forwardable(inner.msg_type)
+                                && !gateway.carries_relay_gateway()
                             {
                                 if let Some(tx) = relay_message_tx {
                                     if let Err(err) = tx.send(inner).await {
@@ -3175,6 +3241,88 @@ mod tests {
     };
 
     use super::{known_host_label, SessionOpts, Waiter, WshClient};
+
+    /// Bridged (wsh #350): the gateway follows the HOST's ReverseAccept, and refuses -- sending nothing -- what the bridge
+    /// does not carry.
+    #[tokio::test]
+    async fn a_bridged_gateway_follows_the_host_and_refuses_what_the_bridge_does_not_carry() {
+        let (out, mut sent) = mpsc::channel(8);
+        let hub = Arc::new(crate::gateway::GatewayHub::new(out));
+        // The relay's ServerHello offers everything; the bridge is what counts.
+        let relay_features = vec![
+            "gateway".to_string(),
+            "gateway-unix".to_string(),
+            wsh_core::RELAY_GATEWAY_FEATURE.to_string(),
+        ];
+        let handle = super::GatewayHandle {
+            hub: hub.clone(),
+            features: Arc::new(Mutex::new(relay_features)),
+        };
+        assert!(!handle.bridged());
+
+        // A host that did not turn its gateway on (no relay-gateway in its accept).
+        hub.set_bridge(crate::gateway::Bridge {
+            features: vec!["exec".into()],
+            carries_gateway: false,
+        });
+        assert!(handle.bridged());
+        assert!(
+            !handle.has_feature("gateway").await,
+            "the relay's features are not the host's"
+        );
+        let e = handle
+            .open_tcp("127.0.0.1", 80)
+            .await
+            .err()
+            .expect("refused")
+            .to_string();
+        assert!(
+            e.contains("relay-gateway") && e.contains("nothing was sent"),
+            "{e}"
+        );
+        let e = handle
+            .listen_tcp(9000, "")
+            .await
+            .err()
+            .expect("refused")
+            .to_string();
+        assert!(e.contains("relay-gateway"), "{e}");
+
+        // A host that serves its gateway over the relay: still no unix sockets or endpoints across a bridge.
+        hub.set_bridge(crate::gateway::Bridge {
+            features: vec![
+                "gateway".into(),
+                "gateway-unix".into(),
+                "gateway-endpoints".into(),
+                wsh_core::RELAY_GATEWAY_FEATURE.into(),
+            ],
+            carries_gateway: true,
+        });
+        assert!(hub.carries_relay_gateway());
+        for e in [
+            handle
+                .open_unix("/var/run/docker.sock")
+                .await
+                .err()
+                .expect("refused")
+                .to_string(),
+            handle
+                .open_endpoint("docker")
+                .await
+                .err()
+                .expect("refused")
+                .to_string(),
+            handle
+                .listen_unix("/tmp/x.sock", false)
+                .await
+                .err()
+                .expect("refused")
+                .to_string(),
+        ] {
+            assert!(e.contains("not carried over a relay bridge"), "{e}");
+        }
+        assert!(sent.try_recv().is_err(), "nothing was sent");
+    }
     use crate::e2e::{ALGORITHM_HYBRID, ALGORITHM_X25519};
     use crate::session::ControlAction;
     use crate::session::WshSession;

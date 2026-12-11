@@ -72,7 +72,8 @@ struct Cli {
     #[arg(long = "via", global = true, value_name = "URL")]
     via: Option<String>,
 
-    /// Forward a local port or unix socket to somewhere the HOST can reach, as `ssh -L` does:
+    /// Forward a local port or unix socket to somewhere the HOST can reach, as `ssh -L` does (with
+    /// `reverse-connect`, the host behind the relay, TCP targets only):
     /// `[bind_addr:]port:host:hostport`, `/local.sock:/remote.sock`, `[bind_addr:]port:/remote.sock`,
     /// `/local.sock:host:hostport`; end any of them with `endpoint=NAME` to reach a named endpoint
     /// of a host that has no file system (an in-page host). Repeatable. Local TCP binds loopback
@@ -763,10 +764,13 @@ async fn main() {
         || !cli.remote_forwards.is_empty()
         || cli.no_command
         || cli.replace_socket;
+    // `wsh reverse-connect` too (wsh #350): there the forwards ride the bridge to the host behind the relay, and start once it
+    // accepted (only TCP targets and TCP ports: what a reverse host serves an operator behind a relay, #289).
     if wants_forwarding {
-        let allowed = matches!(&cli.command, None | Some(Command::Connect { .. }));
+        let bridged = matches!(&cli.command, Some(Command::ReverseConnect { .. }));
+        let allowed = bridged || matches!(&cli.command, None | Some(Command::Connect { .. }));
         if !allowed {
-            eprintln!("wsh: -L, -R, -N and --replace-socket apply to `wsh [user@]host [command...]` and `wsh connect` only");
+            eprintln!("wsh: -L, -R, -N and --replace-socket apply to `wsh [user@]host [command...]`, `wsh connect` and `wsh reverse-connect` only");
             std::process::exit(2);
         }
         let config = match commands::forward::ForwardConfig::parse(
@@ -784,9 +788,23 @@ async fn main() {
             eprintln!("wsh: -N has nothing to do without -L, -R or --share");
             std::process::exit(2);
         }
-        if cli.no_command && (!matches!(&cli.command, None) || cli.args.len() != 1) {
-            eprintln!("wsh: -N takes just the host: wsh -N -L ... [user@]host");
+        if cli.no_command && !bridged && (!matches!(&cli.command, None) || cli.args.len() != 1) {
+            eprintln!("wsh: -N takes just the host: wsh -N -L ... [user@]host (or wsh reverse-connect -N -L ... PEER RELAY)");
             std::process::exit(2);
+        }
+        if cli.no_command && bridged && config.is_empty() {
+            eprintln!("wsh: -N has nothing to do without -L or -R");
+            std::process::exit(2);
+        }
+        if bridged {
+            if let Err(e) = commands::forward::check_bridgeable(&config) {
+                eprintln!("wsh: {e}");
+                std::process::exit(2);
+            }
+            commands::forward::set_over_a_bridge();
+            if cli.no_command {
+                commands::forward::mark_forward_only();
+            }
         }
         commands::forward::set(config);
     }
@@ -922,6 +940,7 @@ async fn main() {
                 port,
                 &identity,
                 transport.as_deref(),
+                cli.no_command,
             )
             .await
         }

@@ -1591,6 +1591,7 @@ export class WshClient {
     let response = null;
     let challenge = null;
     let offerLossless = false;
+    let offerListenEnd = false;
     let signLossless = false;
     try {
       // A released peer (rust-v0.6 to v0.8) drops the connection on a ReverseConnect with a field it does not know, so the
@@ -1626,6 +1627,9 @@ export class WshClient {
         // the statement is made as before, unsigned, and what follows is best-effort.
         signLossless = offerLossless && offerProof && !!sealOpts && lossCaps.includes(GATEWAY_LOSSLESS_SIGNED_FEATURE);
       }
+      // #350: ask to be told when the host ends one of this operator's listeners (`gateway-listen-end`, #346), as a direct client does in its Hello.
+      // Same condition as above: a relay that carries the gateway, and a peer whose record lists `gateway` (one that can decode the field).
+      if (this.#serverFeatures.includes(RELAY_GATEWAY_FEATURE)) offerListenEnd = (await capsOfPeer()).includes('gateway');
 
       const ownFingerprint = this.#signer ? await computeFingerprint(this.#signer.publicKeyRaw) : null;
       // Register before sending: the answer can follow the request closely.
@@ -1637,7 +1641,7 @@ export class WshClient {
       first.catch(() => {});
       const connectMsg = reverseConnectMsg({ targetFingerprint, username: '', fromFingerprint: '' });
       // only a relay that lists it may be sent the field (proof); `gateway-lossless-close` only to a host whose record lists `gateway` (see above)
-      if (offerProof || offerLossless) connectMsg.features = [...(offerProof ? [OPERATOR_PROOF_FEATURE] : []), ...(offerLossless ? [GATEWAY_LOSSLESS_FEATURE] : [])];
+      if (offerProof || offerLossless || offerListenEnd) connectMsg.features = [...(offerProof ? [OPERATOR_PROOF_FEATURE] : []), ...(offerLossless ? [GATEWAY_LOSSLESS_FEATURE] : []), ...(offerListenEnd ? [GATEWAY_LISTEN_END_FEATURE] : [])];
       // fromFingerprint is ignored by the server -- it overwrites it with
       // this connection's own authenticated fingerprint before forwarding.
       await plainSend(connectMsg);

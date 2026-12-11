@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+### `wsh reverse-connect` forwards: `-L`, `-R` and `-N` through a relay bridge (#350; npm and Rust)
+
+- **Rust CLI.** `wsh reverse-connect PEER RELAY` takes `-L`, `-R`, `-N` and `--replace-socket`, as `wsh [user@]host` and `wsh connect` do.
+  The forwards start once the host behind the relay has accepted the bridge, and ride the gateway that host serves over the relay
+  (`relay-gateway`, #289: `wsh --relay-gateway-allow ... reverse`, or `createReverseHost({ gateway })`); `--sealed` works with them. Only
+  TCP targets and TCP ports: a target or a listen on the host's unix socket, or a named endpoint, is refused before connecting (exit 2), as
+  is `--share`. A relay that does not state `relay-gateway` is refused before the `ReverseConnect` is sent; a host that does not state it
+  in its `ReverseAccept`, after the accept, with nothing forwarded (exit 1, saying which). With `-N` the session ends as it does on a
+  direct connection: Ctrl-C, the host's end (exit 3), a lost connection, or nothing left after the host ended every `-R` (exit 3).
+- **`wsh-client`: a bridge follows the host.** After `reverse_connect` accepts, `GatewayHandle` reads the host's `ReverseAccept.features`
+  (the relay's `ServerHello` describes the relay): its requests go out only when the relay and the host both state `relay-gateway`, which
+  turns credit on for the bridge; unix sockets and named endpoints are refused over a bridge; `GatewayHandle::bridged()` says which. The
+  host's answers (`ListenOk`, `InboundOpen`, `DnsResult`, ...) arriving inside a `RelayForward` reach the operator's gateway (they used
+  to be handed to the relay-message channel, where an operator does not read). `released` (#286) is used on an unsealed bridge when the
+  operator stated `gateway-lossless-close` and the host acknowledged it; not on a sealed one (it would have to be signed, #318).
+- **A host ending a `-R` is reported over a bridge (#346).** The operator states `gateway-listen-end` in `ReverseConnect.features` (the
+  Rust CLI and, from this release, the JS client's `reverseConnect()`, to a peer whose record lists `gateway`); the JS relay passes it to
+  such a peer, as it passes `gateway-lossless-close`; the JS host gives it to the bridged operator's gateway session, so its
+  `end(reason)` reaches the operator (`wsh` prints `the host stopped listening on port P: REASON`). The Rust host does not end listeners
+  on its own, so it has nothing to report.
+
 ## 0.65.0 / Rust `rust-v0.30.0`
 
 ### An embedder that serves `wsh -R` over its own network: end one listener, no `allow` for listen-only, `who`, and a deliberate end (#346, #347, #348, #349; npm and Rust)

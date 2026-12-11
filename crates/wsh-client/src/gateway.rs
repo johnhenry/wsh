@@ -902,6 +902,19 @@ pub(crate) struct GatewayHub {
     /// The reason of a `Shutdown` the host sent (wsh #349): kept here, with the rest of what one
     /// connection's dispatch loop knows about its end, so `WshClient::shutdown_reason` can read it.
     shutdown_reason: Mutex<Option<String>>,
+    /// Bridged to a reverse host through a relay (`reverse_connect`, wsh #350): what the host stated in its `ReverseAccept`.
+    /// `None` on a direct connection, where the `ServerHello` describes the host.
+    bridge: Mutex<Option<Bridge>>,
+}
+
+/// What the host behind a relay bridge stated (wsh #350).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Bridge {
+    /// `ReverseAccept.features` (empty when the host stated none).
+    pub(crate) features: Vec<String>,
+    /// The relay AND the host stated `relay-gateway` (wsh #289): the gateway's requests cross this bridge and are answered by
+    /// the host. Otherwise a request would be answered by the relay's own gateway, or by nobody, so none is sent.
+    pub(crate) carries_gateway: bool,
 }
 
 impl Default for GatewayHub {
@@ -921,8 +934,28 @@ impl GatewayHub {
             state: Mutex::new(HubState::default()),
             shares: crate::share::ShareHub::new(out.clone()),
             shutdown_reason: Mutex::new(None),
+            bridge: Mutex::new(None),
             out,
         }
+    }
+
+    /// The connection is now a bridge to the host behind the relay (wsh #350).
+    pub(crate) fn set_bridge(&self, bridge: Bridge) {
+        *self.bridge.lock().expect("hub") = Some(bridge);
+    }
+
+    /// The bridge this connection is, if it is one.
+    pub(crate) fn bridge(&self) -> Option<Bridge> {
+        self.bridge.lock().expect("hub").clone()
+    }
+
+    /// Do the gateway's messages cross this connection's bridge (wsh #350)? False on a direct connection.
+    pub(crate) fn carries_relay_gateway(&self) -> bool {
+        self.bridge
+            .lock()
+            .expect("hub")
+            .as_ref()
+            .is_some_and(|b| b.carries_gateway)
     }
 
     /// The host said it is ending the connection, and why (wsh #349).
