@@ -448,6 +448,7 @@ pub async fn run_connect(
     port: u16,
     identity: &str,
     transport: Option<&str>,
+    forward_only: bool,
 ) -> Result<()> {
     let parsed_target = parse_reverse_connect_target(target_selector);
     let effective_relay = match (relay_host, parsed_target.relay_host) {
@@ -509,14 +510,29 @@ pub async fn run_connect(
     } else {
         None
     };
+    // Forwarding over the bridge (wsh #350): the relay must carry the gateway's requests (`relay-gateway`, #289); the host says
+    // whether it serves them in its ReverseAccept. Refused here, before anything is sent, when the relay cannot.
+    let forwards = crate::commands::forward::configured();
+    let relay_carries_gateway = client.has_feature(wsh_core::RELAY_GATEWAY_FEATURE).await;
+    if forwards && !relay_carries_gateway {
+        anyhow::bail!(
+            "this relay does not carry forwarding over a bridge (it does not state \"{}\") -- nothing was sent",
+            wsh_core::RELAY_GATEWAY_FEATURE
+        );
+    }
     let connect_request = ReverseConnectPayload {
         target_fingerprint: target_fingerprint.to_string(),
         username: username.clone(),
         // Ignored by the server -- it overwrites this with the
         // authenticated fingerprint of this connection before forwarding.
         from_fingerprint: String::new(),
-        features: offer_proof
-            .then(|| vec![wsh_core::operator_proof::OPERATOR_PROOF_FEATURE.to_string()]),
+        features: reverse_connect_features(
+            offer_proof,
+            forwards && relay_carries_gateway,
+            &target_peer.capabilities,
+            !crate::commands::common::identity_policy().no_lossless_close,
+            crate::commands::common::identity_policy().sealed,
+        ),
     };
 
     println!(
@@ -565,6 +581,21 @@ pub async fn run_connect(
         }
     );
 
+    // -L / -R (wsh #350): through the bridge, now that the host accepted it.
+    crate::commands::forward::start_bridged(&client).await?;
+    if forward_only {
+        save_last_reverse_peer(&LastReversePeer {
+            relay_host: effective_relay.to_string(),
+            port,
+            identity: identity.to_string(),
+            fingerprint: target_peer.fingerprint.clone(),
+            username: target_peer.username.clone(),
+        })?;
+        crate::commands::forward::run_bridged_forward_only(&client).await;
+        let _ = client.disconnect().await;
+        return Ok(());
+    }
+
     let (cols, rows) = term::get_terminal_size();
     let session = client
         .open_session(SessionOpts {
@@ -602,6 +633,30 @@ pub async fn run_connect(
     Ok(())
 }
 
+/// `ReverseConnect.features`: `operator-proof` when it is offered; with forwards to set up over a relay that carries the gateway
+/// (wsh #350), `gateway-listen-end` (#346: be told when the host ends a `-R`) and, unless `--no-lossless-close` or a sealed bridge
+/// (where it would have to be signed, #318), `gateway-lossless-close` (#286). The gateway's statements go only to a peer whose
+/// registered record lists `gateway`: a released peer that cannot read them drops the connection on a field it does not know.
+fn reverse_connect_features(
+    offer_proof: bool,
+    forwards_over_gateway: bool,
+    peer_capabilities: &[String],
+    lossless_close: bool,
+    sealed: bool,
+) -> Option<Vec<String>> {
+    let mut features = Vec::new();
+    if offer_proof {
+        features.push(wsh_core::operator_proof::OPERATOR_PROOF_FEATURE.to_string());
+    }
+    if forwards_over_gateway && peer_capabilities.iter().any(|c| c == "gateway") {
+        features.push(wsh_core::gateway_credit::GATEWAY_LISTEN_END_FEATURE.to_string());
+        if lossless_close && !sealed {
+            features.push(wsh_core::gateway_credit::GATEWAY_LOSSLESS_FEATURE.to_string());
+        }
+    }
+    (!features.is_empty()).then_some(features)
+}
+
 pub async fn fetch_peers(client: &wsh_client::WshClient) -> Result<ReversePeersPayload> {
     let list_msg = Envelope {
         msg_type: MsgType::ReverseList,
@@ -622,12 +677,46 @@ pub async fn fetch_peers(client: &wsh_client::WshClient) -> Result<ReversePeersP
 
 #[cfg(test)]
 mod tests {
+    use super::reverse_connect_features;
     use super::{
         filter_peers, parse_reverse_connect_response, parse_reverse_connect_target,
         peer_session_features, resolve_peer_selector, resolve_saved_last_peer,
         reverse_accept_summary, reverse_options, LastReversePeer, PeerQueryOptions,
     };
     use wsh_core::messages::{Payload, PeerInfo, ReverseAcceptPayload, ReverseRejectPayload};
+
+    #[test]
+    fn reverse_connect_features_state_the_gateway_only_to_a_peer_that_lists_it() {
+        let gw = vec!["exec".to_string(), "gateway".to_string()];
+        let plain = vec!["exec".to_string()];
+        let f = |proof, fw, caps: &[String], lossless, sealed| {
+            reverse_connect_features(proof, fw, caps, lossless, sealed)
+        };
+        // nothing to say: no field (a released peer cannot decode one)
+        assert_eq!(f(false, false, &gw, true, false), None);
+        assert_eq!(f(false, true, &plain, true, false), None);
+        assert_eq!(
+            f(true, false, &gw, true, false),
+            Some(vec!["operator-proof".into()])
+        );
+        // forwards over a relay that carries the gateway, to a peer that lists `gateway`
+        assert_eq!(
+            f(false, true, &gw, true, false),
+            Some(vec![
+                "gateway-listen-end".into(),
+                "gateway-lossless-close".into()
+            ])
+        );
+        // --no-lossless-close, and a sealed bridge (where the statement would have to be signed): listen-end only
+        assert_eq!(
+            f(false, true, &gw, false, false),
+            Some(vec!["gateway-listen-end".into()])
+        );
+        assert_eq!(
+            f(true, true, &gw, true, true),
+            Some(vec!["operator-proof".into(), "gateway-listen-end".into()])
+        );
+    }
 
     #[test]
     fn reverse_accept_summary_includes_backend_and_capabilities() {

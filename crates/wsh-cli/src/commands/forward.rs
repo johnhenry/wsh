@@ -47,6 +47,71 @@ static REMOTES_LEFT: AtomicUsize = AtomicUsize::new(0);
 
 /// `-N`: the process only forwards, so it ends when nothing is left to forward.
 static FORWARD_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// `wsh reverse-connect` (wsh #350): the forwards belong to the host BEHIND the relay, so they start once it accepted the bridge
+/// ([`start_bridged`]), not when the connection to the relay is made.
+static OVER_A_BRIDGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The forwards will ride a relay bridge (`wsh reverse-connect`): [`start_configured`] leaves them to [`start_bridged`].
+pub fn set_over_a_bridge() {
+    OVER_A_BRIDGE.store(true, Ordering::SeqCst);
+}
+
+/// Are there forwards to start (`-L` or `-R`)?
+pub fn configured() -> bool {
+    CONFIG.get().is_some_and(|c| !c.is_empty())
+}
+
+/// The forwards' targets that a relay bridge cannot carry (wsh #350): a reverse host serves TCP connections and TCP
+/// listening to an operator behind a relay (#289), not unix sockets or named endpoints on ITS side. `Err` says which.
+pub fn check_bridgeable(config: &ForwardConfig) -> Result<(), String> {
+    for l in &config.locals {
+        match &l.target {
+            Target::Tcp { .. } => {}
+            Target::Unix(p) => {
+                return Err(format!(
+                    "-L to the host's unix socket {p} is not carried over a relay bridge (only TCP targets are)"
+                ))
+            }
+            Target::Endpoint(n) => {
+                return Err(format!(
+                    "-L to the host's named endpoint {n} is not carried over a relay bridge (only TCP targets are)"
+                ))
+            }
+        }
+    }
+    for r in &config.remotes {
+        if let RemoteListen::Unix(p) = &r.listen {
+            return Err(format!(
+                "-R on the host's unix socket {p} is not carried over a relay bridge (only TCP ports are)"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `wsh reverse-connect` with `-L` / `-R` (wsh #350): the host behind the relay accepted, so start them now, through the bridge.
+/// Refused, having sent nothing, when the bridge does not carry the gateway's requests.
+pub async fn start_bridged(client: &WshClient) -> Result<()> {
+    if !configured() {
+        return Ok(());
+    }
+    let handle = client.gateway();
+    if !handle.has_feature(wsh_core::RELAY_GATEWAY_FEATURE).await
+        || !client.has_feature(wsh_core::RELAY_GATEWAY_FEATURE).await
+    {
+        anyhow::bail!(
+            "{} does not carry forwarding over the bridge (it does not state \"{}\"; the host's owner turns it on with \
+             --relay-gateway-allow) -- nothing was forwarded",
+            if client.has_feature(wsh_core::RELAY_GATEWAY_FEATURE).await {
+                "the host behind this relay"
+            } else {
+                "this relay"
+            },
+            wsh_core::RELAY_GATEWAY_FEATURE
+        );
+    }
+    start_now(client).await
+}
 
 /// Woken when `-N` has nothing left to forward: the host ended every `-R` and there is no `-L`
 /// and no `--share` (wsh #346).
@@ -496,6 +561,13 @@ pub fn bind_local_unix(path: &str, replace: bool) -> Result<tokio::net::UnixList
 /// Start every configured forward on `client`. Any that cannot be set up is an error: a
 /// forward that silently does not exist is worse than none.
 pub async fn start_configured(client: &WshClient) -> Result<()> {
+    if OVER_A_BRIDGE.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    start_now(client).await
+}
+
+async fn start_now(client: &WshClient) -> Result<()> {
     let Some(cfg) = CONFIG.get() else {
         return Ok(());
     };
@@ -818,6 +890,18 @@ pub fn exit_for_lost_connection(client: &WshClient) -> ! {
     }
 }
 
+/// `wsh reverse-connect -N` (wsh #350): forward only, over the bridge, until Ctrl-C, the loss of the connection, the host's
+/// end, or nothing left to forward.
+/// Call [`mark_forward_only`] before the forwards start.
+pub async fn run_bridged_forward_only(client: &WshClient) {
+    wait_for_exit(client).await;
+}
+
+/// `-N`: there is nothing but the forwards, so when the host ends the last `-R` and there is no `-L`, the session ends.
+pub fn mark_forward_only() {
+    FORWARD_ONLY.store(true, Ordering::SeqCst);
+}
+
 /// Wait for Ctrl-C, SIGTERM, SIGHUP, the loss of the connection, or (`-N`) nothing left to forward.
 async fn wait_for_exit(client: &WshClient) {
     #[cfg(unix)]
@@ -876,6 +960,32 @@ async fn wait_for_exit(client: &WshClient) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_relay_bridge_carries_tcp_targets_and_tcp_ports_only() {
+        let cfg = |l: &[&str], r: &[&str]| {
+            ForwardConfig::parse(
+                &l.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                &r.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                false,
+            )
+            .unwrap()
+        };
+        assert!(check_bridgeable(&cfg(
+            &["8080:127.0.0.1:80", "/tmp/l.sock:db.internal:5432"],
+            &["9000:127.0.0.1:22"]
+        ))
+        .is_ok());
+        let unix = check_bridgeable(&cfg(&["8080:/var/run/docker.sock"], &[])).unwrap_err();
+        assert!(unix.contains("unix socket /var/run/docker.sock"), "{unix}");
+        let endpoint = check_bridgeable(&cfg(&["8080:endpoint=docker"], &[])).unwrap_err();
+        assert!(endpoint.contains("named endpoint docker"), "{endpoint}");
+        let remote = check_bridgeable(&cfg(&[], &["/tmp/r.sock:127.0.0.1:22"])).unwrap_err();
+        assert!(
+            remote.contains("-R on the host's unix socket /tmp/r.sock"),
+            "{remote}"
+        );
+    }
 
     fn local(spec: &str) -> Local {
         parse_local(spec).unwrap_or_else(|e| panic!("{spec}: {e}"))
