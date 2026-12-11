@@ -6,6 +6,8 @@
 //  - #347: a network with only `listenTcp` dials nothing, so `allow` may be left out; it stays required as soon as the network can reach out.
 //  - #348: every network method is told `who` asked, the shape named endpoints get.
 //  - #349: `host.close(reason)` tells each logged-in client why (a `Shutdown`) before the connection goes, sealed or not.
+//  - A connection the network hands over before the listener is announced (right after `listenTcp` resolves) is held and announced after the ListenOk,
+//    not dropped; bounded by `maxConnectionsPerListener`; one that cannot be used is released WITH a reason.
 import { describe, it, afterEach, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { createMemoryHost } from '@johnhenry/wsh/memory';
@@ -224,6 +226,91 @@ describe('an embedder serving reverse listeners over its own network', () => {
       await h.close();
       await until(() => client.state !== 'authenticated', 'the client to close');
       assert.equal(client.shutdownReason, null);
+    });
+  });
+
+  describe('a connection the network delivers before the listener is announced', () => {
+    // A network whose listener takes a connection at once: `listenTcp` resolves, and the first connection follows a microtask later (before wsh has
+    // sent the ListenOk). `early` connections are delivered that way; each returns the far end.
+    function eagerNetwork({ early = 1, port = 41002, endEarly = null } = {}) {
+      const far = [];
+      const calls = { close: 0 };
+      const network = {
+        async listenTcp({ onConnection, end }) {
+          if (endEarly !== null) queueMicrotask(() => end(endEarly));
+          queueMicrotask(() => {
+            for (let i = 0; i < early; i++) {
+              const toHost = new TransformStream(); const fromHost = new TransformStream();
+              onConnection({ readable: toHost.readable, writable: fromHost.writable }, { peerAddr: '10.0.0.9', peerPort: 5000 + i });
+              far.push({ writable: toHost.writable, readable: fromHost.readable });
+            }
+          });
+          return { port, close() { calls.close++; } };
+        },
+      };
+      return { network, far, calls };
+    }
+    const echo = (d) => { void d.readable.pipeTo(d.writable).catch(() => {}); };
+    async function roundTrip(f, text) {
+      const w = f.writable.getWriter(); await w.write(enc.encode(text)); await w.close();
+      return dec.decode(await within(readAll(f.readable), 3000, `the echo of ${text}`));
+    }
+
+    for (const sealed of [false, true]) {
+      it(`is held and announced after the ListenOk, not dropped${sealed ? ' (sealed session)' : ''}`, async () => {
+        const { network, far } = eagerNetwork();
+        const hostKey = sealed ? await crypto.subtle.generateKey({ name: 'Ed25519' }, false, ['sign', 'verify']) : undefined;
+        const h = createMemoryHost({ auth: { authorizedKeys: [raw] }, gateway: { network, reverse: true }, ...(sealed ? { hostKey, sealSession: 'require', dataStreams: false } : {}) });
+        hosts.push(h);
+        const client = h.createClient(); clients.push(client);
+        await client.connect(h.url, { username: 'alice', keyPair, transport: 'ws', ...(sealed ? { trustOnFirstUse: true } : {}) });
+        if (sealed) assert.equal(client.sessionSealed, true);
+        await client.listenTcp(2375, { onConnection: echo });
+        assert.equal(far.length, 1);
+        assert.equal(await roundTrip(far[0], 'first request'), 'first request');
+      });
+    }
+
+    it('the ListenOk is sent before the InboundOpen of a held connection', async () => {
+      const { network } = eagerNetwork({ early: 2 });
+      const sent = [];
+      const session = createGatewaySession(normalizeGateway({ network, reverse: true }), (m) => { sent.push(m); }, () => {}, { who: () => ({ username: 'alice', fingerprint: fp }) });
+      await session.handle({ type: MSG.LISTEN_REQUEST, listener_id: 3, port: 2375 });
+      await until(() => sent.filter((m) => m.type === MSG.INBOUND_OPEN).length === 2, 'both InboundOpen');
+      assert.deepEqual(sent.map((m) => m.type), [MSG.LISTEN_OK, MSG.INBOUND_OPEN, MSG.INBOUND_OPEN]);
+      assert.deepEqual(sent.slice(1).map((m) => [m.listener_id, m.peer_port]), [[3, 5000], [3, 5001]]);
+      session.close();
+    });
+
+    it('holds at most maxConnectionsPerListener; one more is released with a reason', async () => {
+      const { network, far } = eagerNetwork({ early: 3 });
+      const sent = [];
+      const session = createGatewaySession(normalizeGateway({ network, reverse: { maxConnectionsPerListener: 2 } }), (m) => { sent.push(m); }, () => {}, { who: () => ({ username: 'alice', fingerprint: fp }) });
+      await session.handle({ type: MSG.LISTEN_REQUEST, listener_id: 4, port: 2375 });
+      await until(() => sent.filter((m) => m.type === MSG.INBOUND_OPEN).length === 2, 'two InboundOpen');
+      await assert.rejects(far[2].readable.getReader().read(), (e) => e instanceof Error && /limit of 2 connections/.test(e.message));
+      session.close();
+    });
+
+    it('a listen that fails releases what it held, with the reason', async () => {
+      const { network, far } = eagerNetwork({ endEarly: 'not today' });
+      const sent = [];
+      const session = createGatewaySession(normalizeGateway({ network, reverse: true }), (m) => { sent.push(m); }, () => {}, { who: () => ({ username: 'alice', fingerprint: fp }) });
+      await session.handle({ type: MSG.LISTEN_REQUEST, listener_id: 5, port: 2375 });
+      assert.deepEqual(sent.map((m) => m.type), [MSG.LISTEN_FAIL]);
+      await assert.rejects(far[0].readable.getReader().read(), (e) => e instanceof Error && /not today/.test(e.message));
+      session.close();
+    });
+
+    it('a connection the client refuses ends with a reason, not with nothing', async () => {
+      const { network, far } = eagerNetwork();
+      const sent = [];
+      const session = createGatewaySession(normalizeGateway({ network, reverse: true }), (m) => { sent.push(m); }, () => {}, { who: () => ({ username: 'alice', fingerprint: fp }) });
+      await session.handle({ type: MSG.LISTEN_REQUEST, listener_id: 6, port: 2375 });
+      const open = await until(() => sent.find((m) => m.type === MSG.INBOUND_OPEN), 'the InboundOpen');
+      await session.handle({ type: MSG.INBOUND_REJECT, channel_id: open.channel_id, reason: 'listener closed' });
+      await assert.rejects(far[0].readable.getReader().read(), (e) => e instanceof Error && /refused the connection: listener closed/.test(e.message));
+      session.close();
     });
   });
 });

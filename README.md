@@ -725,7 +725,10 @@ const host = createMemoryHost({
   the connection then. A request is bounded by `connectTimeoutMs` (a lookup, a connect, a `listenTcp`, and the handle's `close()`), so a
   network that never settles cannot hold the client's message loop or a listener slot; what it hands over after that (a connection, a
   listener that binds late) is released, not kept. A session that ends while the network is still working tells it at once, even with
-  messages still queued. A connection the network delivers after the listener was closed is released and never announced; what the
+  messages still queued. A connection the network delivers as soon as `listenTcp` has resolved, before wsh has told the caller the listener
+  exists, is held (at most `maxConnectionsPerListener`, and only until the listen is answered) and announced right after the `ListenOk`; one
+  the listen then fails for is released with that reason. A connection the network delivers after the listener was closed is released and
+  never announced (a connection wsh releases or the caller refuses ends with an `Error` saying why, not with nothing); what the
   network says about a peer in an inbound connection is bounded (an IP literal and a port, else empty and 0), and a listen whose reported
   port is not 1-65535 fails. A network whose stream ends is a half-close towards the caller, exactly as an origin's FIN is; one that errors
   or aborts a stream is noticed even while nothing reads it. The bytes handed to your writable are a copy; the streams a malformed
