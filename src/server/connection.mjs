@@ -25,7 +25,7 @@ import {
   generateNonce, verifyChallenge, fingerprint, importPublicKeyRaw,
 } from '../auth.mjs';
 import { FILE_CHUNK_BYTES, MAX_ATTACHMENTS } from './constants.mjs';
-import { MCP_CALL_ID_FEATURE, MCP_CANCEL_FEATURE, RELAY_GATEWAY_FEATURE, SESSION_SEAL_FEATURE, SESSION_SEAL_REQUIRED_FEATURE, TARGETS_FEATURE } from '../features.mjs';
+import { MCP_CALL_ID_FEATURE, MCP_CANCEL_FEATURE, RELAY_GATEWAY_FEATURE, SESSION_SEAL_FEATURE, SESSION_SEAL_REQUIRED_FEATURE, TARGETS_FEATURE, SHUTDOWN_REASON_FEATURE } from '../features.mjs';
 import { TARGET_NAME_RE } from '../host-backends.mjs';
 import { RpcChannel, RPC_FEATURE, RPC_VIRTUAL_FEATURE, RPC_MAX_MESSAGE_PREFIX, rpcProtocolFeature } from '../rpc.mjs';
 import { RpcCreditLink, rpcChannelOfCredit, rpcCreditId } from '../rpc-virtual.mjs';
@@ -689,6 +689,8 @@ export function createConnectionFactory(cfg) {
         state.username = user;
         state.method = method;
         gateway?.setPeerFeatures(m.features);
+        // #349: told why when the embedder ends the session (a `Shutdown`), only if it said it takes that as the host's decision.
+        state.peerShutdownReason = Array.isArray(m.features) && m.features.includes(SHUTDOWN_REASON_FEATURE);
         const features = hostFeatures(sealMode === cfg.sealSession ? cfg : { ...cfg, sealSession: sealMode }, { dataStreams });
         // UDP over datagrams only where this transport has them and the gateway serves (and allows) UDP.
         if (datagrams && gatewayDatagrams(cfg.gateway)) features.push(GATEWAY_DATAGRAM_FEATURE);
@@ -1604,8 +1606,9 @@ export function createConnectionFactory(cfg) {
       bindStream: bindDataStream,
       close() { shutdownAfterQueue('transport closed'); },
       /**
-       * #349: the EMBEDDER ends this connection on purpose. A logged-in client is told why (a `Shutdown` with `reason`, best effort and bounded like every
-       * final message), after the messages already queued; then the connection closes as `close()` does. Resolves once the notice went (or could not).
+       * #349: the EMBEDDER ends this connection on purpose. A logged-in client that stated `shutdown-reason` is told why (a `Shutdown` with `reason`, best
+       * effort and bounded like every final message), after the messages already queued; then the connection closes as `close()` does. A client that did
+       * not state it (a released JS client disconnected on a `Shutdown` without calling its `onClose`) is closed as before. Resolves once that is done.
        */
       end(reason) {
         if (state.closed) return Promise.resolve();
@@ -1615,7 +1618,7 @@ export function createConnectionFactory(cfg) {
         const queued = Promise.race([chain.catch(() => {}), new Promise((r) => { timer = setTimeout(r, FINAL_MESSAGE_DRAIN_MS); })]).finally(() => clearTimeout(timer));
         const done = queued.then(async () => {
           if (state.closed) return;
-          if (state.authed) await boundedFinal(send(shutdownMsg({ reason: why })));
+          if (state.authed && state.peerShutdownReason) await boundedFinal(send(shutdownMsg({ reason: why })));
           shutdown(`ended by the host: ${why}`);
         });
         chain = done.catch(() => {});

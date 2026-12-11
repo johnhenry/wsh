@@ -12,7 +12,7 @@ import { createMemoryHost } from '@johnhenry/wsh/memory';
 import { createReverseHost } from '@johnhenry/wsh/reverse';
 import { createWshServer } from '@johnhenry/wsh/server';
 import { normalizeGateway, createGatewaySession } from '@johnhenry/wsh/gateway';
-import { generateKeyPair, exportPublicKeyRaw, fingerprint, MSG, GATEWAY_LISTEN_END_FEATURE } from '@johnhenry/wsh';
+import { generateKeyPair, exportPublicKeyRaw, fingerprint, MSG, GATEWAY_LISTEN_END_FEATURE, SHUTDOWN_REASON_FEATURE, WshClient, WebSocketTransport } from '@johnhenry/wsh';
 import { createVirtualNetwork, echoService, readAll } from './helpers/virtual-network.mjs';
 
 const enc = new TextEncoder();
@@ -186,13 +186,36 @@ describe('an embedder serving reverse listeners over its own network', () => {
         if (sealed) assert.equal(client.sessionSealed, true);
         const warn = console.warn; console.warn = () => {};
         try {
-          const closed = new Promise((r) => { const t = setInterval(() => { if (client.state !== 'authenticated') { clearInterval(t); r(); } }, 5); });
+          // onClose is called, as for any close the peer made, and says it was the host's Shutdown (it was never called after one before)
+          const closed = new Promise((r) => { client.onClose = r; });
           await h.close('the person at the page clicked Disconnect');
-          await within(closed, 3000, 'the client to close');
+          const info = await within(closed, 3000, 'onClose');
+          assert.deepEqual({ ...info }, { source: 'shutdown', code: null, reason: 'the person at the page clicked Disconnect', wasClean: true });
+          assert.deepEqual({ ...client.closeInfo }, { ...info });
         } finally { console.warn = warn; }
         assert.equal(client.shutdownReason, 'the person at the page clicked Disconnect');
+        assert.equal(client.state, 'closed');
       });
     }
+
+    it('a client that does not state shutdown-reason (a released one) is not sent the Shutdown: it is closed as before, onClose called', async () => {
+      const h = createMemoryHost({ auth: { authorizedKeys: [raw] } });
+      hosts.push(h);
+      // A released client's Hello: everything this one states but `shutdown-reason`.
+      class OlderHello extends WebSocketTransport {
+        sendControl(msg) {
+          if (msg?.type === MSG.HELLO) msg = { ...msg, features: msg.features.filter((f) => f !== SHUTDOWN_REASON_FEATURE) };
+          return super.sendControl(msg);
+        }
+      }
+      const client = new WshClient({ transportFactories: { ws: () => new OlderHello({ WebSocket: h.WebSocket }) } }); clients.push(client);
+      await client.connect(h.url, { username: 'alice', keyPair, transport: 'ws' });
+      const closed = new Promise((r) => { client.onClose = r; });
+      await h.close('the person at the page clicked Disconnect');
+      const info = await within(closed, 3000, 'onClose');
+      assert.notEqual(info.source, 'shutdown');
+      assert.equal(client.shutdownReason, null, 'no Shutdown was sent to it');
+    });
 
     it('close() without a reason closes at once and sends nothing (as before)', async () => {
       const h = createMemoryHost({ auth: { authorizedKeys: [raw] } });

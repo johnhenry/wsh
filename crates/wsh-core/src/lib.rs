@@ -42,6 +42,10 @@ pub const RELAY_MULTI_OPERATOR_FEATURE: &str = "relay-multi-operator";
 /// gateway on for operators behind the relay. Implies `gateway-credit` on every connection opened that way (wsh #289).
 pub const RELAY_GATEWAY_FEATURE: &str = "relay-gateway";
 
+/// `Hello.features` of a client that treats a host's `Shutdown` as the host ending the session on purpose and reports its reason as such
+/// (wsh #349). A host whose embedder ends a session with a reason sends that `Shutdown` only to a client that stated it.
+pub const SHUTDOWN_REASON_FEATURE: &str = "shutdown-reason";
+
 // Re-export commonly used items at crate root.
 pub use codec::{
     cbor_decode, cbor_decode_with, cbor_encode, decode_envelope, decode_envelope_with,

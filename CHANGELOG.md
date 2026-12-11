@@ -18,11 +18,17 @@
 - **The network is told who asked (#348).** `connectTcp`, `resolve`, `openUdp` and `listenTcp` receive `who`: `{ username, fingerprint }` of
   the authenticated caller, the shape named endpoints already get (a fresh frozen object per call). Additive.
 - **A deliberate end is not a lost connection (#349).** `createMemoryHost().close(reason)`, the `accept()` / `bindSocket` handle's
-  `close(reason)` and the page host's close send the existing `Shutdown { reason }` (bounded) before closing; `close()` without a reason is
-  unchanged. JS client: `client.shutdownReason`. Rust: `WshClient::shutdown_reason()`, no `ERROR control recv error` line after a
+  `close(reason)` and the page host's close send the existing `Shutdown { reason }` (bounded) before closing, to a client that states the new
+  feature `shutdown-reason` in `Hello.features` (the JS client and `wsh` now do; a released JS client disconnected on a `Shutdown` without
+  calling `onClose`, so it is closed as before instead). `close()` without a reason is unchanged. JS client: `client.shutdownReason`, and a
+  host's `Shutdown` now ends the connection as a peer's close does: `onClose` is called with `closeInfo` `{ source: 'shutdown', code: null,
+  reason, wasClean: true }` (it used to disconnect without calling `onClose`; `SHUTDOWN_REASON_FEATURE` is exported). Rust: `WshClient::shutdown_reason()`, no `ERROR control recv error` line after a
   `Shutdown`; `wsh -N` and `wsh connect` say `wsh: the host ended the session: REASON` and exit with the new status **3** (1 stays "an error or
   a lost connection", 2 "usage"); `wsh user@host command` keeps 255 for a command with no exit status and prints the reason.
 - **Not in this change:** `wsh reverse-connect` with `-L` / `-R` / `-N` (#350, design in the issue).
+- Golden CBOR vectors: `ListenClose/full` now carries `reason`; the released sides were not re-recorded, so the vector names the field
+  (`added_since_release`) and the released bytes are compared with `released_shape`, the current message without it (`scripts/cbor-vectors.mjs`,
+  `test/cbor-vectors.test.mjs`, `cbor_canon` / `cbor_strict` tests).
 - Tests: `test/reverse-listener-gaps.test.mjs`; Rust unit tests in `wsh-client` (`gateway/tests.rs`) and `wsh-cli` (`forward.rs`); end to end
   with the built CLI through `wsh pipe-relay` to a sealed memory host, and against the released `rust-v0.29.0` CLI (see COMPATIBILITY.md).
 

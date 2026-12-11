@@ -303,6 +303,8 @@ export const TARGETS_FEATURE: 'targets';
  * `ReverseAccept.features`. Implies `gateway-credit`.
  */
 export const RELAY_GATEWAY_FEATURE: 'relay-gateway';
+/** #349: a client that treats a host's `Shutdown` as the host ending the session on purpose (stated in `Hello.features`). */
+export const SHUTDOWN_REASON_FEATURE: 'shutdown-reason';
 
 // ── Typed (object-mode) RPC channels -- wsh #85 ────────────────────────
 
@@ -2461,11 +2463,11 @@ export const GATEWAY_CREDIT_WINDOW: 262144;
 /**
  * Why a connection closed (#240), as `WshClient.onClose` is given it and `WshClient.closeInfo` keeps it. `source`: `'websocket'` (the socket's
  * close code and reason, such as a pipe relay's limit text), `'qmux'` (the peer's CONNECTION_CLOSE frame and its error code),
- * `'webtransport'` (the session's close code and reason, or the error text when it failed), or `'transport'` (a custom transport that did not
- * say; `code` is `null`). `reason` is at most 256 characters. `wasClean`: the peer ended it with a close handshake.
+ * `'webtransport'` (the session's close code and reason, or the error text when it failed), `'shutdown'` (the host sent a `Shutdown` with its
+ * reason, #349; `code` is `null`), or `'transport'` (a custom transport that did not say; `code` is `null`). `reason` is at most 256 characters. `wasClean`: the peer ended it with a close handshake.
  */
 export interface WshCloseInfo {
-  readonly source: 'websocket' | 'qmux' | 'webtransport' | 'transport' | (string & {});
+  readonly source: 'websocket' | 'qmux' | 'webtransport' | 'shutdown' | 'transport' | (string & {});
   readonly code: number | null;
   readonly reason: string;
   readonly wasClean: boolean;

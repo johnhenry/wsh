@@ -8,7 +8,7 @@
  * reverse mode (client registers as a peer for incoming connections).
  */
 
-import { MCP_CALL_ID_FEATURE, MCP_CANCEL_FEATURE, STREAM_ANNOUNCE_FEATURE, EXEC_PIPES_FEATURE, TARGETS_FEATURE, SESSION_SEAL_FEATURE, SESSION_SEAL_REQUIRED_FEATURE, RELAY_GATEWAY_FEATURE } from './features.mjs';
+import { MCP_CALL_ID_FEATURE, MCP_CANCEL_FEATURE, STREAM_ANNOUNCE_FEATURE, EXEC_PIPES_FEATURE, TARGETS_FEATURE, SESSION_SEAL_FEATURE, SESSION_SEAL_REQUIRED_FEATURE, RELAY_GATEWAY_FEATURE, SHUTDOWN_REASON_FEATURE } from './features.mjs';
 import { WebTransportTransport, normalizeWebTransportOptions, normalizeCloseInfo } from './transport.mjs';
 import { clientChannelBinding, offeredKinds, TLS_EXPORTER_LABEL, TLS_EXPORTER_LENGTH } from './channel-binding.mjs';
 import { WebSocketTransport } from './transport-ws.mjs';
@@ -81,7 +81,7 @@ const DEFAULT_OPEN_TIMEOUT   = 10_000;  // ms
 const FS_RPC_OPS = new Set(['stat', 'list', 'read', 'write', 'mkdir', 'remove', 'rename']);
 
 // The feature strings live in features.mjs (a host names them without importing this file); re-exported here.
-export { MCP_CALL_ID_FEATURE, MCP_CANCEL_FEATURE, STREAM_ANNOUNCE_FEATURE, EXEC_PIPES_FEATURE, TARGETS_FEATURE, RELAY_GATEWAY_FEATURE };
+export { MCP_CALL_ID_FEATURE, MCP_CANCEL_FEATURE, STREAM_ANNOUNCE_FEATURE, EXEC_PIPES_FEATURE, TARGETS_FEATURE, RELAY_GATEWAY_FEATURE, SHUTDOWN_REASON_FEATURE };
 
 /** `target` must be a non-empty string, and only a host that advertises `targets` may be sent one (#121). */
 function assertTargetUsable(client, target, who) {
@@ -444,7 +444,8 @@ export class WshClient {
    * Why the last connection closed, once the peer or the network closed it: `{ source, code, reason, wasClean }`, the same object
    * `onClose` was given. `source` is `'websocket'` (the socket's close code and reason: a relay's limit text, a host's goodbye),
    * `'qmux'` (the peer's CONNECTION_CLOSE frame, with its error code), `'webtransport'` (the session's close code and reason, or the
-   * error text when it failed), or `'transport'` (a custom transport that did not say; `code` null). `wasClean` is true when the peer
+   * error text when it failed), `'shutdown'` (the host sent a `Shutdown` and its reason, #349; `code` null), or `'transport'` (a custom
+   * transport that did not say; `code` null). `wasClean` is true when the peer
    * ended it with a close handshake. `null` before a close, after a close this side made, and again at the next `connect()`.
    * @returns {{ source: string, code: number | null, reason: string, wasClean: boolean } | null}
    */
@@ -454,8 +455,9 @@ export class WshClient {
 
   /**
    * #349: the reason of the `Shutdown` the host sent before it ended this connection on purpose (a host whose embedder closed it with a reason, a server
-   * going down, a relay whose bridge ended), or `null` when none came. The client disconnects on a `Shutdown`, so `closeInfo` is then `null`: this is how
-   * "the host chose to end it" is told apart from "the connection was lost". Reset at the next `connect()`.
+   * going down, a relay whose bridge ended), or `null` when none came. The connection then ends as a peer's close does: `onClose` is called and
+   * `closeInfo` is `{ source: 'shutdown', code: null, reason, wasClean: true }`. This is how "the host chose to end it" is told apart from "the
+   * connection was lost". Reset at the next `connect()`.
    * @returns {string | null}
    */
   get shutdownReason() { return this.#shutdownReason; }
@@ -751,7 +753,7 @@ export class WshClient {
       const authMethod = cred ? AUTH_METHOD.PUBKEY : AUTH_METHOD.PASSWORD;
       const hostKeyNonce = newHostKeyNonce();
       await transport.sendControl(
-        hello({ username, authMethod, features: [HOST_KEY_NONCE_PREFIX + hostKeyNonce, GATEWAY_CREDIT_FEATURE, GATEWAY_LISTEN_END_FEATURE, ...(this.#gatewayLosslessClose ? [GATEWAY_LOSSLESS_FEATURE] : []), ...(transport.supportsDatagrams ? [GATEWAY_DATAGRAM_FEATURE] : [])] })
+        hello({ username, authMethod, features: [HOST_KEY_NONCE_PREFIX + hostKeyNonce, GATEWAY_CREDIT_FEATURE, GATEWAY_LISTEN_END_FEATURE, SHUTDOWN_REASON_FEATURE, ...(this.#gatewayLosslessClose ? [GATEWAY_LOSSLESS_FEATURE] : []), ...(transport.supportsDatagrams ? [GATEWAY_DATAGRAM_FEATURE] : [])] })
       );
       const hostCtx = { ...hostKeyOpts, url, username, nonce: hostKeyNonce };
 
@@ -3261,7 +3263,7 @@ export class WshClient {
     try {
       const authMethod = cred ? AUTH_METHOD.PUBKEY : AUTH_METHOD.PASSWORD;
       const hostKeyNonce = newHostKeyNonce();
-      await this.#transport.sendControl(hello({ username, authMethod, features: [HOST_KEY_NONCE_PREFIX + hostKeyNonce, GATEWAY_CREDIT_FEATURE, GATEWAY_LISTEN_END_FEATURE, ...(this.#gatewayLosslessClose ? [GATEWAY_LOSSLESS_FEATURE] : []), ...(this.#transport.supportsDatagrams ? [GATEWAY_DATAGRAM_FEATURE] : [])] }));
+      await this.#transport.sendControl(hello({ username, authMethod, features: [HOST_KEY_NONCE_PREFIX + hostKeyNonce, GATEWAY_CREDIT_FEATURE, GATEWAY_LISTEN_END_FEATURE, SHUTDOWN_REASON_FEATURE, ...(this.#gatewayLosslessClose ? [GATEWAY_LOSSLESS_FEATURE] : []), ...(this.#transport.supportsDatagrams ? [GATEWAY_DATAGRAM_FEATURE] : [])] }));
       const hostCtx = { ...hostKeyOpts, url, username, nonce: hostKeyNonce };
 
       const firstResponse = await this.#waitForMessage(
@@ -3631,7 +3633,7 @@ export class WshClient {
       case MSG.SHUTDOWN:
         this.#shutdownReason = typeof msg.reason === 'string' ? msg.reason : '';
         console.warn('[wsh:client] Server shutdown:', msg.reason);
-        this.disconnect().catch(() => {});
+        this.#endedByHost(this.#shutdownReason);
         break;
 
       case MSG.IDLE_WARNING:
@@ -3724,6 +3726,20 @@ export class WshClient {
   }
 
   // ── Internal: transport events ──────────────────────────────────────
+
+  /**
+   * #349: the host ended the connection on purpose and said why (a `Shutdown`). The connection ends as when the peer closes it: `onClose` is called
+   * with `{ source: 'shutdown', code: null, reason, wasClean: true }` (kept as `closeInfo`), then the transport is closed. (It used to disconnect
+   * as if this side had asked, so `onClose` was never called after a host's Shutdown.)
+   * @private
+   */
+  #endedByHost(reason) {
+    if (this.#state === STATE_CLOSED || this.#state === STATE_DISCONNECTED) return;
+    const transport = this.#transport;
+    this.#transport = null;
+    this.#handleTransportClose({ source: 'shutdown', code: null, reason, wasClean: true });
+    transport?.close().catch(() => {});
+  }
 
   /**
    * @private

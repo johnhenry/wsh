@@ -247,11 +247,20 @@ it sends its close, so a `ListenClose` for an id it no longer holds is that ackn
 | new client against `wsh-server` / the CLI reverse host | They do not end listeners by themselves; their acknowledgement of the client's own close is ignored as before. |
 | over a reverse-host relay bridge (`relay-gateway`) | Not carried: the bridge's peer features come from `ReverseConnect.features` and do not include it, so the host does not send it. |
 
-**#349: an existing message, nothing negotiated.** A host whose embedder ends a session with a reason (`createMemoryHost().close(reason)`, the
-`accept()` / `bindSocket` handle's `close(reason)`, the page host's close) sends `Shutdown { reason }` (0x34), bounded like every final
-message, then closes. Every released peer already decodes `Shutdown`: the JS client disconnects (and now keeps `shutdownReason`), a released
-Rust CLI logs a warning and then reports a lost connection (exit 1), the new CLI says `the host ended the session: REASON` and exits 3
-(`-N`, `connect`). `close()` without a reason sends nothing, as before.
+**#349: an existing message, sent only to a client that asks (`shutdown-reason`).** A host whose embedder ends a session with a reason
+(`createMemoryHost().close(reason)`, the `accept()` / `bindSocket` handle's `close(reason)`, the page host's close) sends `Shutdown { reason }`
+(0x34), bounded like every final message, then closes, but only to a client that listed `shutdown-reason` in `Hello.features` (rule 3).
+Every released peer decodes `Shutdown`, but a released JS client answered it by disconnecting as if it had asked, so its `onClose` was never
+called: an embedder of the page host whose operator watches `onClose` would have waited for ever. So:
+
+| Peer | What happens |
+| --- | --- |
+| this JS client | Told: `shutdownReason`, and `onClose` with `{ source: 'shutdown', code: null, reason, wasClean: true }` (a `Shutdown` from any host, e.g. a Node server going down, now calls `onClose` too; it did not before). |
+| this `wsh` | Told: `the host ended the session: REASON`, exit 3 (`-N`, `connect`). |
+| released JS client / released `wsh` | Not sent: the connection just closes, as before (`onClose` with the socket's close; the CLI reports a lost connection, exit 1). |
+| a host older than this one | Never sends it for an embedder's close: nothing changes. |
+
+`close()` without a reason sends nothing, as before. A Node server's own `Shutdown` (going down) is unchanged and still sent to every peer.
 
 Tested: `test/reverse-listener-gaps.test.mjs` (JS host and client, the feature on and off), Rust unit tests in `wsh-client`
 (`a_listener_the_host_ends_says_why_and_the_others_stay`) and `wsh-cli` (`forward.rs`), and end to end with the built CLI through `wsh

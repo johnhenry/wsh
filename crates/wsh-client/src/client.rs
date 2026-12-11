@@ -2028,6 +2028,8 @@ impl WshClient {
                     wsh_core::gateway_credit::GATEWAY_CREDIT_FEATURE.to_string(),
                     // A listener the host ends on its own is reported to us (wsh #346).
                     wsh_core::gateway_credit::GATEWAY_LISTEN_END_FEATURE.to_string(),
+                    // A host's Shutdown is reported as the host ending the session, with its reason (wsh #349).
+                    wsh_core::SHUTDOWN_REASON_FEATURE.to_string(),
                 ]
                 .into_iter()
                 // The reason `released` on a GatewayClose (wsh #286); `lossless_close: false` does not say so.
