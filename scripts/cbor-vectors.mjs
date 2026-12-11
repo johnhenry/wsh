@@ -15,7 +15,7 @@
  */
 import { readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { cborEncode } from '../src/cbor.mjs';
+import { cborEncode, cborDecode } from '../src/cbor.mjs';
 
 const root = new URL('..', import.meta.url);
 const SPEC = fileURLToPath(new URL('spec/wsh-v1.yaml', root));
@@ -114,6 +114,22 @@ export function jsVectors() {
   return vectors;
 }
 
+/**
+ * A message that gained an optional field after the released sides were recorded (ListenClose.reason, #346): the released encoders could never
+ * write it, so `added_since_release` names those fields and `released_shape` is what the current encoders write for the message WITHOUT them.
+ * The released sides are compared with `released_shape` (they are never re-recorded); every other check still uses the full current bytes.
+ */
+export function withReleasedShape(v) {
+  delete v.added_since_release; delete v.released_shape;
+  if (!v.js_released) return v;
+  const now = cborDecode(Uint8Array.from(Buffer.from(v.js, 'hex')));
+  const then = cborDecode(Uint8Array.from(Buffer.from(v.js_released, 'hex')));
+  const added = Object.keys(now).filter((k) => !(k in then)).sort();
+  if (!added.length) return v;
+  const shape = Object.fromEntries(Object.entries(now).filter(([k]) => !added.includes(k)));
+  return { ...v, added_since_release: added, released_shape: hex(cborEncode(shape)) };
+}
+
 /** The recorded encoder sides of an existing vector: kept when the JS side is regenerated. */
 const pick = (v) => (v ? Object.fromEntries(["rust", "rust_error", "rust_released", "js_released"].filter((k) => v[k] !== undefined).map((k) => [k, v[k]])) : {});
 
@@ -121,7 +137,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   let prev = { vectors: [] };
   try { prev = JSON.parse(readFileSync(OUT, 'utf8')) } catch (e) { if (e.code !== 'ENOENT') throw e }
   const byKey = new Map(prev.vectors.map((v) => [`${v.name}/${v.kind}`, v]));
-  const vectors = jsVectors().map((v) => ({ ...v, ...pick(byKey.get(`${v.name}/${v.kind}`)) }));
+  const vectors = jsVectors().map((v) => withReleasedShape({ ...v, ...pick(byKey.get(`${v.name}/${v.kind}`)) }));
   const doc = { note: 'Golden CBOR vectors (#317): hex of what each encoder emits. Regenerate with scripts/cbor-vectors.mjs, then the Rust example.', vectors };
   if (process.argv.includes('--check')) {
     const same = vectors.length === prev.vectors.length && vectors.every((v, i) => v.js === prev.vectors[i].js && v.name === prev.vectors[i].name);

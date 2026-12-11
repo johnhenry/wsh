@@ -42,8 +42,8 @@ export function createVirtualNetwork({ services = {}, names = {}, udp = {}, meth
 
   const network = {};
   if (methods.includes('connectTcp')) {
-    network.connectTcp = async ({ host, port, signal }) => {
-      calls.connect.push({ host, port, signal });
+    network.connectTcp = async ({ host, port, signal, who }) => {
+      calls.connect.push({ host, port, signal, who });
       const handler = table.get(`${host}:${port}`);
       if (!handler) throw fail('ECONNREFUSED', `nothing listens on ${host}:${port}`);
       const { rec, callerSide, serviceSide } = connection(signal, { kind: 'tcp', host, port });
@@ -52,16 +52,16 @@ export function createVirtualNetwork({ services = {}, names = {}, udp = {}, meth
     };
   }
   if (methods.includes('resolve')) {
-    network.resolve = async ({ name, family, signal }) => {
-      calls.resolve.push({ name, family, signal });
+    network.resolve = async ({ name, family, signal, who }) => {
+      calls.resolve.push({ name, family, signal, who });
       const answer = nameTable.get(name);
       if (!answer) throw fail('ENOTFOUND', `no such name ${name}`);
       return typeof answer === 'function' ? answer({ name, family }) : answer;
     };
   }
   if (methods.includes('openUdp')) {
-    network.openUdp = async ({ host, port, signal }) => {
-      calls.udp.push({ host, port, signal });
+    network.openUdp = async ({ host, port, signal, who }) => {
+      calls.udp.push({ host, port, signal, who });
       const handler = udpTable.get(`${host}:${port}`);
       if (!handler) throw fail('ECONNREFUSED', `no UDP service on ${host}:${port}`);
       const { rec, callerSide, serviceSide } = connection(signal, { kind: 'udp', host, port });
@@ -70,12 +70,12 @@ export function createVirtualNetwork({ services = {}, names = {}, udp = {}, meth
     };
   }
   if (methods.includes('listenTcp')) {
-    network.listenTcp = async ({ port, bindAddr, signal, onConnection }) => {
+    network.listenTcp = async ({ port, bindAddr, signal, onConnection, who, end }) => {
       const actual = port === 0 ? 40000 + listeners.size : port;
-      calls.listen.push({ port, bindAddr, signal });
-      const entry = { port: actual, bindAddr, closed: false, onConnection, signal };
+      const entry = { port: actual, bindAddr, closed: false, onConnection, signal, who, end, closeCalls: 0 };
+      calls.listen.push({ port, bindAddr, signal, who, end, entry });
       listeners.set(actual, entry);
-      return { port: actual, close: async () => { entry.closed = true; listeners.delete(actual); } };
+      return { port: actual, close: async () => { entry.closed = true; entry.closeCalls++; listeners.delete(actual); } };
     };
   }
 

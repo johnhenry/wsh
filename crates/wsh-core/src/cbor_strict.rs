@@ -514,7 +514,10 @@ mod tests {
                     assert_eq!(canonical.unwrap_err().code.as_str(), "indefinite-length");
                 } else if side.ends_with("_released") {
                     // a released encoder's bytes are canonical exactly where they equal the current encoders' bytes
-                    let current = vec[side.trim_end_matches("_released")].as_str().unwrap();
+                    // (compared without a field added after they were recorded, #346: `released_shape`)
+                    let current = vec["released_shape"].as_str().unwrap_or_else(|| {
+                        vec[side.trim_end_matches("_released")].as_str().unwrap()
+                    });
                     let same = vec[side].as_str().unwrap() == current;
                     match canonical {
                         Ok(()) => assert!(same, "{}/{side}", vec["name"]),

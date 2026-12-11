@@ -394,6 +394,8 @@ export async function createPageHost(options = {}) {
     timers.clearTimeout(redialTimer);
     if (watch !== null) timers.clearInterval(watch);
     try { unlisten?.(); } catch { /* the window is gone */ }
+    // #349: the operator is told the host ended the session, and why (a `Shutdown`), before the socket to it closes.
+    if (tell) await memory.close(reason).catch(() => {});
     try { halfSocket?.close(1000); } catch { /* already closed */ }
     end();
     callbacksUi?.destroy?.();

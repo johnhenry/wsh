@@ -44,6 +44,14 @@ export const TARGETS_FEATURE = 'targets';
 export const RELAY_GATEWAY_FEATURE = 'relay-gateway';
 
 /**
+ * Client feature (#349): this client treats a host's `Shutdown` as the host ending the session on purpose and reports its reason as such (the JS
+ * client calls `onClose` with `source: 'shutdown'`; `wsh` says "the host ended the session" and exits 3). A host whose embedder ends a session with
+ * a reason sends that `Shutdown` only to a client that stated this: a released JS client disconnected on a `Shutdown` without calling `onClose`,
+ * so it is closed as before instead (a plain close, `onClose` called). Stated in `Hello.features`.
+ */
+export const SHUTDOWN_REASON_FEATURE = 'shutdown-reason';
+
+/**
  * Host feature (#155): this host seals the whole session end to end when asked (a signed `KeyExchange` for the
  * connection's session id, then every message but the keepalive as an `EncryptedFrame` on channel 0).
  */

@@ -1332,13 +1332,17 @@
       "rust_released": "bf6474797065187d6b6c697374656e65725f6964190100ff"
     },
     {
+      "added_since_release": [
+        "reason"
+      ],
       "code": 125,
-      "js": "a26474797065187d6b6c697374656e65725f696419ffff",
+      "js": "a36474797065187d66726561736f6e7173616d706c65207465787420c3a9e4b8966b6c697374656e65725f696419ffff",
       "js_released": "a26474797065187d6b6c697374656e65725f696419ffff",
       "kind": "full",
       "layer": "control",
       "name": "ListenClose",
-      "rust": "a26474797065187d6b6c697374656e65725f696419ffff",
+      "released_shape": "a26474797065187d6b6c697374656e65725f696419ffff",
+      "rust": "a36474797065187d66726561736f6e7173616d706c65207465787420c3a9e4b8966b6c697374656e65725f696419ffff",
       "rust_released": "bf6474797065187d6b6c697374656e65725f696419ffffff"
     },
     {

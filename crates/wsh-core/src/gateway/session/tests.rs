@@ -1592,7 +1592,10 @@ mod unix {
         // ListenClose removes the socket file.
         r.send(
             MsgType::ListenClose,
-            Payload::ListenClose(ListenClosePayload { listener_id: 1 }),
+            Payload::ListenClose(ListenClosePayload {
+                listener_id: 1,
+                reason: None,
+            }),
         );
         let _ = r.drain(300).await;
         assert!(

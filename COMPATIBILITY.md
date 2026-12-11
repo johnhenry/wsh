@@ -231,6 +231,41 @@ carries the same `GatewayFail` code 4 (policy) with a sentence that says which s
 (direct, through a pipe relay, a Node server, a reverse host behind a relay) and `test/browser/gateway-network.spec.mjs` (Chromium).
 Not tested against a release binary of the Rust CLI: stated from the wire, which this adds nothing to.
 
+## Worked case: a listener the host ends, and a host that ends the session on purpose (#346, #349)
+
+**#346: one feature string and one optional field.** `ListenClose` (0x7d) was client -> host only. A host whose embedder's network ends one
+listener (`listenTcp({ end })`, or the handle's `closed`) now sends `ListenClose { listener_id, reason }` to the client, but ONLY to a client
+that listed `gateway-listen-end` in `Hello.features` (rule 3): a released Rust peer decodes with `deny_unknown_fields`, so `reason` would make
+the frame undecodable there, and a released JS client would drop a message it does not route. `reason` is optional and a client never sets it
+(rule 1). The Rust gateway already answered a client's own `ListenClose` with one of the same id and no reason; a client releases the id before
+it sends its close, so a `ListenClose` for an id it no longer holds is that acknowledgement, and one for a listener it still holds is the host's end.
+
+| Peer | What happens |
+| --- | --- |
+| released JS client / Rust CLI (no `gateway-listen-end`) | Not told. The listener stops accepting (the host closed it), the session and the other listeners stay, exactly as if nothing connected. |
+| new client against a released host | The host never ends a listener by itself and never sends it: nothing changes. |
+| new client against `wsh-server` / the CLI reverse host | They do not end listeners by themselves; their acknowledgement of the client's own close is ignored as before. |
+| over a reverse-host relay bridge (`relay-gateway`) | Not carried: the bridge's peer features come from `ReverseConnect.features` and do not include it, so the host does not send it. |
+
+**#349: an existing message, sent only to a client that asks (`shutdown-reason`).** A host whose embedder ends a session with a reason
+(`createMemoryHost().close(reason)`, the `accept()` / `bindSocket` handle's `close(reason)`, the page host's close) sends `Shutdown { reason }`
+(0x34), bounded like every final message, then closes, but only to a client that listed `shutdown-reason` in `Hello.features` (rule 3).
+Every released peer decodes `Shutdown`, but a released JS client answered it by disconnecting as if it had asked, so its `onClose` was never
+called: an embedder of the page host whose operator watches `onClose` would have waited for ever. So:
+
+| Peer | What happens |
+| --- | --- |
+| this JS client | Told: `shutdownReason`, and `onClose` with `{ source: 'shutdown', code: null, reason, wasClean: true }` (a `Shutdown` from any host, e.g. a Node server going down, now calls `onClose` too; it did not before). |
+| this `wsh` | Told: `the host ended the session: REASON`, exit 3 (`-N`, `connect`). |
+| released JS client / released `wsh` | Not sent: the connection just closes, as before (`onClose` with the socket's close; the CLI reports a lost connection, exit 1). |
+| a host older than this one | Never sends it for an embedder's close: nothing changes. |
+
+`close()` without a reason sends nothing, as before. A Node server's own `Shutdown` (going down) is unchanged and still sent to every peer.
+
+Tested: `test/reverse-listener-gaps.test.mjs` (JS host and client, the feature on and off), Rust unit tests in `wsh-client`
+(`a_listener_the_host_ends_says_why_and_the_others_stay`) and `wsh-cli` (`forward.rs`), and end to end with the built CLI through `wsh
+pipe-relay` to a sealed memory host, against both this CLI and the released `rust-v0.29.0` binary (not told, stays up; lost connection, exit 1).
+
 ## Worked case: the lossless close, `gateway-lossless-close` (#286)
 
 **One feature string, one reason text, no message and no field.** A side that understands the `GatewayClose` reason `released` ("I will read

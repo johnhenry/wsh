@@ -113,6 +113,16 @@ export function bindSocket(socket, ready, { remote = {}, dataStreams, sealSessio
   listen('close', drop);
   listen('error', () => {});
   return chain.then(() => ({
-    close() { drop(); try { socket.close(1000); } catch { /* already closed */ } },
+    /**
+     * Drop the connection. With a `reason` (#349) a logged-in client is first told the host ended the session on purpose (a `Shutdown` carrying it, bounded),
+     * and the socket closes once that went; without one it closes at once, as it always did. Resolves when the socket was closed.
+     */
+    close(reason) {
+      if (reason === undefined || closing || !conn?.end) { drop(); try { socket.close(1000); } catch { /* already closed */ } return Promise.resolve(); }
+      closing = true;
+      const ended = chain.then(() => conn.end(reason)).catch(() => {}).then(() => { closed = true; try { socket.close(1000); } catch { /* already closed */ } });
+      chain = ended;
+      return ended;
+    },
   }));
 }

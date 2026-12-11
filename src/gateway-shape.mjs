@@ -6,6 +6,11 @@
  */
 
 const METHODS = ['connectTcp', 'resolve', 'openUdp', 'listenTcp'];
+/** The methods that reach OUT of the host (dial, look up, send): what `allow` governs. A network with none of them (only `listenTcp`) needs no allow list (#347). */
+export const OUTBOUND_METHODS = ['connectTcp', 'resolve', 'openUdp'];
+
+/** Does this network have a way to reach out (so that `allow` is required)? */
+export const reachesOut = (network) => OUTBOUND_METHODS.some((k) => typeof network?.[k] === 'function');
 
 /** Every key of a `gateway` option that names an injected network. A key outside it is a typo, not an option that silently does nothing. */
 const KNOWN_KEYS = new Set([
@@ -48,6 +53,8 @@ export function checkGatewayShape(gateway, who, extraKeys = []) {
   for (const k of Object.keys(n)) if (!METHODS.includes(k)) throw new TypeError(`${who}: gateway.network.${k} is not a network method (${METHODS.join(', ')})`);
   for (const k of METHODS) if (n[k] !== undefined && typeof n[k] !== 'function') throw new TypeError(`${who}: gateway.network.${k} must be a function`);
   if (!METHODS.some((k) => typeof n[k] === 'function')) throw new TypeError(`${who}: gateway.network needs at least one of ${METHODS.join(', ')}`);
-  if (!Array.isArray(gateway.allow)) throw new TypeError(`${who}: gateway.allow is required with gateway.network (default deny): { allow: ["host:port", ...] }, an empty list reaches nothing`);
+  // #347: `allow` governs what the network DIALS. A network that only listens (`listenTcp`, a gateway that serves `-R` and nothing else) dials nothing,
+  // so it may leave `allow` out; as soon as it can reach out, the list is required (default deny).
+  if (gateway.allow === undefined ? reachesOut(n) : !Array.isArray(gateway.allow)) throw new TypeError(`${who}: gateway.allow is required with a gateway.network that can reach out (connectTcp, resolve or openUdp; default deny): { allow: ["host:port", ...] }, an empty list reaches nothing`);
   checkGatewayOptions(gateway, who, extraKeys);
 }

@@ -203,7 +203,8 @@ export interface WshServerGatewayOptions {
   /**
    * #299: dial this network instead of the machine's: `{ connectTcp, resolve, openUdp, listenTcp }` (see `WshGatewayNetwork` in `@johnhenry/wsh/gateway`). The destination
    * policy is applied before the network is called, to the address its `resolve` answered with; its non-public addresses need `allowPrivate`. `udp`, `dns` and `reverse`
-   * are then each off unless given. Cannot be combined with `socks`, `unix` or `tcp: false`; `allow` is required. wsh cannot vouch for what such a network reaches.
+   * are then each off unless given. Cannot be combined with `socks`, `unix` or `tcp: false`; `allow` is required at run time whenever the network has `connectTcp`, `resolve` or
+   * `openUdp` (a network with only `listenTcp` may leave it out, #347). Each method is told `who` asked (#348). wsh cannot vouch for what such a network reaches.
    */
   network?: import('../gateway.js').WshGatewayNetwork;
   /** `ResolveDns`. With `network`: answered only when this is `true` (and the network has `resolve`). On the machine's gateway: answered unless this is `false` (a `false` was ignored before; it now turns name resolution off). */

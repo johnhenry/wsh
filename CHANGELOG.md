@@ -2,6 +2,42 @@
 
 ## Unreleased
 
+### An embedder that serves `wsh -R` over its own network: end one listener, no `allow` for listen-only, `who`, and a deliberate end (#346, #347, #348, #349; npm and Rust)
+
+- **A listener the host ends (#346).** `gateway.network.listenTcp` is given `end(reason)` (or the handle it returns may carry a `closed`
+  promise): the embedder stops ONE listener and wsh closes it as if the caller had asked (pending connections dropped, `close()` called once,
+  later deliveries released). The session and the other listeners stay. A client that states the new feature `gateway-listen-end` in
+  `Hello.features` (the JS client and `wsh` now do) is told with a `ListenClose` sent by the host, which gains an optional `reason` field. JS:
+  `listenTcp()` / `listenUnix()` handles have `closed` (`{ byHost, reason }`). Rust: `GatewayListener::ended_by_host()`; `wsh -R` prints
+  `the host stopped listening on port P: REASON (the session goes on)`. Following OpenSSH (`ExitOnForwardFailure` is about setting a forward
+  up), the session keeps running; only `-N` with nothing left (every `-R` ended, no `-L`, no `--share`) exits, with status 3. Older clients
+  are not told (the feature gates the message: released Rust peers reject unknown fields). Not over a reverse-host relay bridge.
+- **`allow` is optional for a network that only listens (#347).** `createMemoryHost`, both `createReverseHost`s, `createWshServer` and
+  `normalizeGateway` accept a `gateway.network` with only `listenTcp` and no `allow` (nothing is dialled); with `connectTcp`, `resolve` or
+  `openUdp` it is still required (`TypeError`). Types: `allow?` on `WshNetworkGatewayOptions` and `WshNetworkReverseGatewayOptions`.
+- **The network is told who asked (#348).** `connectTcp`, `resolve`, `openUdp` and `listenTcp` receive `who`: `{ username, fingerprint }` of
+  the authenticated caller, the shape named endpoints already get (a fresh frozen object per call). Additive.
+- **A deliberate end is not a lost connection (#349).** `createMemoryHost().close(reason)`, the `accept()` / `bindSocket` handle's
+  `close(reason)` and the page host's close send the existing `Shutdown { reason }` (bounded) before closing, to a client that states the new
+  feature `shutdown-reason` in `Hello.features` (the JS client and `wsh` now do; a released JS client disconnected on a `Shutdown` without
+  calling `onClose`, so it is closed as before instead). `close()` without a reason is unchanged. JS client: `client.shutdownReason`, and a
+  host's `Shutdown` now ends the connection as a peer's close does: `onClose` is called with `closeInfo` `{ source: 'shutdown', code: null,
+  reason, wasClean: true }` (it used to disconnect without calling `onClose`; `SHUTDOWN_REASON_FEATURE` is exported). Rust: `WshClient::shutdown_reason()`, no `ERROR control recv error` line after a
+  `Shutdown`; `wsh -N` and `wsh connect` say `wsh: the host ended the session: REASON` and exit with the new status **3** (1 stays "an error or
+  a lost connection", 2 "usage"); `wsh user@host command` keeps 255 for a command with no exit status and prints the reason.
+- **A connection delivered the instant a listener starts is not lost.** A network that hands over a connection as soon as its `listenTcp`
+  has resolved (before wsh has sent the `ListenOk`) had it released at once, so the first request through a new `-R` could fail with an
+  error that said nothing. It is now held (at most `maxConnectionsPerListener`, only until the listen is answered, itself bounded by
+  `connectTimeoutMs`) and announced right after the `ListenOk`, which is on the wire first, sealed or not. A connection wsh releases (the
+  listen failed, the listener is closed, the per-listener limit, the caller's `InboundReject`, the accept timeout) now ends with an `Error`
+  saying why instead of an empty cancel. The Rust client already registers a listener before it asks, so it is unaffected; npm only.
+- **Not in this change:** `wsh reverse-connect` with `-L` / `-R` / `-N` (#350, design in the issue).
+- Golden CBOR vectors: `ListenClose/full` now carries `reason`; the released sides were not re-recorded, so the vector names the field
+  (`added_since_release`) and the released bytes are compared with `released_shape`, the current message without it (`scripts/cbor-vectors.mjs`,
+  `test/cbor-vectors.test.mjs`, `cbor_canon` / `cbor_strict` tests).
+- Tests: `test/reverse-listener-gaps.test.mjs` (with the held-connection cases, plain and sealed); Rust unit tests in `wsh-client` (`gateway/tests.rs`) and `wsh-cli` (`forward.rs`); end to end
+  with the built CLI through `wsh pipe-relay` to a sealed memory host, and against the released `rust-v0.29.0` CLI (see COMPATIBILITY.md).
+
 ## Rust `rust-v0.29.0` (npm unchanged at 0.64.0)
 
 ### Rust CLI: `wsh pipe-relay`, a pipe relay on loopback (#343; Rust CLI)

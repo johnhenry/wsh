@@ -58,7 +58,11 @@ describe('golden vectors: what the encoders emit, the strict decoder accepts', (
       const js = cborDecode(bytes(v.js));
       for (const side of ['rust', 'rust_released', 'js_released']) {
         const other = cborDecode(bytes(v[side]));
-        for (const k of Object.keys(js)) assert.deepEqual(other[k], js[k], `${v.name}/${v.kind}.${k} (${side})`);
+        // A field added after the released sides were recorded (#346) is absent there, and only there.
+        for (const k of Object.keys(js)) {
+          if (side.endsWith('_released') && v.added_since_release?.includes(k)) { assert.equal(other[k], undefined, `${v.name}/${v.kind}.${k} (${side})`); continue; }
+          assert.deepEqual(other[k], js[k], `${v.name}/${v.kind}.${k} (${side})`);
+        }
       }
     }
   });
@@ -78,17 +82,28 @@ describe('golden vectors: what the encoders emit, the strict decoder accepts', (
     }
   });
 
+  it('a field added since the released sides were recorded is named, optional, and the released shape is the current message without it', () => {
+    const added = doc.vectors.filter((v) => v.added_since_release);
+    assert.deepEqual(added.map((v) => `${v.name}/${v.kind}:${v.added_since_release}`), ['ListenClose/full:reason']);
+    for (const v of added) {
+      const now = cborDecode(bytes(v.js));
+      for (const k of v.added_since_release) delete now[k];
+      assert.equal(hex(cborEncode(now)), v.released_shape, v.name);
+      assert.ok(!doc.vectors.find((m) => m.name === v.name && m.kind === 'min').js.includes(hex(new TextEncoder().encode(v.added_since_release[0]))), `${v.name}: optional (absent from min)`);
+    }
+  });
+
   it('what the released encoders wrote re-encodes, through the current JS encoder, to what the current encoders write', () => {
     for (const v of doc.vectors) {
-      assert.equal(hex(cborEncode(cborDecode(bytes(v.js_released)))), v.js, `${v.name}/${v.kind}`);
-      assert.equal(hex(cborEncode(cborDecode(bytes(v.rust_released)))), v.rust, `${v.name}/${v.kind}`);
+      assert.equal(hex(cborEncode(cborDecode(bytes(v.js_released)))), v.released_shape ?? v.js, `${v.name}/${v.kind}`);
+      assert.equal(hex(cborEncode(cborDecode(bytes(v.rust_released)))), v.released_shape ?? v.rust, `${v.name}/${v.kind}`);
     }
   });
 
   it('strict refuses a released encoder only where it differs: a released JS vector is accepted iff it is already the canonical bytes', () => {
     let differing = 0;
     for (const v of doc.vectors) {
-      if (v.js_released === v.js) { cborDecode(bytes(v.js_released), { strict: true }); continue; }
+      if (v.js_released === (v.released_shape ?? v.js)) { cborDecode(bytes(v.js_released), { strict: true }); continue; }
       differing++;
       assert.throws(() => cborDecode(bytes(v.js_released), { strict: true }), (e) => e instanceof CborError && /^non-canonical-(key-order|float)$/.test(e.code), `${v.name}/${v.kind}`);
     }

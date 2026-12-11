@@ -55,11 +55,11 @@
  * `network: { connectTcp, resolve, openUdp, listenTcp }` (#299): the network the host dials instead of the machine's. See `normalizeGateway`.
  */
 
-import { MSG, gatewayOk, dnsResult, listenOk, listenFail, inboundOpen } from '../messages.gen.mjs';
+import { MSG, gatewayOk, dnsResult, listenOk, listenFail, inboundOpen, listenClose } from '../messages.gen.mjs';
 import {
   GATEWAY_FAIL, gatewayFeatures, createGatewayCore, normalizeGatewayLimits, normalizeEndpoints,
 } from './gateway-core.mjs';
-import { DEFAULT_HALF_CLOSE_PROBE_MS } from '../gateway-channel.mjs';
+import { DEFAULT_HALF_CLOSE_PROBE_MS, GATEWAY_LISTEN_END_FEATURE } from '../gateway-channel.mjs';
 import { watchHalfClosed, answeringKeepAliveMs } from '../half-close-watch.mjs';
 import { parseCidr, parseIp } from './address-guard.mjs';
 import { checkAddress, resolveChecked, dialChecked, dialUdpChecked, AddressGuardError } from '../address-guard.mjs';
@@ -67,9 +67,10 @@ import { normalizeReverse, reversePortAllowed, reversePortRefusal, reverseBindAd
 import { normalizeUdp, newGatewayStats } from './udp-policy.mjs';
 import { TokenBucket, encodeDatagram, decodeDatagram, MAX_UDP_PAYLOAD, GATEWAY_DATAGRAM_FEATURE } from '../gateway-datagram.mjs';
 import { StreamSocket, DatagramFlow } from './stream-socket.mjs';
-import { checkGatewayOptions } from '../gateway-shape.mjs';
+import { checkGatewayOptions, reachesOut } from '../gateway-shape.mjs';
 
 export { normalizeReverse, reversePortAllowed } from './reverse-policy.mjs';
+export { GATEWAY_LISTEN_END_FEATURE };
 export { normalizeUdp } from './udp-policy.mjs';
 
 // Loaded on first use so that importing the connection handler (which serves the gateway opcodes)
@@ -192,9 +193,17 @@ function networkError(e) {
 const refusal = (message, code = GATEWAY_FAIL.POLICY_DENIED) => Object.assign(new Error(message), { code });
 
 /** Best-effort release of whatever a network handed over that is not (or no longer) wanted: cancel what can be read, abort what can be written. Never throws. */
-function releaseDuplex(d) {
-  try { const p = d?.readable?.cancel?.(); p?.catch?.(() => {}); } catch { /* not a stream, or locked */ }
-  try { const p = d?.writable?.abort?.(); p?.catch?.(() => {}); } catch { /* not a stream, or locked */ }
+function releaseDuplex(d, reason) {
+  try { const p = d?.readable?.cancel?.(reason); p?.catch?.(() => {}); } catch { /* not a stream, or locked */ }
+  try { const p = d?.writable?.abort?.(reason); p?.catch?.(() => {}); } catch { /* not a stream, or locked */ }
+}
+
+/**
+ * End a connection a listener handed over that will not be (or is no longer) used. A network's connection (a StreamSocket) is ended WITH the reason, so
+ * the far end's read or write fails with a message rather than with nothing; a Node socket is destroyed as before (an error there would be emitted).
+ */
+function dropInbound(sock, why) {
+  if (sock instanceof StreamSocket) sock.destroy(new Error(why)); else sock.destroy();
 }
 
 /** A listener handle the network gave too late (or that we cannot use): stop it. Never throws. */
@@ -263,7 +272,8 @@ export function normalizeGateway(opts) {
     if (opts.socks !== undefined && opts.socks !== null && opts.socks !== false) throw new TypeError('gateway.socks dials from this machine and cannot be combined with gateway.network');
     if (opts.unix !== undefined && opts.unix !== null && opts.unix !== false) throw new TypeError('gateway.unix serves this machine\'s sockets and cannot be combined with gateway.network');
     if (opts.tcp === false) throw new TypeError('gateway.tcp: false cannot be combined with gateway.network (leave the method out of the network instead)');
-    if (!Array.isArray(opts.allow)) throw new TypeError('gateway.allow is required with gateway.network (default deny): { allow: ["host:port", ...] }, an empty list reaches nothing');
+    // #347: required when the network can reach out; a network that only listens may leave it out (it is then the empty list: nothing to dial).
+    if (opts.allow === undefined ? reachesOut(network) : !Array.isArray(opts.allow)) throw new TypeError('gateway.allow is required with a gateway.network that can reach out (connectTcp, resolve or openUdp; default deny): { allow: ["host:port", ...] }, an empty list reaches nothing');
     // A new surface is strict: a typo (`allowPrivte`) is a mistake, not an option that silently does nothing. (The machine's gateway keeps accepting what it always did.)
     checkGatewayOptions(opts, 'gateway');
   }
@@ -398,6 +408,13 @@ export function createGatewaySession(cfg, send, log = () => {}, ctx = {}) {
   /** Controllers of the connects and listens in flight on an injected network: aborted when the session ends, so the network is told. */
   const aborts = new Set();
   const newAbort = () => { const ac = new AbortController(); aborts.add(ac); return ac; };
+  /**
+   * #348: who is asking, as the named endpoints are told (`{ username, fingerprint }` of the authenticated caller), handed to every method of an injected
+   * network. A fresh, frozen object per call: the network cannot change what the session (or the next call) sees.
+   */
+  const whoNow = () => { const w = ctx.who?.() ?? {}; return Object.freeze({ username: w.username ?? null, fingerprint: w.fingerprint ?? null }); };
+  /** #346: the peer stated `gateway-listen-end` in Hello.features: it is told (`ListenClose` with a reason) when the host ends one of its listeners. */
+  let peerListenEnd = false;
 
   /**
    * An injected network: resolve `name` ONCE through the network and keep the addresses the policy permits. The answers of the network
@@ -408,7 +425,7 @@ export function createGatewaySession(cfg, send, log = () => {}, ctx = {}) {
     if (!parseIp(name) && typeof network.resolve !== 'function') throw refusal('this network cannot resolve names');
     const lookup = async (n, o) => {
       let answers;
-      try { answers = await network.resolve({ name: n, family: o.family, signal }); } catch (e) { throw (e instanceof AddressGuardError ? e : Object.assign(new Error(String(e?.message ?? e).slice(0, 200)), { code: e?.code })); }
+      try { answers = await network.resolve({ name: n, family: o.family, signal, who: whoNow() }); } catch (e) { throw (e instanceof AddressGuardError ? e : Object.assign(new Error(String(e?.message ?? e).slice(0, 200)), { code: e?.code })); }
       if (!Array.isArray(answers)) throw new AddressGuardError('LOOKUP_FAILED', 'the network returned no list of addresses');
       // What is an address: text that is an IP literal exactly as written (no space around it, no zone id, no trailing dot). At most 64 are taken, from
       // at most the first 1024 entries: a network that answers with ten thousand addresses cannot make the host classify, dial or report them all.
@@ -429,6 +446,19 @@ export function createGatewaySession(cfg, send, log = () => {}, ctx = {}) {
   let nextInbound = 0;
   let closed = false;
   const failListen = (listenerId, reason) => reply(listenFail({ listenerId, reason }));
+
+  /**
+   * #346: the HOST ends listener `id` (its injected network stopped listening: `end(reason)`, or the handle's `closed` settled). The listener is closed as if the
+   * client had sent ListenClose (pending connections dropped, the network's `close()` called once), the session and every other listener stay, and a client
+   * that stated `gateway-listen-end` is told with a ListenClose of its own carrying the reason. Nothing happens for a listener that is already gone.
+   */
+  async function endListener(id, entry, reason) {
+    if (closed || listeners.get(id) !== entry) return;
+    const why = typeof reason === 'string' && reason ? reason.slice(0, 200) : 'the host stopped listening';
+    log(`gateway: reverse listener ${id} ended by the host (${why})`);
+    await closeListener(id);
+    if (peerListenEnd && !closed) await reply(listenClose({ listenerId: id, reason: why }));
+  }
 
   /** Attach a connected socket (TCP or unix) as gateway connection `id`. */
   function attachSocket(id, sock, { watchPeer = false } = {}) {
@@ -562,7 +592,7 @@ export function createGatewaySession(cfg, send, log = () => {}, ctx = {}) {
       const left = deadline - Date.now();
       if (left <= 0) { ac.abort(); throw refusal('connect timed out', GATEWAY_FAIL.TIMEOUT); }
       try {
-        const duplex = await withTimeout(network[method]({ host: c.address, port: m.port, signal: ac.signal }), left, ac, 'connect timed out');
+        const duplex = await withTimeout(network[method]({ host: c.address, port: m.port, signal: ac.signal, who: whoNow() }), left, ac, 'connect timed out');
         try { return { made: wrap(duplex, c.address), address: c.address }; } catch (e) { releaseDuplex(duplex); throw e; }
       } catch (e) {
         if (ac.signal.aborted) throw e;
@@ -867,37 +897,69 @@ export function createGatewaySession(cfg, send, log = () => {}, ctx = {}) {
     // cannot hold this client's message loop (and a listener slot) for ever: the same `connectTimeoutMs` as a connect.
     const ac = newAbort();
     const entry = { server: null, kind: 'tcp', path: '', abstract: false, bound: null, pendingChannels: new Set(), open: 0, ready: false };
+    // A network may hand over a connection the moment its `listenTcp` has resolved, before this session has told the client the listener exists (the
+    // ListenOk is sent a few ticks later). Such a connection is HELD, not dropped: at most `maxConnectionsPerListener` of them, and only until the listen
+    // is answered (itself bounded by `connectTimeoutMs`). They are announced right after the ListenOk is sent (so it is on the wire before their
+    // InboundOpen, sealed or not: messages leave in the order they are sent), or released with the reason the listen failed.
+    let held = [];
+    let finished = false; // the listener was closed, or the listen failed: from now on a connection is released, not held
+    const releaseHeld = (why) => {
+      const list = held; held = [];
+      for (const { duplex } of list) releaseDuplex(duplex, new Error(why));
+    };
+    const announce = (duplex, info) => {
+      // What the network says about the peer is text on the wire: an IP literal and a port, or nothing.
+      let sock;
+      try {
+        const peer = typeof info?.peerAddr === 'string' && info.peerAddr === info.peerAddr.trim() && parseIp(info.peerAddr) ? info.peerAddr : '';
+        sock = new StreamSocket(duplex, { remoteAddress: peer, remotePort: Number.isInteger(info?.peerPort) && info.peerPort >= 0 && info.peerPort <= 65535 ? info.peerPort : 0 });
+      } catch (e) { releaseDuplex(duplex, new Error('the connection could not be used')); log(`gateway listener ${id}: ${String(e?.message ?? e).slice(0, 200)}`); return; }
+      onInbound(id, entry, sock);
+    };
+    // #346: the network may end this listener itself, by calling `end(reason)` (or by settling the handle's `closed` promise). Before the listener is
+    // announced that is remembered and applied right after; once it is gone, a call does nothing.
+    let endedEarly = null;
+    const end = (reason) => {
+      const why = reason === undefined || reason === null ? '' : String(reason?.message ?? reason);
+      if (entry.ready) { void endListener(id, entry, why).catch(() => {}); return; }
+      if (endedEarly === null && !entry.bound) endedEarly = why;
+    };
     let handle;
     try {
       handle = await withTimeout(network.listenTcp({
-        port: m.port, bindAddr: host, signal: ac.signal,
+        port: m.port, bindAddr: host, signal: ac.signal, who: whoNow(), end,
         onConnection: (duplex, info) => {
-          // Not announced before the client has been told the listener exists, nor after it was closed (its InboundOpen would have nothing to belong to):
-          // such a connection is released at once. What the network says about the peer is text on the wire: an IP literal and a port, or nothing.
-          if (!entry.ready || closed) { releaseDuplex(duplex); return; }
-          let sock;
-          try {
-            const peer = typeof info?.peerAddr === 'string' && info.peerAddr === info.peerAddr.trim() && parseIp(info.peerAddr) ? info.peerAddr : '';
-            sock = new StreamSocket(duplex, { remoteAddress: peer, remotePort: Number.isInteger(info?.peerPort) && info.peerPort >= 0 && info.peerPort <= 65535 ? info.peerPort : 0 });
-          } catch (e) { releaseDuplex(duplex); log(`gateway listener ${id}: ${String(e?.message ?? e).slice(0, 200)}`); return; }
-          onInbound(id, entry, sock);
+          // Never announced after the listener was closed (its InboundOpen would have nothing to belong to): released at once, with a reason.
+          if (closed) { releaseDuplex(duplex, new Error('the wsh session ended')); return; }
+          if (finished) { releaseDuplex(duplex, new Error('the listener is closed')); return; }
+          if (entry.ready) { announce(duplex, info); return; }
+          // Not yet announced to the client: held (bounded), announced right after the ListenOk.
+          if (held.length >= cfg.reverse.maxConnectionsPerListener) {
+            releaseDuplex(duplex, new Error(`listener is at its limit of ${cfg.reverse.maxConnectionsPerListener} connections`));
+            return;
+          }
+          held.push({ duplex, info });
         },
       }), cfg.connectTimeoutMs, ac, 'the network did not start listening in time', releaseListener);
     } catch (e) {
       aborts.delete(ac);
       ac.abort();
+      finished = true; releaseHeld('the listen failed');
       return failListen(id, String(e?.message ?? e).slice(0, 200));
     }
     aborts.delete(ac);
     // The port is what the network says it listens on: a port, or the listen failed (a number that is not one is not reported as the one asked for).
     if (!Number.isInteger(handle?.port) || handle.port < 1 || handle.port > 65535) {
       ac.abort(); releaseListener(handle);
+      finished = true; releaseHeld('the listen failed');
       return failListen(id, 'the network did not report a port it listens on');
     }
     const port = handle.port;
     entry.bound = {
       close: async () => {
         entry.ready = false; // a connection the network delivers from now on is released, not announced
+        finished = true;
+        releaseHeld(closed ? 'the wsh session ended' : 'the listener is closed');
         ac.abort();
         let closing;
         try { closing = handle.close?.(); } catch { /* the network's own failure: it is closed as far as we are concerned */ }
@@ -905,22 +967,33 @@ export function createGatewaySession(cfg, send, log = () => {}, ctx = {}) {
       },
     };
     if (closed) { await entry.bound.close(); return undefined; }
+    // Ended before it was ever announced: the client is told it failed, with the network's reason, and the network's listener is released.
+    if (endedEarly !== null) { finished = true; releaseHeld(endedEarly.slice(0, 200) || 'the host stopped listening'); await entry.bound.close(); return failListen(id, endedEarly.slice(0, 200) || 'the host stopped listening'); }
     listeners.set(id, entry);
     entry.ready = true;
     cfg.stats.reverse.listeners++;
     log(`gateway: listening on ${host}:${port} (reverse listener ${id}, injected network)`);
-    return reply(listenOk({ listenerId: id, actualPort: port }));
+    const sent = reply(listenOk({ listenerId: id, actualPort: port }));
+    // The ListenOk is now queued ahead of anything sent after it: the connections that arrived before it are announced now, in the order they came.
+    const early = held; held = [];
+    for (const { duplex, info } of early) announce(duplex, info);
+    const ok = await sent;
+    // A `closed` promise on the handle is the other way to say the same thing (the handle's own lifetime): fulfilled or rejected, the listener ends.
+    if (typeof handle?.closed?.then === 'function') {
+      Promise.resolve(handle.closed).then((v) => end(typeof v === 'string' ? v : ''), (e) => end(e?.message ?? e ?? ''));
+    }
+    return ok;
   }
 
   function onInbound(listenerId, entry, sock) {
     const tcp = entry.kind === 'tcp';
-    const refuse = (why) => { if (tcp) cfg.stats.reverse.refusedConnections++; log(`gateway: reverse listener ${listenerId}: dropped a connection (${why})`); sock.destroy(); };
+    const refuse = (why) => { if (tcp) cfg.stats.reverse.refusedConnections++; log(`gateway: reverse listener ${listenerId}: dropped a connection (${why})`); dropInbound(sock, why); };
     if (closed || inbound.size >= MAX_PENDING_INBOUND || active() + inbound.size >= cfg.maxConnections) return refuse('too many gateway connections');
     if (tcp && entry.open >= cfg.reverse.maxConnectionsPerListener) return refuse(`listener is at its limit of ${cfg.reverse.maxConnectionsPerListener} connections`);
     sock.pause();
     sock.on('error', () => {});
     const channelId = ++nextInbound;
-    const timer = setTimeout(() => { inbound.delete(channelId); entry.pendingChannels.delete(channelId); sock.destroy(); }, INBOUND_ACCEPT_TIMEOUT_MS);
+    const timer = setTimeout(() => { inbound.delete(channelId); entry.pendingChannels.delete(channelId); dropInbound(sock, 'the client did not accept the connection in time'); }, INBOUND_ACCEPT_TIMEOUT_MS);
     timer.unref?.();
     entry.open++;
     sock.once('close', () => { entry.open--; });
@@ -938,7 +1011,7 @@ export function createGatewaySession(cfg, send, log = () => {}, ctx = {}) {
     inbound.delete(m.channel_id);
     listeners.get(p.listenerId)?.pendingChannels.delete(m.channel_id);
     const id = m.gateway_id;
-    if (!Number.isInteger(id) || idInUse(id) || p.sock.destroyed || active() >= cfg.maxConnections) { p.sock.destroy(); return; }
+    if (!Number.isInteger(id) || idInUse(id) || p.sock.destroyed || active() >= cfg.maxConnections) { dropInbound(p.sock, 'the client could not take the connection'); return; }
     attachSocket(id, p.sock, { watchPeer: true });
     const rev = listeners.get(p.listenerId)?.kind === 'tcp' ? cfg.reverse : null;
     if (rev && rev.idleMs > 0) {
@@ -953,7 +1026,7 @@ export function createGatewaySession(cfg, send, log = () => {}, ctx = {}) {
     if (!p) return;
     clearTimeout(p.timer);
     inbound.delete(m.channel_id);
-    p.sock.destroy();
+    dropInbound(p.sock, typeof m.reason === 'string' && m.reason ? `the client refused the connection: ${m.reason.slice(0, 200)}` : 'the client refused the connection');
   }
 
   async function closeListener(id) {
@@ -961,7 +1034,7 @@ export function createGatewaySession(cfg, send, log = () => {}, ctx = {}) {
     if (!l) return;
     listeners.delete(id);
     l.ready = false;
-    for (const ch of l.pendingChannels) { const p = inbound.get(ch); if (p) { clearTimeout(p.timer); inbound.delete(ch); p.sock.destroy(); } }
+    for (const ch of l.pendingChannels) { const p = inbound.get(ch); if (p) { clearTimeout(p.timer); inbound.delete(ch); dropInbound(p.sock, 'the listener is closed'); } }
     const closing = l.bound ? l.bound.close() : new Promise((r) => { l.server.close(() => r()); });
     // A server finishes closing only when its connections have ended, and with half-closed connections that can need
     // messages that arrive behind this one (the client's GatewayClose): do not hold the message loop for them.
@@ -970,7 +1043,11 @@ export function createGatewaySession(cfg, send, log = () => {}, ctx = {}) {
   }
 
   return {
-    setPeerFeatures: (features) => { core.setPeerFeatures(features); peerDatagrams = Array.isArray(features) && features.includes(GATEWAY_DATAGRAM_FEATURE); },
+    setPeerFeatures: (features) => {
+      core.setPeerFeatures(features);
+      peerDatagrams = Array.isArray(features) && features.includes(GATEWAY_DATAGRAM_FEATURE);
+      peerListenEnd = Array.isArray(features) && features.includes(GATEWAY_LISTEN_END_FEATURE);
+    },
     /** A WebTransport datagram arrived from the client: [flow id][payload]. */
     handleDatagram(bytes) {
       if (closed) return;

@@ -102,8 +102,11 @@ describe('the two encoders write the same bytes (#325)', { skip: existsSync(CANO
   it('for every golden vector of every encoder, old and new: decode leniently, re-encode: identical bytes, and they are the current encoders\' bytes', () => {
     const { vectors } = read('spec/cbor-vectors.json');
     const inputs = []; const want = [];
-    for (const v of vectors) for (const side of ['js', 'js_released']) { inputs.push(Buffer.from(v[side], 'hex')); want.push(v.js); }
-    for (const v of vectors) for (const side of ['rust', 'rust_released']) { inputs.push(Buffer.from(v[side], 'hex')); want.push(v.rust); }
+    // A released side of a message that has gained an optional field since (`added_since_release`)
+    // re-encodes to `released_shape`: the current encoders' bytes for it without that field.
+    const target = (v, side, now) => (side.endsWith('_released') && v.released_shape ? v.released_shape : now);
+    for (const v of vectors) for (const side of ['js', 'js_released']) { inputs.push(Buffer.from(v[side], 'hex')); want.push(target(v, side, v.js)); }
+    for (const v of vectors) for (const side of ['rust', 'rust_released']) { inputs.push(Buffer.from(v[side], 'hex')); want.push(target(v, side, v.rust)); }
     const rust = canonVerdicts(inputs);
     rust.forEach((r, i) => { assert.equal(r, want[i], `rust ${hex(inputs[i])}`); assert.equal(jsCanon(inputs[i]), want[i], `js ${hex(inputs[i])}`); });
   });

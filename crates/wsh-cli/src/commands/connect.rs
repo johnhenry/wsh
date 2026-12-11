@@ -41,6 +41,14 @@ pub async fn run(target: &str, port: u16, identity: &str, transport: Option<&str
 
     save_last_session(&resolved, port, identity)?;
     interactive::run_session(session, &resolved.host).await?;
+    // The host ended the session on purpose (wsh #349): say so, with its reason, and exit with the
+    // status that means it rather than 0.
+    if let Some(reason) = client.shutdown_reason() {
+        eprintln!("{}", crate::commands::forward::host_ended_message(&reason));
+        let _ = client.disconnect().await;
+        crate::commands::forward::cleanup();
+        std::process::exit(crate::commands::forward::EXIT_HOST_ENDED);
+    }
     let _ = client.disconnect().await;
     info!("disconnected from {}", resolved.host);
 

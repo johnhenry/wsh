@@ -1246,6 +1246,8 @@ pub struct ListenFailPayload {
 #[serde(deny_unknown_fields)]
 pub struct ListenClosePayload {
     pub listener_id: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

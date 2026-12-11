@@ -15,12 +15,12 @@ Which messages a peer may RECEIVE without negotiating, and what to do about a me
 
 | | messages named | of |
 | --- | ---: | ---: |
-| JS host | 69 | 110 |
+| JS host | 70 | 110 |
 | JS client | 97 | 110 |
 | Rust host | 105 | 110 |
 | Rust client | 75 | 110 |
 
-62 messages are named by all four; 1 by none of them (defined in the spec, implemented nowhere yet).
+63 messages are named by all four; 1 by none of them (defined in the spec, implemented nowhere yet).
 
 ## Per message
 
@@ -65,7 +65,7 @@ Which messages a peer may RECEIVE without negotiating, and what to do about a me
 | Resume | 0x31 | yes | yes | yes | yes |
 | Rename | 0x32 | - | - | yes | - |
 | IdleWarning | 0x33 | - | yes | yes | - |
-| Shutdown | 0x34 | - | yes | yes | yes |
+| Shutdown | 0x34 | yes | yes | yes | yes |
 | Snapshot | 0x35 | - | - | yes | - |
 | Presence | 0x36 | yes | yes | yes | yes |
 | ControlChanged | 0x37 | - | yes | yes | - |

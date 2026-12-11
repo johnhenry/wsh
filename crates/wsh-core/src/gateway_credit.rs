@@ -33,6 +33,11 @@ pub const GATEWAY_RELEASED: &str = "released";
 /// it: it lists this in `ReverseAccept.features` ONLY when it actually received the operator's statement, and an operator treats the feature as
 /// negotiated for a bridge only when it stated it AND got this back (wsh #286).
 pub const GATEWAY_LOSSLESS_ACK_FEATURE: &str = "gateway-lossless-close-ack";
+
+/// A client states this in `Hello.features` (wsh #346) when it understands a `ListenClose` SENT BY
+/// THE HOST: the host ended one of its listeners on its own, with a `reason`. A client that does
+/// not state it is not told.
+pub const GATEWAY_LISTEN_END_FEATURE: &str = "gateway-listen-end";
 /// The reason a host puts on the `GatewayClose` of a connection it ends because the grant behind it (a key's `expires`) ran out (wsh #297).
 /// It is followed by a second close saying "discarded". Nothing is negotiated: to a peer that predates it the first is an ordinary half-close.
 pub const GATEWAY_EXPIRED: &str = "key expired";

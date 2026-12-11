@@ -303,6 +303,8 @@ export const TARGETS_FEATURE: 'targets';
  * `ReverseAccept.features`. Implies `gateway-credit`.
  */
 export const RELAY_GATEWAY_FEATURE: 'relay-gateway';
+/** #349: a client that treats a host's `Shutdown` as the host ending the session on purpose (stated in `Hello.features`). */
+export const SHUTDOWN_REASON_FEATURE: 'shutdown-reason';
 
 // ── Typed (object-mode) RPC channels -- wsh #85 ────────────────────────
 
@@ -2449,6 +2451,8 @@ export function gatewayFailName(code: number): string | null;
 export const GATEWAY_CREDIT_FEATURE: 'gateway-credit';
 /** The feature a side states when it understands the `GatewayClose` reason `released` (#286). */
 export const GATEWAY_LOSSLESS_FEATURE: 'gateway-lossless-close';
+/** #346: the client states this in Hello.features: it understands a ListenClose sent by the host (a listener the host ended, with a reason). */
+export const GATEWAY_LISTEN_END_FEATURE: 'gateway-listen-end';
 /** What a reverse host lists in `ReverseAccept.features` when the operator's `gateway-lossless-close` really reached it (a relay can drop the statement); an operator relies on the feature behind a relay only with this (#286). */
 export const GATEWAY_LOSSLESS_ACK_FEATURE: 'gateway-lossless-close-ack';
 /** The `GatewayClose` reason of a connection one side releases: it reads and sends nothing more, and what it already sent is still delivered (#286). */
@@ -2459,11 +2463,11 @@ export const GATEWAY_CREDIT_WINDOW: 262144;
 /**
  * Why a connection closed (#240), as `WshClient.onClose` is given it and `WshClient.closeInfo` keeps it. `source`: `'websocket'` (the socket's
  * close code and reason, such as a pipe relay's limit text), `'qmux'` (the peer's CONNECTION_CLOSE frame and its error code),
- * `'webtransport'` (the session's close code and reason, or the error text when it failed), or `'transport'` (a custom transport that did not
- * say; `code` is `null`). `reason` is at most 256 characters. `wasClean`: the peer ended it with a close handshake.
+ * `'webtransport'` (the session's close code and reason, or the error text when it failed), `'shutdown'` (the host sent a `Shutdown` with its
+ * reason, #349; `code` is `null`), or `'transport'` (a custom transport that did not say; `code` is `null`). `reason` is at most 256 characters. `wasClean`: the peer ended it with a close handshake.
  */
 export interface WshCloseInfo {
-  readonly source: 'websocket' | 'qmux' | 'webtransport' | 'transport' | (string & {});
+  readonly source: 'websocket' | 'qmux' | 'webtransport' | 'shutdown' | 'transport' | (string & {});
   readonly code: number | null;
   readonly reason: string;
   readonly wasClean: boolean;
@@ -2530,6 +2534,9 @@ export class WshClient {
 
   /** Why the last connection closed (the object `onClose` got); `null` before a close, after a close this side made, and at the next `connect()`. */
   readonly closeInfo: WshCloseInfo | null;
+
+  /** #349: the reason of the `Shutdown` the host sent before ending the connection on purpose, or `null` when none came (reset at `connect()`). */
+  readonly shutdownReason: string | null;
 
   /** Called on connection-level errors. */
   onError: ((err: Error) => void) | null;
@@ -2614,9 +2621,10 @@ export class WshClient {
    */
   openUdp(host: string, port: number, opts?: WshGatewayOpenOptions & { oversize?: 'reliable' | 'drop' }): Promise<WshUdpFlow>;
   /** Ask the host to listen on a TCP port (a reverse tunnel); needs `gateway` and the host's `gateway.reverse`. `bindAddr` is a request the host may ignore. */
-  listenTcp(port: number, opts: { bindAddr?: string; timeoutMs?: number; onConnection: (duplex: WshGatewayDuplex, info: { peer: string; peerPort: number }) => void }): Promise<{ port: number; close(): Promise<void> }>;
+  /** `closed` (#346) resolves when the listener is over: `byHost: true` with the host's reason when the HOST ended it; `byHost: false` when it was closed here or the connection ended. */
+  listenTcp(port: number, opts: { bindAddr?: string; timeoutMs?: number; onConnection: (duplex: WshGatewayDuplex, info: { peer: string; peerPort: number }) => void }): Promise<{ port: number; close(): Promise<void>; closed: Promise<{ byHost: boolean; reason: string | null }> }>;
   /** Ask the host to listen on a unix-domain socket and hand each connection to `onConnection` (OpenSSH `-R`). */
-  listenUnix(path: string, opts: { replace?: boolean; timeoutMs?: number; onConnection: (duplex: WshGatewayDuplex, info: { peer: string }) => void }): Promise<{ path: string; close(): Promise<void> }>;
+  listenUnix(path: string, opts: { replace?: boolean; timeoutMs?: number; onConnection: (duplex: WshGatewayDuplex, info: { peer: string }) => void }): Promise<{ path: string; close(): Promise<void>; closed: Promise<{ byHost: boolean; reason: string | null }> }>;
   /**
    * Node only: forward between a local endpoint and a remote one (`ssh -L` / `-R` with unix sockets and TCP ports mixed).
    * Each of `local` and `remote` is a socket path (starts with `/`, `./` or `@`) or `host:port`. With `reverse: true` the

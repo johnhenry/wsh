@@ -1095,6 +1095,132 @@ async fn a_listener_hands_out_inbound_connections() {
     }
 }
 
+/// wsh #346: a `ListenClose` from the host for a listener we still hold is the host ending it: the
+/// listener's queue ends and it says why; the session's other listeners are untouched. One for an
+/// id we no longer hold (the Rust host's acknowledgement of our own close) is not ours.
+#[tokio::test]
+async fn a_listener_the_host_ends_says_why_and_the_others_stay() {
+    let mut h = host(true);
+    let mut listeners = Vec::new();
+    for _ in 0..2 {
+        let hub = h.hub.clone();
+        let opener = tokio::spawn(async move { hub.listen(|id| listen_tcp_msg(id, 0, "")).await });
+        let lid = match h.sent().await.payload {
+            Payload::ListenRequest(l) => l.listener_id,
+            other => panic!("{other:?}"),
+        };
+        assert!(
+            h.deliver(
+                Payload::ListenOk(ListenOkPayload {
+                    listener_id: lid,
+                    actual_port: 4000 + lid as u16
+                }),
+                MsgType::ListenOk
+            )
+            .await
+        );
+        listeners.push((lid, opener.await.unwrap().unwrap()));
+    }
+    let (ended_id, mut ended) = listeners.remove(0);
+    let (kept_id, mut kept) = listeners.remove(0);
+    assert!(
+        h.deliver(
+            Payload::ListenClose(ListenClosePayload {
+                listener_id: ended_id,
+                reason: Some("stopped from the page".into()),
+            }),
+            MsgType::ListenClose
+        )
+        .await
+    );
+    assert!(ended.next().await.is_none(), "its queue ended");
+    assert_eq!(
+        ended.ended_by_host().as_deref(),
+        Some("stopped from the page")
+    );
+    // A second one for the same id is not ours any more.
+    assert!(
+        !h.deliver(
+            Payload::ListenClose(ListenClosePayload {
+                listener_id: ended_id,
+                reason: None,
+            }),
+            MsgType::ListenClose
+        )
+        .await
+    );
+    // The other listener still hands out connections, and says nothing about an end.
+    h.deliver(
+        Payload::InboundOpen(InboundOpenPayload {
+            listener_id: kept_id,
+            channel_id: 9,
+            peer_addr: "10.0.0.9".into(),
+            peer_port: 5555,
+        }),
+        MsgType::InboundOpen,
+    )
+    .await;
+    assert_eq!(kept.next().await.unwrap().channel_id, 9);
+    assert_eq!(kept.ended_by_host(), None);
+    // Our own close, then the host's acknowledgement: not an end by the host.
+    kept.close().await;
+    match h.sent().await.payload {
+        Payload::ListenClose(c) => assert_eq!((c.listener_id, c.reason), (kept_id, None)),
+        other => panic!("{other:?}"),
+    }
+    assert!(
+        !h.deliver(
+            Payload::ListenClose(ListenClosePayload {
+                listener_id: kept_id,
+                reason: None,
+            }),
+            MsgType::ListenClose
+        )
+        .await
+    );
+    // A reason the host left out still reads as the host's end.
+    let hub = h.hub.clone();
+    let opener = tokio::spawn(async move { hub.listen(|id| listen_tcp_msg(id, 0, "")).await });
+    let lid = match h.sent().await.payload {
+        Payload::ListenRequest(l) => l.listener_id,
+        other => panic!("{other:?}"),
+    };
+    h.deliver(
+        Payload::ListenOk(ListenOkPayload {
+            listener_id: lid,
+            actual_port: 4100,
+        }),
+        MsgType::ListenOk,
+    )
+    .await;
+    let mut third = opener.await.unwrap().unwrap();
+    h.deliver(
+        Payload::ListenClose(ListenClosePayload {
+            listener_id: lid,
+            reason: None,
+        }),
+        MsgType::ListenClose,
+    )
+    .await;
+    assert!(third.next().await.is_none());
+    assert_eq!(
+        third.ended_by_host().as_deref(),
+        Some("the host stopped listening")
+    );
+}
+
+/// wsh #349: the reason of the host's `Shutdown` is kept for whoever reports the end.
+#[test]
+fn the_hosts_shutdown_reason_is_kept() {
+    let hub = GatewayHub::default();
+    assert_eq!(hub.shutdown_reason(), None);
+    hub.set_shutdown_reason("the person at the page clicked Disconnect");
+    assert_eq!(
+        hub.shutdown_reason().as_deref(),
+        Some("the person at the page clicked Disconnect")
+    );
+}
+
 #[tokio::test]
 async fn a_refused_listen_says_why() {
     let mut h = host(true);

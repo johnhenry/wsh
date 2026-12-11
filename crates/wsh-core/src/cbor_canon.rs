@@ -446,13 +446,16 @@ mod tests {
                 n += 1;
             }
             // what the released encoders wrote re-encodes to what this one writes: JS from `js_released`, Rust from `rust_released`
+            // (a field added after they were recorded, #346, is compared without it: `released_shape`)
+            let shape = vec["released_shape"].as_str();
             assert_eq!(
                 canon_of("js_released"),
-                hex::decode(vec["js"].as_str().unwrap()).unwrap(),
+                hex::decode(shape.unwrap_or_else(|| vec["js"].as_str().unwrap())).unwrap(),
                 "{name}: js_released"
             );
             let released_rust = canon_of("rust_released");
-            let current_rust = hex::decode(vec["rust"].as_str().unwrap()).unwrap();
+            let current_rust =
+                hex::decode(shape.unwrap_or_else(|| vec["rust"].as_str().unwrap())).unwrap();
             assert_eq!(released_rust, current_rust, "{name}: rust_released");
         }
         assert!(n >= 400, "{n}");

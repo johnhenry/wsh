@@ -994,6 +994,7 @@ Category: **gateway**
 | Field | Type | Required | Default |
 |-------|------|----------|---------|
 | `listener_id` | `u32` | yes | — |
+| `reason` | `string` | no | — |
 
 ### GatewayData (`0x7e`)
 
