@@ -569,3 +569,87 @@ describe('wsh -L / -R against the Rust wsh-server (Rust on both ends)', { skip: 
     await until(() => !existsSync(remote), 'the server removed its socket');
   });
 });
+
+// ── a reverse dynamic forward (#355): -R [bind:]PORT with no destination, SOCKS5 on this machine ─────────────
+
+/** A SOCKS5 client: greeting, CONNECT to `dest` ({ ip } or { name }) and `destPort`, then `payload` (sent with the
+ *  request when `pipelined`). Resolves { rep, answer } (answer: the first bytes after the reply, if any). */
+function socks5(port, dest, destPort, payload, { cmd = 1, pipelined = false } = {}) {
+  return new Promise((resolve, reject) => {
+    const s = net.connect(port, '127.0.0.1');
+    let buf = Buffer.alloc(0); let stage = 0; let rep = null;
+    const addr = dest.ip ? Buffer.from([1, ...dest.ip.split('.').map(Number)]) : Buffer.concat([Buffer.from([3, dest.name.length]), Buffer.from(dest.name)]);
+    const req = Buffer.concat([Buffer.from([5, cmd, 0]), addr, Buffer.from([destPort >> 8, destPort & 255])]);
+    s.on('connect', () => { s.write(Buffer.from([5, 1, 0])); if (pipelined) s.write(Buffer.concat([req, Buffer.from(payload)])); });
+    s.on('data', (d) => {
+      buf = Buffer.concat([buf, d]);
+      if (stage === 0 && buf.length >= 2) {
+        if (buf[1] !== 0) { resolve({ method: buf[1] }); s.destroy(); return; }
+        buf = buf.subarray(2); stage = 1;
+        if (!pipelined) s.write(req);
+      }
+      if (stage === 1 && buf.length >= 10) {
+        rep = buf[1]; buf = buf.subarray(10); stage = 2;
+        if (rep !== 0) { resolve({ rep }); s.destroy(); return; }
+        if (!pipelined) s.write(payload);
+      }
+      if (stage === 2 && buf.length) { resolve({ rep, answer: buf.toString() }); s.destroy(); }
+    });
+    s.on('error', reject);
+    s.on('close', () => { if (rep !== null && stage < 2) resolve({ rep }); });
+  });
+}
+
+describe('wsh -R PORT (no destination): a reverse dynamic forward, SOCKS5 answered on this machine (#355)', { skip: !existsSync(SERVER_BIN) && `no wsh-server at ${SERVER_BIN}` }, () => {
+  async function world(rules) {
+    const h = makeHome();
+    const origin = net.createServer((s) => { s.on('data', (d) => s.write(Buffer.concat([Buffer.from('origin:'), d]))); s.on('error', () => {}); });
+    await new Promise((r) => origin.listen(0, '127.0.0.1', r)); closers.push(async () => origin.close());
+    const { port, certFile } = await startRustServer(h, '[gateway]\nenabled = true\nenable_reverse_tunnels = true\n');
+    const free = net.createServer(); await new Promise((r) => free.listen(0, '127.0.0.1', r)); const rport = free.address().port; await new Promise((r) => free.close(r));
+    const fwd = await wshBackground(['-t', 'ws', '-p', String(port), ...rules.flatMap((r) => ['--dynamic-allow', r]), '-N', '-R', String(rport), 'localhost'], { home: h.home, env: { SSL_CERT_FILE: certFile }, ready: /host is listening/ });
+    return { fwd, rport, originPort: origin.address().port };
+  }
+
+  it('a destination a rule names is dialled by this machine: bytes both ways, by address, and with the request and data in one write', async () => {
+    const { fwd, rport, originPort } = await world(['127.0.0.1']);
+    assert.match(fwd.stderr(), /SOCKS5/);
+    assert.deepEqual(await socks5(rport, { ip: '127.0.0.1' }, originPort, 'one'), { rep: 0, answer: 'origin:one' });
+    assert.deepEqual(await socks5(rport, { ip: '127.0.0.1' }, originPort, 'two', { pipelined: true }), { rep: 0, answer: 'origin:two' });
+    assert.deepEqual(await socks5(rport, { name: '127.0.0.1' }, originPort, 'three'), { rep: 0, answer: 'origin:three' });
+    await fwd.stop();
+  });
+
+  it('nothing no rule names: another port, the wildcard to loopback, and a NAME that resolves to loopback are refused (0x02) and said', async () => {
+    for (const [rules, dest] of [[['127.0.0.1:1'], { ip: '127.0.0.1' }], [['*'], { ip: '127.0.0.1' }], [['localhost'], { name: 'localhost' }]]) {
+      const { fwd, rport, originPort } = await world(rules);
+      assert.deepEqual(await socks5(rport, dest, originPort, 'x'), { rep: 2 }, `${rules} -> ${JSON.stringify(dest)}`);
+      await until(() => /SOCKS5\): .*refused: no --dynamic-allow rule/.test(fwd.stderr()), `the refusal said (${fwd.stderr()})`);
+      await fwd.stop();
+    }
+  });
+
+  it('BIND and UDP ASSOCIATE are refused as not supported (0x07); a client that offers no "no authentication" gets 0xff', async () => {
+    const { fwd, rport, originPort } = await world(['127.0.0.1']);
+    assert.deepEqual(await socks5(rport, { ip: '127.0.0.1' }, originPort, 'x', { cmd: 2 }), { rep: 7 });
+    assert.deepEqual(await socks5(rport, { ip: '127.0.0.1' }, originPort, 'x', { cmd: 3 }), { rep: 7 });
+    const method = await new Promise((resolve) => { const s = net.connect(rport, '127.0.0.1'); s.on('connect', () => s.write(Buffer.from([5, 1, 2]))); s.on('data', (d) => { resolve(d[1]); s.destroy(); }); });
+    assert.equal(method, 0xff);
+    await fwd.stop();
+  });
+
+  it('command-line mistakes: a dynamic -R without --dynamic-allow, --dynamic-allow without one, a rule that does not parse (exit 2)', async () => {
+    const h = makeHome();
+    for (const [args, re] of [
+      [['-N', '-R', '1080', 'alice@h'], /needs at least one --dynamic-allow/],
+      [['--dynamic-allow', '*', '-N', '-R', '9000:127.0.0.1:22', 'alice@h'], /applies to a dynamic forward/],
+      [['--dynamic-allow', '*', 'alice@h'], /applies to a dynamic forward/],
+      [['--dynamic-allow', 'example.com:99999', '-N', '-R', '1080', 'alice@h'], /--dynamic-allow example\.com:99999/],
+      [['-N', '-R', '/tmp/x.sock', 'alice@h'], /TCP port, not a socket/],
+    ]) {
+      const r = await wsh(args, { home: h.home, timeoutMs: 10_000 });
+      assert.equal(r.code, 2, `${args.join(' ')} -> ${r.stderr}`);
+      assert.match(r.stderr, re, args.join(' '));
+    }
+  });
+});

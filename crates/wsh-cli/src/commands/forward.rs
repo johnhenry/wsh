@@ -177,8 +177,14 @@ pub enum RemoteListen {
 /// What `wsh` connects to when the host hands it a connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LocalTarget {
-    Tcp { host: String, port: u16 },
+    Tcp {
+        host: String,
+        port: u16,
+    },
     Unix(String),
+    /// A reverse dynamic forward (`-R [bind:]PORT`, wsh #355): each connection carries a SOCKS5 request, and this machine
+    /// dials it under `--dynamic-allow`.
+    Socks,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -287,7 +293,7 @@ const USAGE_L: &str = "expected [bind_addr:]port:host:hostport, /local.sock:/rem
 [bind_addr:]port:/remote.sock, /local.sock:host:hostport, or either local end with \
 :endpoint=NAME";
 const USAGE_R: &str = "expected [bind_addr:]port:host:hostport, /remote.sock:/local.sock, \
-/remote.sock:host:hostport, or [bind_addr:]port:/local.sock";
+/remote.sock:host:hostport, [bind_addr:]port:/local.sock, or [bind_addr:]port alone (a dynamic forward: SOCKS5)";
 
 /// Parse a `-L` spec.
 pub fn parse_local(spec: &str) -> Result<Local, String> {
@@ -338,13 +344,47 @@ pub fn parse_local(spec: &str) -> Result<Local, String> {
 /// Parse a `-R` spec.
 pub fn parse_remote(spec: &str) -> Result<Remote, String> {
     let t = tokens(spec);
-    if t.len() < 2 {
-        return Err(USAGE_R.into());
-    }
     if t.last().is_some_and(|l| l.starts_with("endpoint=")) {
         return Err(
             "a named endpoint is something a host offers; the host cannot listen on one".into(),
         );
+    }
+    // `-R [bind:]PORT` with no destination: a reverse dynamic forward (wsh #355, OpenSSH's `ssh -R port`).
+    if t.len() == 1 && t[0].starts_with(['/', '@']) {
+        return Err(
+            "a dynamic forward (no destination) listens on a TCP port, not a socket".into(),
+        );
+    }
+    let names_a_local_end = t
+        .last()
+        .is_some_and(|l| l.starts_with('/') || l.starts_with('@'));
+    if (t.len() == 1 || t.len() == 2) && !names_a_local_end {
+        if t.first()
+            .is_some_and(|f| f.starts_with('/') || f.starts_with('@'))
+        {
+            return Err(
+                "a dynamic forward (no destination) listens on a TCP port, not a socket".into(),
+            );
+        }
+        let listen = match t.as_slice() {
+            [p] => RemoteListen::Tcp {
+                bind: "127.0.0.1".into(),
+                port: port(p, "the remote port")?,
+            },
+            [bind, p] => RemoteListen::Tcp {
+                bind: host_ok(bind)?,
+                port: port(p, "the remote port")?,
+            },
+            _ => return Err(USAGE_R.into()),
+        };
+        return Ok(Remote {
+            spec: spec.to_string(),
+            listen,
+            target: LocalTarget::Socks,
+        });
+    }
+    if t.len() < 2 {
+        return Err(USAGE_R.into());
     }
     let n = t.len();
     let last = &t[n - 1];
@@ -775,6 +815,7 @@ async fn start_remote(
         match &r.target {
             LocalTarget::Tcp { host, port } => format!("{host}:{port}"),
             LocalTarget::Unix(p) => p.clone(),
+            LocalTarget::Socks => "SOCKS5: this machine dials what --dynamic-allow allows".into(),
         }
     );
     let target = r.target.clone();
@@ -791,6 +832,10 @@ async fn start_remote(
             let spec = spec.clone();
             tokio::spawn(async move {
                 let _permit = permit;
+                if target == LocalTarget::Socks {
+                    serve_dynamic(pending, &spec).await;
+                    return;
+                }
                 match connect_local(&target).await {
                     // The local end of a `-R` is a service that answers: one that finished and closed completely is
                     // the ordinary end of a response, and the caller may still be reading it, so a `discarded` close
@@ -835,6 +880,58 @@ async fn start_remote(
     Ok(())
 }
 
+/// One connection of a dynamic forward (wsh #355): the SOCKS5 handshake, the dial under `--dynamic-allow`, then the bytes.
+async fn serve_dynamic(pending: wsh_client::PendingInbound, spec: &str) {
+    let Some(rules) = DYNAMIC.get() else {
+        pending.reject("no --dynamic-allow rules").await;
+        return;
+    };
+    let Ok(stream) = pending.accept().await else {
+        return;
+    };
+    match crate::commands::socks::handshake(&stream, rules).await {
+        Ok(c) => {
+            if !c.early.is_empty() {
+                use tokio::io::AsyncWriteExt;
+                let mut sock = c.sock;
+                if sock.write_all(&c.early).await.is_err() {
+                    return;
+                }
+                let _ = stream
+                    .pump_answering(sock, Some(DEFAULT_HALF_CLOSE_IDLE), answering_probe())
+                    .await;
+            } else {
+                let _ = stream
+                    .pump_answering(c.sock, Some(DEFAULT_HALF_CLOSE_IDLE), answering_probe())
+                    .await;
+            }
+        }
+        Err(why) => eprintln!("wsh: -R {spec} (SOCKS5): {why}"),
+    }
+}
+
+static DYNAMIC: OnceLock<crate::commands::socks::DynamicRules> = OnceLock::new();
+
+/// The `--dynamic-allow` rules, checked: required with a dynamic `-R`, refused without one.
+pub fn set_dynamic_rules(config: &ForwardConfig, rules: &[String]) -> Result<(), String> {
+    let dynamic = config
+        .remotes
+        .iter()
+        .any(|r| r.target == LocalTarget::Socks);
+    if !dynamic {
+        if rules.is_empty() {
+            return Ok(());
+        }
+        return Err(
+            "--dynamic-allow applies to a dynamic forward: -R [bind:]PORT with no destination"
+                .into(),
+        );
+    }
+    let built = crate::commands::socks::DynamicRules::new(rules)?;
+    let _ = DYNAMIC.set(built);
+    Ok(())
+}
+
 #[allow(non_camel_case_types)]
 enum Local_ {
     Tcp(TcpStream),
@@ -854,6 +951,9 @@ async fn connect_local(t: &LocalTarget) -> std::io::Result<Local_> {
         #[cfg(not(unix))]
         LocalTarget::Unix(_) => Err(std::io::Error::other(
             "local unix sockets are not available on this platform",
+        )),
+        LocalTarget::Socks => Err(std::io::Error::other(
+            "a dynamic forward has no fixed local end",
         )),
     }
 }
@@ -960,6 +1060,50 @@ async fn wait_for_exit(client: &WshClient) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_remote_spec_with_no_destination_is_a_dynamic_forward() {
+        let r = parse_remote("1080").unwrap();
+        assert_eq!(r.target, LocalTarget::Socks);
+        assert_eq!(
+            r.listen,
+            RemoteListen::Tcp {
+                bind: "127.0.0.1".into(),
+                port: 1080
+            }
+        );
+        let r = parse_remote("0.0.0.0:1080").unwrap();
+        assert_eq!(
+            r.listen,
+            RemoteListen::Tcp {
+                bind: "0.0.0.0".into(),
+                port: 1080
+            }
+        );
+        assert_eq!(r.target, LocalTarget::Socks);
+        assert!(parse_remote("/tmp/r.sock")
+            .unwrap_err()
+            .contains("TCP port"));
+        // the other forms are unchanged
+        assert_eq!(
+            parse_remote("8080:/tmp/l.sock").unwrap().target,
+            LocalTarget::Unix("/tmp/l.sock".into())
+        );
+        assert!(matches!(
+            parse_remote("8080:127.0.0.1:80").unwrap().target,
+            LocalTarget::Tcp { .. }
+        ));
+        // rules: required with a dynamic -R, refused without one
+        let dynamic = ForwardConfig::parse(&[], &["1080".to_string()], false).unwrap();
+        assert!(set_dynamic_rules(&dynamic, &[])
+            .unwrap_err()
+            .contains("--dynamic-allow"));
+        let fixed = ForwardConfig::parse(&[], &["8080:127.0.0.1:80".to_string()], false).unwrap();
+        assert!(set_dynamic_rules(&fixed, &["*".to_string()])
+            .unwrap_err()
+            .contains("applies to a dynamic forward"));
+        assert!(set_dynamic_rules(&fixed, &[]).is_ok());
+    }
 
     #[test]
     fn a_relay_bridge_carries_tcp_targets_and_tcp_ports_only() {
@@ -1191,7 +1335,8 @@ mod tests {
             .unwrap_err()
             .contains("cannot listen"));
         assert!(parse_remote("9000:@abstract").is_err());
-        assert!(parse_remote("9000").is_err());
+        // `-R 9000` alone is a dynamic forward now (#355), not a mistake.
+        assert_eq!(parse_remote("9000").unwrap().target, LocalTarget::Socks);
     }
 
     #[test]

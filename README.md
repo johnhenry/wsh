@@ -2921,7 +2921,17 @@ wsh -N -L /tmp/db.sock:db.internal:5432 alice@host             # local unix sock
 wsh -N -L /tmp/docker.sock:endpoint=docker --via wss://relay/r/<id> alice@tab.example   # a NAMED ENDPOINT of an in-page host
 wsh -N -R /run/user/1000/wsh/app.sock:127.0.0.1:3000 alice@host # the HOST listens on a unix socket; connections come here
 wsh -N -R 9000:localhost:3000 alice@host                        # the host listens on a TCP port (loopback by default)
+wsh -N -R 1080 --dynamic-allow 192.168.1.0/24 alice@host        # a reverse DYNAMIC forward: SOCKS5 on the host, dialled HERE
 ```
+
+**A reverse dynamic forward** (`-R [bind:]PORT` with no destination, OpenSSH's `ssh -R port`, #355): the host listens on
+PORT, and each connection it hands back starts with a SOCKS5 request that **this** machine answers and dials. It is how a
+host lends its guests this machine's network. What may be reached is only what `--dynamic-allow RULE` names (repeatable,
+required; the `--relay-gateway-allow` rule syntax: `HOST`, `HOST:PORT`, `CIDR[:PORT]`, `*`), checked like the gateway's
+destinations: a loopback, private, link-local or metadata address only when a rule names it (`*` never does), and a name
+is resolved once here and connected to as resolved. `CONNECT` with no authentication only; `BIND` and `UDP ASSOCIATE` get
+"command not supported" (0x07), a refused destination 0x02. No wire change: it is an ordinary `-R` whose local end is a
+SOCKS5 server. Rust CLI only.
 
 A named endpoint is written `endpoint=NAME` as the remote end of `-L` (`NAME`: letters, digits, `.`, `_`, `-`; at most 64).
 The `=` cannot occur in a host name, a port or a path, so it can never be mistaken for a host called "endpoint" (that is

@@ -22,5 +22,6 @@ pub mod scp;
 pub mod sessions;
 pub mod sftp;
 pub mod share;
+pub mod socks;
 pub mod targets;
 pub mod tools;
