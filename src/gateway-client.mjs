@@ -14,6 +14,11 @@ import {
   gatewayData as gatewayDataMsg, gatewayCredit as gatewayCreditMsg, gatewayClose as gatewayCloseMsg,
 } from './messages.mjs';
 import { GatewayChannel, GATEWAY_CREDIT_FEATURE, GATEWAY_LOSSLESS_FEATURE, assertHalfCloseIdleMs } from './gateway-channel.mjs';
+
+/** How a listener of ours ended (#346): `byHost` true when the HOST ended it (with its `reason`); false when we closed it or the connection ended. */
+function endedSignal(entry) {
+  entry.closedPromise = new Promise((resolve) => { entry.settleClosed = (v) => { entry.settleClosed = () => {}; resolve(v); }; });
+}
 import { UdpFlow, decodeDatagram } from './gateway-datagram.mjs';
 import { GATEWAY_FAIL_FIVE_NOTE } from './gateway-errors.mjs';
 
@@ -220,8 +225,10 @@ export class GatewayConnections {
 
   /**
    * Ask the host to listen on a TCP port (a reverse tunnel) and hand each inbound connection to `onConnection(duplex, { peer, peerPort })`.
+   * `closed` (#346) resolves once the listener is over: `{ byHost: true, reason }` when the HOST ended it (a host that serves `gateway-listen-end`),
+   * `{ byHost: false, reason }` when it was closed here or the connection ended.
    * @param {number} port @param {{ bindAddr?: string, onConnection: Function, timeoutMs?: number }} opts
-   * @returns {Promise<{ port: number, close: () => Promise<void> }>}
+   * @returns {Promise<{ port: number, close: () => Promise<void>, closed: Promise<{ byHost: boolean, reason: string | null }> }>}
    */
   async listenTcp(port, { bindAddr, onConnection, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
     this.#need('gateway', 'reverse tunnels (ListenRequest)');
@@ -229,6 +236,7 @@ export class GatewayConnections {
     if (typeof onConnection !== 'function') throw new TypeError('listenTcp: onConnection is required');
     const id = this.#id();
     const entry = { onConnection, path: '', closed: false, actualPort: 0 };
+    endedSignal(entry);
     const answered = new Promise((resolve, reject) => {
       entry.resolve = resolve; entry.reject = reject;
       entry.timer = setTimeout(() => { this.#listeners.delete(id); reject(new GatewayError('the host did not answer the listen request in time', 5)); }, timeoutMs);
@@ -242,10 +250,12 @@ export class GatewayConnections {
     } catch (e) { this.#listeners.delete(id); throw e; }
     return {
       port: entry.actualPort,
+      closed: entry.closedPromise,
       close: async () => {
         if (entry.closed) return;
         entry.closed = true;
         this.#listeners.delete(id);
+        entry.settleClosed({ byHost: false, reason: null });
         await this.#send(listenCloseMsg({ listenerId: id })).catch(() => {});
       },
     };
@@ -263,6 +273,7 @@ export class GatewayConnections {
     if (typeof onConnection !== 'function') throw new TypeError('listenUnix: onConnection is required');
     const id = this.#id();
     const entry = { onConnection, path, closed: false };
+    endedSignal(entry);
     const answered = new Promise((resolve, reject) => {
       entry.resolve = resolve; entry.reject = reject;
       entry.timer = setTimeout(() => { this.#listeners.delete(id); reject(new GatewayError('the host did not answer the listen request in time', 5)); }, timeoutMs);
@@ -276,10 +287,12 @@ export class GatewayConnections {
     } catch (e) { this.#listeners.delete(id); throw e; }
     return {
       path,
+      closed: entry.closedPromise,
       close: async () => {
         if (entry.closed) return;
         entry.closed = true;
         this.#listeners.delete(id);
+        entry.settleClosed({ byHost: false, reason: null });
         await this.#send(listenCloseMsg({ listenerId: id })).catch(() => {});
       },
     };
@@ -324,6 +337,15 @@ export class GatewayConnections {
         l.reject(new GatewayError(m.reason || 'refused by the host', 4));
         return true;
       }
+      case MSG.LISTEN_CLOSE: {
+        // #346: the HOST ended a listener of ours (we stated gateway-listen-end). It is gone on the host already: nothing is sent back.
+        const l = this.#listeners.get(m.listener_id);
+        if (!l || l.resolve) return false;
+        l.closed = true;
+        this.#listeners.delete(m.listener_id);
+        l.settleClosed({ byHost: true, reason: typeof m.reason === 'string' && m.reason ? m.reason : 'the host stopped listening' });
+        return true;
+      }
       case MSG.INBOUND_OPEN: {
         const l = this.#listeners.get(m.listener_id);
         if (!l) return false;
@@ -345,7 +367,7 @@ export class GatewayConnections {
   abandonAll(reason = 'connection closed') {
     for (const o of this.#opening.values()) { clearTimeout(o.timer); o.reject(new GatewayError(reason, 6)); }
     this.#opening.clear();
-    for (const l of this.#listeners.values()) { clearTimeout(l.timer); l.reject?.(new GatewayError(reason, 6)); }
+    for (const l of this.#listeners.values()) { clearTimeout(l.timer); l.reject?.(new GatewayError(reason, 6)); l.settleClosed?.({ byHost: false, reason }); }
     this.#listeners.clear();
     for (const c of [...this.#channels.values()]) c.abandon(reason);
     this.#channels.clear();

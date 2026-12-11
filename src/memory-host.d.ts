@@ -72,7 +72,9 @@ export interface WshMemoryHostOptions {
    */
   endpoints?: Record<string, WshMemoryEndpointHandler | { open: WshMemoryEndpointHandler; authorize?: (who: { username: string | null; fingerprint: string | null }) => boolean | Promise<boolean>; halfCloseIdleMs?: number }>;
   /**
-   * #299: the gateway (TCP, DNS, UDP, reverse tunnels) over a network YOU supply, for a host that has no sockets. Off unless given, then default-deny: `allow` is required.
+   * #299: the gateway (TCP, DNS, UDP, reverse tunnels) over a network YOU supply, for a host that has no sockets. Off unless given, then default-deny: `allow` is required
+   * whenever the network can reach out (`connectTcp`, `resolve` or `openUdp`); a network with only `listenTcp` (a gateway that serves `wsh -R` and nothing else) may leave it out (#347).
+   * Each network method is told `who` asked (#348); `listenTcp` can end its listener itself with `end(reason)` (#346).
    * `network` is `{ connectTcp, resolve, openUdp, listenTcp }` (each optional, one required; bytes as web streams). The destination policy is wsh's, applied BEFORE the
    * network is called and to the address the network's `resolve` answered with (the one `connectTcp` then receives; the name is never passed on); the network's own
    * non-public addresses are refused until `allowPrivate` names them. `udp`, `dns` and `reverse` are each off unless given and also need their network method. Same
@@ -157,15 +159,18 @@ export interface WshMemoryHost {
   readonly hostFingerprint: Promise<string | null>;
   /** A `WebSocket` constructor that dials this host. */
   readonly WebSocket: new (url?: string) => any;
-  /** Serve any pre-upgraded socket (see `createSocketPair()`). */
-  accept(socket: WshAcceptableSocket, options?: WshAcceptOptions): Promise<{ close(): void }>;
+  /** Serve any pre-upgraded socket (see `createSocketPair()`). The handle's `close(reason?)` drops that connection; with a reason the client is told first (#349). */
+  accept(socket: WshAcceptableSocket, options?: WshAcceptOptions): Promise<{ close(reason?: string): Promise<void> }>;
   socketPair: typeof createSocketPair;
   /** A `WshClient` whose transport is this host: `await client.connect(host.url, { username, keyPair, transport: 'ws' })`. */
   createClient(options?: ConstructorParameters<typeof WshClient>[0]): WshClient;
   /** `createClient()` and `connect()` in one. */
   connect(credentials: WshMemoryConnectOptions): Promise<WshClient>;
-  /** Drop every connection. */
-  close(): Promise<void>;
+  /**
+   * Drop every connection. With a `reason` (#349) each logged-in client is first told the host ended the session on purpose (a `Shutdown` carrying it, best
+   * effort, bounded): the Rust CLI then says `the host ended the session: <reason>` and exits with status 3 instead of reporting a lost connection.
+   */
+  close(reason?: string): Promise<void>;
 }
 
 /** Two connected in-memory WebSocket-like sockets. */

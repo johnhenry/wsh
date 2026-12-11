@@ -19,7 +19,7 @@ import {
   MSG, serverHello, challenge, authOk, authFail, openOk, openFail, sessionData,
   exit as exitMsg, close as closeMsg, encryptedFrame as encryptedFrameMsg, pong, fileResult, fileChunk, mcpTools, mcpResult,
   presence as presenceMsg, error as errorMsg, sessionList, detachOk, detachFail, reversePeers, reverseReject,
-  targetList as targetListMsg, gatewayFail, listenFail, gatewayCredit,
+  targetList as targetListMsg, gatewayFail, listenFail, gatewayCredit, shutdown as shutdownMsg,
 } from '../messages.gen.mjs';
 import {
   generateNonce, verifyChallenge, fingerprint, importPublicKeyRaw,
@@ -1603,6 +1603,24 @@ export function createConnectionFactory(cfg) {
       receiveMessage(msg) { if (!state.closed && waitForPeer) armLoginDeadline(); if (!state.closed) chain = chain.then(() => handle(msg)).catch((e) => log(`handler error: ${e.message}`)); },
       bindStream: bindDataStream,
       close() { shutdownAfterQueue('transport closed'); },
+      /**
+       * #349: the EMBEDDER ends this connection on purpose. A logged-in client is told why (a `Shutdown` with `reason`, best effort and bounded like every
+       * final message), after the messages already queued; then the connection closes as `close()` does. Resolves once the notice went (or could not).
+       */
+      end(reason) {
+        if (state.closed) return Promise.resolve();
+        const why = String(reason ?? '').slice(0, 200) || 'the host ended the session';
+        // Behind what is queued, but not for ever: a handler that is stuck does not hold the embedder's close.
+        let timer;
+        const queued = Promise.race([chain.catch(() => {}), new Promise((r) => { timer = setTimeout(r, FINAL_MESSAGE_DRAIN_MS); })]).finally(() => clearTimeout(timer));
+        const done = queued.then(async () => {
+          if (state.closed) return;
+          if (state.authed) await boundedFinal(send(shutdownMsg({ reason: why })));
+          shutdown(`ended by the host: ${why}`);
+        });
+        chain = done.catch(() => {});
+        return done.catch(() => {});
+      },
     };
   };
 }

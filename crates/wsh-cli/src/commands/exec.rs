@@ -94,10 +94,21 @@ pub async fn run(
 
     let code = match exit_code {
         Some(code) => code,
-        None => {
-            eprintln!("wsh: the connection closed before the command reported an exit status");
-            255
-        }
+        // Every status is the command's to use, so the host's own end of the session (wsh #349)
+        // keeps 255 and is told apart by what is said.
+        None => match client.shutdown_reason() {
+            Some(reason) => {
+                eprintln!(
+                    "{} (before the command reported an exit status)",
+                    crate::commands::forward::host_ended_message(&reason)
+                );
+                255
+            }
+            None => {
+                eprintln!("wsh: the connection closed before the command reported an exit status");
+                255
+            }
+        },
     };
     if code != 0 {
         eprintln!("wsh: remote command exited with code {code}");

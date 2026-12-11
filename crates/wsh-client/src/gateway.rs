@@ -804,18 +804,30 @@ impl PendingInbound {
     }
 }
 
+/// Why the HOST ended a listener (wsh #346): set when its `ListenClose` arrives, before the
+/// listener's queue is closed, so it is there when `next()` returns `None`.
+type EndReason = Arc<Mutex<Option<String>>>;
+
 /// A listener the host holds for us.
 pub struct GatewayListener {
     hub: Arc<GatewayHub>,
     listener_id: u32,
     actual_port: u16,
     rx: mpsc::UnboundedReceiver<InboundOpenPayload>,
+    ended: EndReason,
 }
 
 impl GatewayListener {
     /// The port the host bound (0 for a unix socket).
     pub fn actual_port(&self) -> u16 {
         self.actual_port
+    }
+
+    /// Why the host ended this listener on its own (wsh #346), once `next()` has returned `None`
+    /// because of it; `None` when it was not the host's doing (this side closed it, or the
+    /// connection to the host ended). Only a host that serves `gateway-listen-end` says so.
+    pub fn ended_by_host(&self) -> Option<String> {
+        self.ended.lock().expect("listener").clone()
     }
 
     /// The next connection the host accepted, or `None` once the listener is closed.
@@ -849,7 +861,10 @@ impl Drop for GatewayListener {
         {
             hub.send_nowait(Envelope {
                 msg_type: MsgType::ListenClose,
-                payload: Payload::ListenClose(ListenClosePayload { listener_id: id }),
+                payload: Payload::ListenClose(ListenClosePayload {
+                    listener_id: id,
+                    reason: None,
+                }),
             });
         }
     }
@@ -869,7 +884,7 @@ struct HubState {
     >,
     conns: HashMap<u32, Arc<ConnShared>>,
     pending_listen: HashMap<u32, oneshot::Sender<Result<u16, String>>>,
-    listeners: HashMap<u32, mpsc::UnboundedSender<InboundOpenPayload>>,
+    listeners: HashMap<u32, (mpsc::UnboundedSender<InboundOpenPayload>, EndReason)>,
 }
 
 /// Every gateway connection and listener of one client connection.
@@ -884,6 +899,9 @@ pub(crate) struct GatewayHub {
     /// Folders this client offers to the host (#159): the hub already holds the connection's
     /// outgoing sender and is told when the connection ends, which is all shares need.
     pub(crate) shares: crate::share::ShareHub,
+    /// The reason of a `Shutdown` the host sent (wsh #349): kept here, with the rest of what one
+    /// connection's dispatch loop knows about its end, so `WshClient::shutdown_reason` can read it.
+    shutdown_reason: Mutex<Option<String>>,
 }
 
 impl Default for GatewayHub {
@@ -902,8 +920,19 @@ impl GatewayHub {
             budget: AtomicUsize::new(0),
             state: Mutex::new(HubState::default()),
             shares: crate::share::ShareHub::new(out.clone()),
+            shutdown_reason: Mutex::new(None),
             out,
         }
+    }
+
+    /// The host said it is ending the connection, and why (wsh #349).
+    pub(crate) fn set_shutdown_reason(&self, reason: &str) {
+        *self.shutdown_reason.lock().expect("hub") = Some(reason.to_string());
+    }
+
+    /// The reason of the host's `Shutdown`, if one came.
+    pub(crate) fn shutdown_reason(&self) -> Option<String> {
+        self.shutdown_reason.lock().expect("hub").clone()
     }
 
     /// Credit is on when the host advertised `gateway-credit` (we always list it in `Hello`).
@@ -1002,11 +1031,14 @@ impl GatewayHub {
         let listener_id = self.alloc_id()?;
         let (tx, rx) = oneshot::channel();
         let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
+        let ended: EndReason = Arc::new(Mutex::new(None));
         {
             let mut state = self.state.lock().expect("hub");
             state.pending_listen.insert(listener_id, tx);
             // Registered now: an InboundOpen can follow ListenOk in the same burst.
-            state.listeners.insert(listener_id, inbound_tx);
+            state
+                .listeners
+                .insert(listener_id, (inbound_tx, ended.clone()));
         }
         let cleanup = |hub: &GatewayHub| {
             let mut state = hub.state.lock().expect("hub");
@@ -1023,6 +1055,7 @@ impl GatewayHub {
                 listener_id,
                 actual_port,
                 rx: inbound_rx,
+                ended,
             }),
             Ok(Ok(Err(reason))) => {
                 cleanup(self);
@@ -1050,7 +1083,10 @@ impl GatewayHub {
         if had {
             self.send(Envelope {
                 msg_type: MsgType::ListenClose,
-                payload: Payload::ListenClose(ListenClosePayload { listener_id }),
+                payload: Payload::ListenClose(ListenClosePayload {
+                    listener_id,
+                    reason: None,
+                }),
             })
             .await;
         }
@@ -1186,6 +1222,32 @@ impl GatewayHub {
                     None => false,
                 }
             }
+            Payload::ListenClose(c) => {
+                // The host ended a listener we still hold (wsh #346). One for an id we no longer
+                // hold is the Rust host's acknowledgement of our own close: not ours to act on.
+                let entry = {
+                    let mut state = self.state.lock().expect("hub");
+                    if state.pending_listen.contains_key(&c.listener_id) {
+                        None
+                    } else {
+                        state.listeners.remove(&c.listener_id)
+                    }
+                };
+                match entry {
+                    Some((tx, ended)) => {
+                        *ended.lock().expect("listener") = Some(
+                            c.reason
+                                .clone()
+                                .filter(|r| !r.is_empty())
+                                .unwrap_or_else(|| "the host stopped listening".into()),
+                        );
+                        // Dropping the sender ends the listener's queue: `next()` returns `None`.
+                        drop(tx);
+                        true
+                    }
+                    None => false,
+                }
+            }
             Payload::InboundOpen(o) => {
                 let tx = self
                     .state
@@ -1193,7 +1255,7 @@ impl GatewayHub {
                     .expect("hub")
                     .listeners
                     .get(&o.listener_id)
-                    .cloned();
+                    .map(|(tx, _)| tx.clone());
                 match tx {
                     Some(tx) => {
                         if tx.send(o.clone()).is_err() {

@@ -714,11 +714,10 @@ export function listenFail({ listenerId, reason } = {}) {
   };
 }
 
-export function listenClose({ listenerId } = {}) {
-  return {
-    type: MSG.LISTEN_CLOSE,
-    listener_id: listenerId,
-  };
+export function listenClose({ listenerId, reason } = {}) {
+  const msg = { type: MSG.LISTEN_CLOSE, listener_id: listenerId };
+  if (reason !== undefined) msg.reason = reason;
+  return msg;
 }
 
 export function gatewayData({ gatewayId, data } = {}) {

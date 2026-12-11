@@ -174,6 +174,8 @@ export interface WshConnection {
   /** #253: the far side of a `waitForPeer` connection is there: start its login clock (once). Does nothing for any other connection. */
   startLoginClock(): void;
   close(): void;
+  /** #349: end the connection on purpose: a logged-in client is told why (`Shutdown` with `reason`, bounded) after what is already queued, then it closes. */
+  end(reason?: string): Promise<void>;
 }
 
 export type WshConnectionAttach = (pipe: WshConnectionPipe | WshConnectionMessages) => WshConnection;
@@ -192,13 +194,14 @@ export const STREAM_ANNOUNCE: 'stream-announce';
 
 /**
  * Serve a pre-upgraded WebSocket-like duplex (`send`, `close`, `readyState`, and `addEventListener` or `on`) with the
- * connection handler `ready` resolves to. Resolves once attached; the handle's `close()` drops the connection.
+ * connection handler `ready` resolves to. Resolves once attached; the handle's `close()` drops the connection, and `close(reason)` (#349) first tells a
+ * logged-in client the host ended the session on purpose (a `Shutdown` carrying the reason).
  */
 export function bindSocket(
   socket: WshAcceptableSocket,
   ready: Promise<WshConnectionAttach>,
   options?: WshAcceptOptions,
-): Promise<{ close(): void }>;
+): Promise<{ close(reason?: string): Promise<void> }>;
 
 /** A file's attributes on the operator's machine (`wsh --share`, #159). Times are milliseconds since the epoch. */
 export interface WshShareAttr {

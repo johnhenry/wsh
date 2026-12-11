@@ -60,6 +60,12 @@ export function assertHalfCloseProbeMs(v, what = 'halfCloseProbeMs') {
  */
 export const GATEWAY_DISCARDED = 'discarded';
 
+/**
+ * #346: the feature a client states in `Hello.features` when it understands a ListenClose SENT BY THE HOST (with a `reason`): the host ended one of its
+ * listeners on its own (an embedder's network stopped listening). A client that does not state it is not told, as before.
+ */
+export const GATEWAY_LISTEN_END_FEATURE = 'gateway-listen-end';
+
 /** The feature (#286) a side states in `Hello.features` / `ServerHello.features` (behind a relay: `ReverseConnect.features` / `ReverseAccept.features`) when it understands the reason `released`. */
 export const GATEWAY_LOSSLESS_FEATURE = 'gateway-lossless-close';
 

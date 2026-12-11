@@ -715,6 +715,14 @@ impl WshClient {
         *self.connected.lock().await
     }
 
+    /// The reason of the `Shutdown` the host sent before ending this connection on purpose
+    /// (wsh #349: an embedder that closed the host with a reason, a server going down, a relay
+    /// whose bridge ended), or `None` when none came. Tells "the host chose to end it" apart from
+    /// "the connection was lost".
+    pub fn shutdown_reason(&self) -> Option<String> {
+        self.gateway.shutdown_reason()
+    }
+
     /// Take the reverse-connect receiver for handling incoming connections.
     ///
     /// Can only be called once (moves the receiver out). Returns `None` on
@@ -2018,6 +2026,8 @@ impl WshClient {
                     "file-transfer".to_string(),
                     // GatewayCredit flow control for connections opened through the host.
                     wsh_core::gateway_credit::GATEWAY_CREDIT_FEATURE.to_string(),
+                    // A listener the host ends on its own is reported to us (wsh #346).
+                    wsh_core::gateway_credit::GATEWAY_LISTEN_END_FEATURE.to_string(),
                 ]
                 .into_iter()
                 // The reason `released` on a GatewayClose (wsh #286); `lossless_close: false` does not say so.
@@ -2628,7 +2638,12 @@ impl WshClient {
                             }
                         }
                         Err(e) => {
-                            tracing::error!("control recv error: {}", e);
+                            // After a `Shutdown` the host closing the channel is the expected end, not an error (wsh #349).
+                            if gateway.shutdown_reason().is_some() {
+                                tracing::debug!("control channel closed after the host's Shutdown: {}", e);
+                            } else {
+                                tracing::error!("control recv error: {}", e);
+                            }
                             let mut c = connected.lock().await;
                             *c = false;
                             break;
@@ -2788,6 +2803,7 @@ impl WshClient {
                     | MsgType::GatewayClose
                     | MsgType::ListenOk
                     | MsgType::ListenFail
+                    | MsgType::ListenClose
                     | MsgType::InboundOpen
                     | MsgType::ShareRequest
             ) && gateway.on_message(&envelope).await
@@ -2907,6 +2923,8 @@ impl WshClient {
                 MsgType::Shutdown => {
                     if let Payload::Shutdown(sd) = &envelope.payload {
                         tracing::warn!("server shutdown: {}", sd.reason);
+                        // Kept so that the close that follows is reported as the host's decision (wsh #349).
+                        gateway.set_shutdown_reason(&sd.reason);
                     }
                 }
 

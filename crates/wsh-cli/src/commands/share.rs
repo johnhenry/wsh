@@ -50,6 +50,11 @@ pub fn set(specs: &[String], hide_path: bool) -> Result<()> {
     bail!("--share is only available on unix systems");
 }
 
+/// Were any `--share` given? (A `-N` with a share has something to keep serving.)
+pub fn any() -> bool {
+    SHARES.get().is_some_and(|s| !s.is_empty())
+}
+
 /// Offer the configured shares on `client`. A host that cannot use shares is an error: a share
 /// that silently does not exist is worse than none.
 #[cfg(unix)]

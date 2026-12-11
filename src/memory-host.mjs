@@ -327,10 +327,16 @@ export function createMemoryHost({ auth, exec, pty, fs, hostKey, mcp, extensions
       await client.connect(MEMORY_URL, { transport: 'ws', ...credentials });
       return client;
     },
-    async close() {
+    /**
+     * Stop serving: every connection is dropped. With a `reason` (#349) each logged-in client is first told the host ended the session on purpose (a
+     * `Shutdown` carrying the reason, best effort and bounded), so an operator's CLI reports it as the host's decision, not as a lost connection.
+     */
+    async close(reason) {
       closed = true;
-      for (const handle of accepted) handle.close();
+      const handles = [...accepted];
       accepted.clear();
+      const why = reason === undefined || reason === null ? undefined : String(reason);
+      await Promise.all(handles.map((handle) => Promise.resolve(handle.close(why)).catch(() => {})));
       registry?.closeAll();
     },
   };

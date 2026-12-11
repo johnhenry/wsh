@@ -559,6 +559,12 @@ messages:
       description: >
         Sent by the server on graceful shutdown (SIGTERM).  Clients
         should save state and optionally retry after retry_after seconds.
+        Also sent by a host whose embedder ended the session on purpose
+        (wsh #349: a memory or page host closed with a reason), just
+        before the connection closes: reason is the embedder's, and a
+        client reports the end as the host's decision rather than as a
+        lost connection.  A relay sends it to an operator whose bridge
+        ended (wsh #297).
       fields:
         reason:
           type: string
@@ -1562,11 +1568,27 @@ messages:
       description: >
         Sent by the client to stop listening on a previously opened
         listener.  The server closes the bound socket and releases
-        the listener_id.
+        the listener_id.  Also sent by the SERVER (wsh #346), only to a
+        client that listed the feature "gateway-listen-end" in
+        Hello.features, when the host ended one of that client's
+        listeners on its own (an embedder's network stopped listening):
+        the listener_id is released, reason says why, and the session
+        and every other listener stay up.  The client sends nothing in
+        answer (a ListenClose it sends for an id the host has already
+        released is ignored).  A client that did not list the feature
+        is not told, as before.  A client never sets reason.  The Rust
+        gateway (wsh-server, the CLI reverse host) has always answered a
+        client's own ListenClose with a ListenClose of the same id and no
+        reason; a client has released that id before it sends its close,
+        so it ignores a ListenClose for an id it no longer holds, and
+        treats one for a listener it still holds as the host's end.
       fields:
         listener_id:
           type: u32
           required: true
+        reason:
+          type: string
+          required: false
 
     GatewayData:
       code: 0x7e

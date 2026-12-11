@@ -48,7 +48,7 @@ import { OPERATOR_PROOF_FEATURE, E2E_SEALED_FEATURE, GATEWAY_LOSSLESS_SIGNED_FEA
 import { SealedBridge } from './bridge-seal.mjs';
 import { WshSession } from './session.mjs';
 import { GatewayConnections, GatewayError, assertHalfCloseIdleMs } from './gateway-client.mjs';
-import { GATEWAY_CREDIT_FEATURE, GATEWAY_LOSSLESS_FEATURE, GATEWAY_LOSSLESS_ACK_FEATURE } from './gateway-channel.mjs';
+import { GATEWAY_CREDIT_FEATURE, GATEWAY_LOSSLESS_FEATURE, GATEWAY_LOSSLESS_ACK_FEATURE, GATEWAY_LISTEN_END_FEATURE } from './gateway-channel.mjs';
 import { GATEWAY_DATAGRAM_FEATURE } from './gateway-datagram.mjs';
 import { RpcCreditLink, rpcCreditId, rpcChannelOfCredit } from './rpc-virtual.mjs';
 import { cborDecode, cborEncode } from './cbor.mjs';
@@ -450,6 +450,16 @@ export class WshClient {
    */
   get closeInfo() { return this.#closeInfo; }
 
+  #shutdownReason = null;
+
+  /**
+   * #349: the reason of the `Shutdown` the host sent before it ended this connection on purpose (a host whose embedder closed it with a reason, a server
+   * going down, a relay whose bridge ended), or `null` when none came. The client disconnects on a `Shutdown`, so `closeInfo` is then `null`: this is how
+   * "the host chose to end it" is told apart from "the connection was lost". Reset at the next `connect()`.
+   * @returns {string | null}
+   */
+  get shutdownReason() { return this.#shutdownReason; }
+
   /** Called on connection-level errors. */
   onError = null;
 
@@ -708,6 +718,7 @@ export class WshClient {
     assertHalfCloseIdleMs(gatewayHalfCloseIdleMs, 'gatewayHalfCloseIdleMs');
     this.#gatewayHalfCloseIdleMs = gatewayHalfCloseIdleMs;
     this.#closeInfo = null;
+    this.#shutdownReason = null;
     const cred = await resolveSigner({ keyPair, signer });
     this.#signer = cred;
     this.#loginUsername = username;
@@ -740,7 +751,7 @@ export class WshClient {
       const authMethod = cred ? AUTH_METHOD.PUBKEY : AUTH_METHOD.PASSWORD;
       const hostKeyNonce = newHostKeyNonce();
       await transport.sendControl(
-        hello({ username, authMethod, features: [HOST_KEY_NONCE_PREFIX + hostKeyNonce, GATEWAY_CREDIT_FEATURE, ...(this.#gatewayLosslessClose ? [GATEWAY_LOSSLESS_FEATURE] : []), ...(transport.supportsDatagrams ? [GATEWAY_DATAGRAM_FEATURE] : [])] })
+        hello({ username, authMethod, features: [HOST_KEY_NONCE_PREFIX + hostKeyNonce, GATEWAY_CREDIT_FEATURE, GATEWAY_LISTEN_END_FEATURE, ...(this.#gatewayLosslessClose ? [GATEWAY_LOSSLESS_FEATURE] : []), ...(transport.supportsDatagrams ? [GATEWAY_DATAGRAM_FEATURE] : [])] })
       );
       const hostCtx = { ...hostKeyOpts, url, username, nonce: hostKeyNonce };
 
@@ -3250,7 +3261,7 @@ export class WshClient {
     try {
       const authMethod = cred ? AUTH_METHOD.PUBKEY : AUTH_METHOD.PASSWORD;
       const hostKeyNonce = newHostKeyNonce();
-      await this.#transport.sendControl(hello({ username, authMethod, features: [HOST_KEY_NONCE_PREFIX + hostKeyNonce, GATEWAY_CREDIT_FEATURE, ...(this.#gatewayLosslessClose ? [GATEWAY_LOSSLESS_FEATURE] : []), ...(this.#transport.supportsDatagrams ? [GATEWAY_DATAGRAM_FEATURE] : [])] }));
+      await this.#transport.sendControl(hello({ username, authMethod, features: [HOST_KEY_NONCE_PREFIX + hostKeyNonce, GATEWAY_CREDIT_FEATURE, GATEWAY_LISTEN_END_FEATURE, ...(this.#gatewayLosslessClose ? [GATEWAY_LOSSLESS_FEATURE] : []), ...(this.#transport.supportsDatagrams ? [GATEWAY_DATAGRAM_FEATURE] : [])] }));
       const hostCtx = { ...hostKeyOpts, url, username, nonce: hostKeyNonce };
 
       const firstResponse = await this.#waitForMessage(
@@ -3618,6 +3629,7 @@ export class WshClient {
         break;
 
       case MSG.SHUTDOWN:
+        this.#shutdownReason = typeof msg.reason === 'string' ? msg.reason : '';
         console.warn('[wsh:client] Server shutdown:', msg.reason);
         this.disconnect().catch(() => {});
         break;

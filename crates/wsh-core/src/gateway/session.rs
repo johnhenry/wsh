@@ -575,6 +575,7 @@ impl GatewaySession {
                         msg_type: MsgType::ListenClose,
                         payload: Payload::ListenClose(ListenClosePayload {
                             listener_id: p.listener_id,
+                            reason: None,
                         }),
                     });
                 }

@@ -22,6 +22,7 @@
 //! exit. Local TCP listeners bind loopback unless `bind_addr` says otherwise.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{bail, Context, Result};
@@ -34,6 +35,50 @@ use wsh_client::{GatewayHandle, WshClient};
 
 /// How many forwarded connections may be open at once, per `wsh` process.
 const MAX_FORWARDED_CONNECTIONS: usize = 128;
+
+/// The exit status when the HOST ended the session on purpose (wsh #349: it sent `Shutdown`), or,
+/// under `-N`, ended every forward there was (wsh #346). Distinct from 1 (an error, or a connection
+/// that was lost) and 2 (a usage error). `wsh host command` keeps its own rule: every status is the
+/// command's, and one that never reported one is 255.
+pub const EXIT_HOST_ENDED: i32 = 3;
+
+/// `-R` forwards still listening on the host (wsh #346).
+static REMOTES_LEFT: AtomicUsize = AtomicUsize::new(0);
+
+/// `-N`: the process only forwards, so it ends when nothing is left to forward.
+static FORWARD_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Woken when `-N` has nothing left to forward: the host ended every `-R` and there is no `-L`
+/// and no `--share` (wsh #346).
+fn nothing_left() -> &'static tokio::sync::Notify {
+    static N: OnceLock<tokio::sync::Notify> = OnceLock::new();
+    N.get_or_init(tokio::sync::Notify::new)
+}
+
+/// What the CLI says when the host ended the session on purpose (wsh #349).
+pub fn host_ended_message(reason: &str) -> String {
+    if reason.is_empty() {
+        "wsh: the host ended the session".to_string()
+    } else {
+        format!("wsh: the host ended the session: {reason}")
+    }
+}
+
+/// What the CLI says when the host stopped one `-R` listener on its own (wsh #346); `goes_on`:
+/// the session stays (it has something left to do, or it is not a `-N`).
+pub fn host_stopped_listening_message(shown: &str, reason: &str, goes_on: bool) -> String {
+    if goes_on {
+        format!("wsh: the host stopped listening on {shown}: {reason} (the session goes on)")
+    } else {
+        format!("wsh: the host stopped listening on {shown}: {reason}")
+    }
+}
+
+/// After the host ended one `-R`: is there nothing left for a `-N` to do? Only when no `-R` is
+/// left, there is no `-L`, and nothing is shared.
+fn nothing_left_after_remote_end(remotes_left: usize, locals: usize, shares: bool) -> bool {
+    remotes_left == 0 && locals == 0 && !shares
+}
 
 /// Where the host connects to for a `-L` forward.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -462,10 +507,26 @@ pub async fn start_configured(client: &WshClient) -> Result<()> {
     for l in &cfg.locals {
         start_local(&handle, l.clone(), cfg.replace, gate.clone()).await?;
     }
+    REMOTES_LEFT.store(cfg.remotes.len(), Ordering::SeqCst);
     for r in &cfg.remotes {
         start_remote(&handle, r.clone(), cfg.replace, gate.clone()).await?;
     }
     Ok(())
+}
+
+/// The host ended a `-R` (wsh #346): say so, and when it was the last thing a `-N` had to do,
+/// wake `wait_for_exit`.
+fn remote_ended_by_host(shown: &str, reason: &str) {
+    let left = REMOTES_LEFT
+        .fetch_sub(1, Ordering::SeqCst)
+        .saturating_sub(1);
+    let locals = CONFIG.get().map_or(0, |c| c.locals.len());
+    let done = FORWARD_ONLY.load(Ordering::SeqCst)
+        && nothing_left_after_remote_end(left, locals, crate::commands::share::any());
+    eprintln!("{}", host_stopped_listening_message(shown, reason, !done));
+    if done {
+        nothing_left().notify_one();
+    }
 }
 
 fn describe_target(t: &Target) -> String {
@@ -647,6 +708,8 @@ async fn start_remote(
     let target = r.target.clone();
     let spec = r.spec.clone();
     tokio::spawn(async move {
+        // The loop ends when the listener does: the host ended it (wsh #346: said, and the
+        // session goes on), or the connection ended (reported where the connection is watched).
         while let Some(pending) = listener.next().await {
             let Ok(permit) = gate.clone().try_acquire_owned() else {
                 pending.reject("too many connections").await;
@@ -693,6 +756,9 @@ async fn start_remote(
                 }
             });
         }
+        if let Some(reason) = listener.ended_by_host() {
+            remote_ended_by_host(&shown, &reason);
+        }
     });
     Ok(())
 }
@@ -728,13 +794,31 @@ pub async fn run_forward_only(
     transport: Option<&str>,
 ) -> Result<()> {
     use crate::commands::common::{connect_client, resolve_target};
+    FORWARD_ONLY.store(true, Ordering::SeqCst);
     let resolved = resolve_target(target, port, transport)?;
     let client = connect_client(&resolved, identity).await?;
     wait_for_exit(&client).await;
     Ok(())
 }
 
-/// Wait for Ctrl-C, SIGTERM, SIGHUP or the loss of the connection.
+/// The connection ended without this side ending it: the host's decision when it said so first
+/// (wsh #349: a `Shutdown`, exit `EXIT_HOST_ENDED`), a lost connection otherwise (exit 1).
+pub fn exit_for_lost_connection(client: &WshClient) -> ! {
+    match client.shutdown_reason() {
+        Some(reason) => {
+            eprintln!("{}", host_ended_message(&reason));
+            cleanup();
+            std::process::exit(EXIT_HOST_ENDED);
+        }
+        None => {
+            eprintln!("wsh: the connection to the host was lost");
+            cleanup();
+            std::process::exit(1);
+        }
+    }
+}
+
+/// Wait for Ctrl-C, SIGTERM, SIGHUP, the loss of the connection, or (`-N`) nothing left to forward.
 async fn wait_for_exit(client: &WshClient) {
     #[cfg(unix)]
     {
@@ -754,16 +838,36 @@ async fn wait_for_exit(client: &WshClient) {
             _ = async { match term.as_mut() { Some(s) => { s.recv().await; } None => std::future::pending::<()>().await } } => {}
             _ = async { match hup.as_mut() { Some(s) => { s.recv().await; } None => std::future::pending::<()>().await } } => {}
             () = lost => {
-                eprintln!("wsh: the connection to the host was lost");
+                exit_for_lost_connection(client);
+            }
+            // -N with nothing left: the host ended every -R and there is no -L or --share (wsh #346).
+            () = nothing_left().notified() => {
+                eprintln!("wsh: nothing left to forward (the host stopped every -R); ending the session");
                 cleanup();
-                std::process::exit(1);
+                let _ = client.disconnect().await;
+                std::process::exit(EXIT_HOST_ENDED);
             }
         }
     }
     #[cfg(not(unix))]
     {
-        let _ = client;
-        let _ = tokio::signal::ctrl_c().await;
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            () = async {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    if !client.is_connected().await {
+                        return;
+                    }
+                }
+            } => exit_for_lost_connection(client),
+            () = nothing_left().notified() => {
+                eprintln!("wsh: nothing left to forward (the host stopped every -R); ending the session");
+                cleanup();
+                let _ = client.disconnect().await;
+                std::process::exit(EXIT_HOST_ENDED);
+            }
+        }
     }
     cleanup();
     let _ = client.disconnect().await;
@@ -775,6 +879,34 @@ mod tests {
 
     fn local(spec: &str) -> Local {
         parse_local(spec).unwrap_or_else(|e| panic!("{spec}: {e}"))
+    }
+
+    #[test]
+    fn a_dash_n_with_something_left_keeps_the_session() {
+        // wsh #346: the host ending one -R ends a -N only when nothing is left to forward.
+        assert!(nothing_left_after_remote_end(0, 0, false));
+        assert!(!nothing_left_after_remote_end(1, 0, false), "another -R");
+        assert!(!nothing_left_after_remote_end(0, 1, false), "a -L");
+        assert!(!nothing_left_after_remote_end(0, 0, true), "a --share");
+    }
+
+    #[test]
+    fn what_the_host_ending_things_says() {
+        assert_eq!(
+            host_ended_message("the person at the page clicked Disconnect"),
+            "wsh: the host ended the session: the person at the page clicked Disconnect"
+        );
+        assert_eq!(host_ended_message(""), "wsh: the host ended the session");
+        assert_eq!(
+            host_stopped_listening_message("port 2375", "stopped from the page", true),
+            "wsh: the host stopped listening on port 2375: stopped from the page (the session goes on)"
+        );
+        assert_eq!(
+            host_stopped_listening_message("port 2375", "stopped from the page", false),
+            "wsh: the host stopped listening on port 2375: stopped from the page"
+        );
+        assert_ne!(EXIT_HOST_ENDED, 1);
+        assert_ne!(EXIT_HOST_ENDED, 2);
     }
 
     #[test]
