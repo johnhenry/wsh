@@ -16,7 +16,7 @@ const RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Connect to the first address that accepts, trying them in order.
-pub(super) async fn connect_first(addrs: &[SocketAddr]) -> std::io::Result<TcpStream> {
+pub async fn connect_first(addrs: &[SocketAddr]) -> std::io::Result<TcpStream> {
     let mut last = std::io::Error::other("no address to connect to");
     for addr in addrs {
         match time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
@@ -83,7 +83,7 @@ impl GatewayForwarder {
     ///
     /// Callers connect to what comes back instead of resolving the name a second time,
     /// so a name cannot answer "public" to this check and "internal" to the connect.
-    pub(super) async fn authorized_destination(
+    pub async fn authorized_destination(
         &self,
         host: &str,
         port: u16,

@@ -83,10 +83,17 @@ struct Cli {
 
     /// Have the HOST listen and send each connection here, as `ssh -R` does:
     /// `[bind_addr:]port:host:hostport`, `/remote.sock:/local.sock`, `/remote.sock:host:hostport`,
-    /// `[bind_addr:]port:/local.sock`. Repeatable. The host decides where it binds and which
-    /// paths it allows.
+    /// `[bind_addr:]port:/local.sock`; or `[bind_addr:]port` alone, a dynamic forward: each connection
+    /// carries a SOCKS5 request that THIS machine dials under `--dynamic-allow`. Repeatable. The host
+    /// decides where it binds and which paths it allows.
     #[arg(short = 'R', value_name = "SPEC", action = clap::ArgAction::Append)]
     remote_forwards: Vec<String>,
+
+    /// What a dynamic forward (`-R [bind:]PORT`, no destination: the host's connections carry SOCKS5 requests) may reach
+    /// from THIS machine, as `--relay-gateway-allow`'s rules: `HOST`, `HOST:PORT`, `CIDR[:PORT]`, `*`. Repeatable; at least
+    /// one is needed. A loopback, private or link-local address is reachable only when a rule names it (`*` never does).
+    #[arg(long = "dynamic-allow", value_name = "RULE", action = clap::ArgAction::Append)]
+    dynamic_allow: Vec<String>,
 
     /// Offer a directory of THIS machine to the host for the session, as `NAME=/abs/dir[:ro|:rw]`
     /// (read-only unless `:rw`). Repeatable. The host can then list, read (and with `:rw` change)
@@ -766,6 +773,12 @@ async fn main() {
         || cli.replace_socket;
     // `wsh reverse-connect` too (wsh #350): there the forwards ride the bridge to the host behind the relay, and start once it
     // accepted (only TCP targets and TCP ports: what a reverse host serves an operator behind a relay, #289).
+    if !wants_forwarding && !cli.dynamic_allow.is_empty() {
+        eprintln!(
+            "wsh: --dynamic-allow applies to a dynamic forward: -R [bind:]PORT with no destination"
+        );
+        std::process::exit(2);
+    }
     if wants_forwarding {
         let bridged = matches!(&cli.command, Some(Command::ReverseConnect { .. }));
         let allowed = bridged || matches!(&cli.command, None | Some(Command::Connect { .. }));
@@ -784,6 +797,10 @@ async fn main() {
                 std::process::exit(2);
             }
         };
+        if let Err(e) = commands::forward::set_dynamic_rules(&config, &cli.dynamic_allow) {
+            eprintln!("wsh: {e}");
+            std::process::exit(2);
+        }
         if cli.no_command && config.is_empty() && cli.shares.is_empty() {
             eprintln!("wsh: -N has nothing to do without -L, -R or --share");
             std::process::exit(2);
