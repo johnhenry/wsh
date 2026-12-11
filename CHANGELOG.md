@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.66.0 / Rust `rust-v0.31.0`
+
 ### `wsh reverse-connect` forwards: `-L`, `-R` and `-N` through a relay bridge (#350; npm and Rust)
 
 - **Rust CLI.** `wsh reverse-connect PEER RELAY` takes `-L`, `-R`, `-N` and `--replace-socket`, as `wsh [user@]host` and `wsh connect` do.
