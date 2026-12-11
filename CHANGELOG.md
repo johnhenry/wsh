@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.65.0 / Rust `rust-v0.30.0`
+
 ### An embedder that serves `wsh -R` over its own network: end one listener, no `allow` for listen-only, `who`, and a deliberate end (#346, #347, #348, #349; npm and Rust)
 
 - **A listener the host ends (#346).** `gateway.network.listenTcp` is given `end(reason)` (or the handle it returns may carry a `closed`
