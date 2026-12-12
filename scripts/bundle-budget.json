@@ -57,6 +57,10 @@
       "raw": 59282,
       "gzip": 19039
     },
+    "./relay-policy": {
+      "raw": 15740,
+      "gzip": 6209
+    },
     "./testing (encodeRecord only)": {
       "raw": 1887,
       "gzip": 938

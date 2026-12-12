@@ -36,6 +36,7 @@ export const ENTRY_POINTS = [
   { name: './duplex', entry: 'src/duplex.mjs' },
   { name: './address-guard', entry: 'src/address-guard.mjs' },
   { name: './gateway', entry: 'src/gateway.mjs' },
+  { name: './relay-policy', entry: 'src/relay-policy.mjs' },
   { name: './testing (encodeRecord only)', contents: "import { encodeRecord } from './src/testing.mjs'; globalThis.x = encodeRecord;" },
   { name: '. (generateKeyPair only)', contents: "import { generateKeyPair } from './src/index.mjs'; globalThis.x = generateKeyPair;" },
   { name: '. (WshClient only)', contents: "import { WshClient } from './src/index.mjs'; globalThis.x = WshClient;" },
