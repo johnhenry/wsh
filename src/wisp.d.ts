@@ -1,84 +1,212 @@
-// `@johnhenry/wsh/wisp` (wsh #362): a Wisp relay on this computer's loopback, off unless started. Node only; needs the
-// optional packages `@mercuryworkshop/wisp-js` and `ws` when `listen()` is called.
+// `@johnhenry/wsh/wisp`: the Wisp core (wsh #363) and the loopback Wisp relay built on it (wsh #362). The core needs the
+// optional package `@mercuryworkshop/wisp-js` (its frame codec) when a session is served; the relay also needs `ws`.
 
-/** Mail ports: refused whatever `ports` lists. */
-export const MAIL_PORTS: readonly [25, 465, 587];
-/** `ports` when the document does not say. */
-export const DEFAULT_PORTS: readonly [80, 443];
-/** The one `addresses` mode: public addresses only. */
-export const ADDRESS_MODES: readonly ['public'];
-export const RELAY_POLICY_VERSION: 1;
+import type { RelayPolicy, RelayPolicyDocument } from './relay-policy.js';
 
-export interface RelayCaps {
-  /** WebSocket (Wisp) connections open at once from one client (one page origin). Default 4. */
-  perClient: number;
-  /** Streams open at once over the whole relay. Default 64. */
-  total: number;
-  /** Streams open at once on one Wisp connection. Default 32. */
-  streamsPerConnection: number;
-  /** Bytes carried over one Wisp connection in its life, both directions; past it the connection is cut. Default 1 GiB. */
-  bytesPerConnection: number;
-  /** Streams open at once to one destination host (the address actually dialled), over the whole relay. Default 16. */
-  perHost: number;
-  /** Milliseconds without a byte before a stream (or a connection with no stream) is cut. Default 300000. */
-  idleTimeout: number;
-}
-export const DEFAULT_CAPS: Readonly<RelayCaps>;
+export {
+  parseRelayPolicy, parseStreamRules, combineStreamRules, refuseAllPolicy, describeRelayPolicy, portAllowed, originAllowed,
+  keyAllowed, destinationAllowed, isCompiledRelayPolicy, loadRelayPolicy, openRelayPolicy, MAIL_PORTS, DEFAULT_PORTS,
+  DEFAULT_CAPS, ADDRESS_MODES, RELAY_POLICY_VERSION,
+} from './relay-policy.js';
+export type { RelayPolicy, RelayPolicyDocument, RelayCaps, StreamRules, StreamRulesDocument, PortRange, LoadResult, OpenRelayPolicy } from './relay-policy.js';
 
-/** The policy document: the field names of the shared relay policy format (#364), the subset this relay reads. */
-export interface RelayPolicyDocument {
-  $schema?: string;
-  version?: 1;
-  /** Exact page origins (`scheme://host[:port]`, as a browser sends them). Required; nothing is allowed by default. */
-  allowedOrigins: string[];
-  /** Must be absent or empty here (this relay admits by origin). */
-  allowedPeers?: [];
-  /** Must be absent or empty here (this relay admits by origin). */
-  allowedKeys?: [];
-  /** Default [80, 443]; 25, 465 and 587 are refused even when listed. */
-  ports?: number[];
-  /** Default false: TCP only. */
-  udp?: boolean;
-  /** Default 'public', the only mode. */
-  addresses?: 'public';
-  caps?: Partial<RelayCaps>;
-  /** Must not be enabled here. */
-  registryProxy?: { enabled?: false; allow?: string[] };
-}
+// ── The guard ───────────────────────────────────────────────────────
 
-/** A validated policy (from `parseRelayPolicy`, `refuseAllPolicy` or `loadRelayPolicy`). */
-export interface CompiledRelayPolicy {
-  readonly refuseAll: boolean;
-  /** Why everything is refused, when it is. */
-  readonly reason?: string;
-  readonly allowedOrigins: readonly string[];
-  readonly ports: readonly number[];
-  readonly listedMailPorts: readonly number[];
-  readonly udp: boolean;
-  readonly addresses: 'public';
-  readonly caps: Readonly<RelayCaps>;
-}
-
-export function parseRelayPolicy(input: unknown): { ok: true; policy: CompiledRelayPolicy } | { ok: false; error: string };
-export function refuseAllPolicy(reason: string): CompiledRelayPolicy;
-export function isCompiledRelayPolicy(policy: unknown): policy is CompiledRelayPolicy;
-export function portAllowed(policy: CompiledRelayPolicy, port: number): boolean;
-export function describeRelayPolicy(policy: CompiledRelayPolicy, where?: { url?: string; source?: string }): string[];
-
-/** Read a policy file. Missing, unreadable or invalid gives a policy that refuses everything (it never throws for those). */
-export function loadRelayPolicy(file: string | undefined): Promise<
-  { ok: true; source: string; policy: CompiledRelayPolicy } | { ok: false; source: string | null; error: string; policy: CompiledRelayPolicy }
->;
-
-/** The Wisp CLOSE reasons the relay sends. */
+/** Wisp CLOSE reasons (wisp-protocol), the same numbers as wisp-js's `close_reasons`. */
 export const WISP_CLOSE: Readonly<{
-  networkError: 0x03; invalidInfo: 0x41; unreachable: 0x42; noResponse: 0x43; connRefused: 0x44; transferTimeout: 0x47; hostBlocked: 0x48; throttled: 0x49;
+  unknown: 0x01; voluntary: 0x02; networkError: 0x03; invalidInfo: 0x41; unreachable: 0x42; noResponse: 0x43; connRefused: 0x44;
+  transferTimeout: 0x47; hostBlocked: 0x48; throttled: 0x49;
 }>;
 
+/** Who is on the other end of a transport, as the carrier verified it. Never read from a Wisp frame. */
+export type WispClient =
+  | { kind: 'origin'; origin: string; remoteAddress?: string }
+  | { kind: 'key'; fingerprint: string };
+
+export type AdmitRefusal = 'killed' | 'no-policy' | 'origin-refused' | 'key-refused' | 'unknown-client';
+export const ADMIT_REFUSALS: readonly AdmitRefusal[];
+
+/** Why a stream is refused, in the order the checks run. An embedder's `authorizeDestination` may give its own reason. */
+export type StreamRefusal =
+  | 'killed' | 'no-policy' | 'udp-off' | 'mail-port' | 'port-refused' | 'invalid-host' | 'destination-refused' | 'not-authorized'
+  | 'cap-per-connection' | 'cap-per-client' | 'cap-total' | 'address-refused' | 'name-not-found' | 'lookup-failed' | 'cap-per-host'
+  | 'connect-refused' | 'timeout' | 'unreachable' | 'aborted';
+/** Each stream refusal and the Wisp CLOSE reason it sends. */
+export const STREAM_REFUSALS: Readonly<Record<StreamRefusal, number>>;
+
+export type EndReason = 'idle' | 'cap-bytes-per-connection' | 'killed' | 'policy-invalid';
+export const END_REASONS: readonly EndReason[];
+
+/** A refused stream: `reason`, and `closeCode`, the Wisp CLOSE reason to send. */
+export class RelayRefusal extends Error {
+  readonly reason: StreamRefusal | string;
+  readonly closeCode: number;
+  readonly detail?: string;
+}
+
+/** A host as a CONNECT names it, normalized; null for anything else (legacy IPv4 spellings included). */
+export function normalizeHost(raw: unknown): string | null;
+
+/** A destination socket: Node's `net.Socket` shape for TCP (data, end, close, error; write, pause, resume, end, destroy), a connected dgram socket's for UDP. */
+export type DestinationSocket = any;
+
+export type RelayDialer = (target: { address: string; port: number; family: 4 | 6; signal?: AbortSignal }) => Promise<DestinationSocket>;
+
+export interface RelayGuardOptions {
+  /** Every answer for a name. Default: the system resolver (Node). */
+  lookup?: (name: string, options: { family: 0 | 4 | 6 }) => Promise<Array<string | { address: string }>>;
+  /** Connect a TCP socket to THIS address. Default: Node's net, through address-guard. */
+  dial?: RelayDialer;
+  /** The same for UDP. Absent: UDP is refused whatever the policy says. */
+  dialUdp?: RelayDialer;
+  /** An embedder's own rule; it can only narrow. */
+  authorizeDestination?: (d: { client: WispClient; type: 'tcp' | 'udp'; host: string; port: number }) => boolean | { reason?: string; why?: string } | Promise<boolean | { reason?: string; why?: string }>;
+  /** The lookup and connects of one stream, together. Default 15000. */
+  connectTimeoutMs?: number;
+  /** For the idle cut. */
+  clock?: { now(): number };
+  /** One record per admit, refusal, open, end; never contents. */
+  onEvent?: (event: Readonly<GuardEvent>) => void;
+}
+
+export interface GuardEvent {
+  type: 'admitted' | 'refused' | 'opened' | 'ended' | 'killed' | 'policy';
+  reason?: string;
+  scope?: 'stream' | 'connection';
+  client?: Readonly<WispClient> | { kind: 'unknown' };
+  stream?: 'tcp' | 'udp' | string;
+  host?: string;
+  port?: number;
+  address?: string;
+  class?: string;
+  why?: string;
+  ok?: boolean;
+}
+
+export interface StreamLease {
+  readonly socket: DestinationSocket;
+  readonly address: string;
+  readonly family: 4 | 6;
+  readonly class: string;
+  readonly type: 'tcp' | 'udp';
+  readonly host: string;
+  readonly port: number;
+  /** Count bytes moved ('up': client to destination). False when the connection's byte cap is reached (it is then ending). */
+  account(direction: 'up' | 'down', bytes: number): boolean;
+  touch(): void;
+  onEnd(cb: (e: { reason: EndReason; closeCode: number }) => void): void;
+  release(reason?: string): void;
+}
+
+export interface GuardConnection {
+  readonly client: Readonly<WispClient>;
+  readonly clientKey: string;
+  readonly ended: string | null;
+  readonly streams: number;
+  readonly bytes: number;
+  frame(): void;
+  onEnd(cb: (e: { reason: EndReason; code: number }) => void): void;
+  /** Runs the checks in order; rejects with a RelayRefusal. */
+  openStream(req: { type: 'tcp' | 'udp'; host: string; port: number; signal?: AbortSignal }): Promise<StreamLease>;
+  close(reason?: string): void;
+}
+
+export interface GuardCounters {
+  policy: { version: 1; refuseAll: boolean; admitsNobody: boolean };
+  killed: boolean;
+  clients: number;
+  connections: number;
+  connectionsOpened: number;
+  streams: { open: number; opening: number; opened: number; tcp: number; udp: number; tcpOpened: number; udpOpened: number };
+  bytes: { up: number; down: number };
+  refused: Record<string, number>;
+  ended: { streams: Record<string, number>; connections: Record<string, number> };
+  perClient: Record<string, { connections: number; streams: number; bytesUp: number; bytesDown: number; refused: number }>;
+}
+
+export interface RelayGuard {
+  readonly policy: RelayPolicy;
+  readonly killed: boolean;
+  /** UDP is on in the policy and a dialUdp exists. */
+  readonly udpAvailable: boolean;
+  /** Would this client be admitted? Counts nothing. */
+  admit(client: WispClient): { ok: true; key: string } | { ok: false; reason: AdmitRefusal; detail?: string };
+  /** The same, counting a refusal (a relay that refuses before a transport exists, at an HTTP upgrade). */
+  check(client: WispClient): { ok: true; key: string } | { ok: false; reason: AdmitRefusal; detail?: string };
+  connect(client: WispClient): { ok: true; connection: GuardConnection } | { ok: false; reason: AdmitRefusal; detail?: string };
+  kill(reason?: string): void;
+  replacePolicy(next: RelayPolicy | RelayPolicyDocument | string | null | undefined, why?: string): { ok: true } | { ok: false; error: string };
+  counters(): GuardCounters;
+  /** End idle streams and connections now. */
+  sweep(): void;
+}
+
+/** The guard. A missing or invalid policy is a TypeError: pass `refuseAllPolicy(reason)` for "refuse everything". */
+export function createRelayGuard(policy: RelayPolicy | RelayPolicyDocument | string, options?: RelayGuardOptions): RelayGuard;
+
+// ── Transports ──────────────────────────────────────────────────────
+
+export interface WispTransport {
+  readonly client: Readonly<WispClient>;
+  /** 2 or 1 when the carrier says (a WebSocket's subprotocol). */
+  readonly wispVersion?: 1 | 2;
+  readonly maxMessageBytes: number;
+  readonly highWater: number;
+  readonly bufferedAmount: number;
+  send(frame: Uint8Array): void;
+  onDrain(cb: () => void): void;
+  onMessage(cb: (frame: Uint8Array) => void): void;
+  onClose(cb: (info: { code?: number; reason?: string }) => void): void;
+  close(info?: { code?: number; reason?: string }): void;
+  pauseReceive?(): void;
+  resumeReceive?(): void;
+}
+
+export interface TransportSizes {
+  /** Default 65536. */
+  maxMessageBytes?: number;
+  /** Default 1 MiB. */
+  highWater?: number;
+  /** Default highWater / 2. */
+  lowWater?: number;
+}
+
+export function websocketTransport(ws: any, options?: TransportSizes & { request?: { headers: Record<string, string | string[] | undefined>; socket?: { remoteAddress?: string } }; client?: WispClient }): WispTransport;
+export function dataChannelTransport(dc: any, options: TransportSizes & { client: WispClient; maxMessageSize?: number }): WispTransport;
+export function framedStreamTransport(stream: { readable: ReadableStream<Uint8Array>; writable: WritableStream<Uint8Array> } | any, options: TransportSizes & { client: WispClient }): WispTransport;
+
+// ── The session ─────────────────────────────────────────────────────
+
+export interface WispServerOptions {
+  guard: RelayGuard;
+  /** DATA frames a client may send per TCP stream before the next CONTINUE. Default 32. */
+  bufferFrames?: number;
+  /** Bytes waiting for destinations over a connection. Default 8 MiB. */
+  maxQueuedBytes?: number;
+  /** Default 10000. */
+  handshakeTimeoutMs?: number;
+  /** For transports that do not say. Default 2. */
+  version?: 1 | 2;
+  onEvent?: (event: Readonly<{ type: 'connection' | 'connection-ended' | 'protocol-error'; client: Readonly<WispClient>; version?: 1 | 2; reason?: string; why?: string }>) => void;
+}
+
+export interface WispServer {
+  /** Admit, handshake and serve until either side ends. Resolves with why it ended. */
+  serve(transport: WispTransport, options?: { version?: 1 | 2 }): Promise<{ reason: string }>;
+  counters(): { connections: number; served: number; ignoredData: number; protocolErrors: number; droppedDatagrams: number; grantExceeded: number };
+  readonly connections: number;
+}
+
+export function createWispServer(options: WispServerOptions): WispServer;
+/** wisp-js's codec, loaded on demand; rejects with a clear message when the optional package is missing. */
+export function loadWispCodec(): Promise<{ packet: any; extensions: any }>;
+
+// ── The loopback relay (wsh-wisp) ───────────────────────────────────
+
 export type RelayRefusalReason =
-  | 'policy' | 'origin' | 'path' | 'per-client' | 'killed' | 'udp' | 'port' | 'mail-port' | 'invalid-host' | 'address'
+  | 'policy' | 'origin' | 'path' | 'per-client' | 'killed' | 'udp' | 'port' | 'mail-port' | 'invalid-host' | 'destination' | 'address'
   | 'streams-per-connection' | 'total' | 'per-host';
-export type RelayCutReason = 'idle' | 'bytes-per-connection' | 'killed';
+export type RelayCutReason = 'idle' | 'bytes-per-connection' | 'killed' | 'policy-invalid';
 export const REFUSAL_REASONS: readonly RelayRefusalReason[];
 export const CUT_REASONS: readonly RelayCutReason[];
 
@@ -97,15 +225,17 @@ export interface RelayCounters {
   refused: Record<RelayRefusalReason, number>;
   cut: Record<RelayCutReason, number>;
   killed: boolean;
+  /** The guard's own counters, in full. */
+  guard: GuardCounters;
 }
 
 export interface RelayEvent {
   type: 'refused' | 'cut' | 'connection' | 'stream' | 'failed';
-  reason?: RelayRefusalReason | RelayCutReason;
+  reason?: RelayRefusalReason | RelayCutReason | string;
   origin?: string;
   host?: string;
   port?: number;
-  stream?: 'tcp' | 'udp';
+  stream?: 'tcp' | 'udp' | string;
   address?: string;
   why?: string;
   version?: 1 | 2;
@@ -116,7 +246,7 @@ export type RelayDial = (target: { address: string; port: number; family: 4 | 6 
 
 export interface WispRelayOptions {
   /** A policy document (object or JSON text) or a compiled policy. Missing or invalid: everything is refused. */
-  policy?: RelayPolicyDocument | string | CompiledRelayPolicy;
+  policy?: RelayPolicyDocument | string | RelayPolicy;
   /** Where the policy came from, for `describe()`. */
   policySource?: string;
   /** A loopback address, or `localhost`. Default `127.0.0.1`. Anything else is a TypeError. */
@@ -129,13 +259,18 @@ export interface WispRelayOptions {
   lookup?: (name: string, options: { family: 0 | 4 | 6 }) => Promise<Array<string | { address: string }>>;
   /** How an already checked address is dialled over TCP (tests, embedders). Default: a direct connect to that address. */
   dial?: RelayDial;
-  /** The same for UDP. */
+  /** The same for UDP. Default: Node's dgram, connected to the checked address. */
   dialUdp?: RelayDial;
+  authorizeDestination?: RelayGuardOptions['authorizeDestination'];
   /** The lookup and the connect together. Default 10000. */
   connectTimeoutMs?: number;
-  /** The largest WebSocket message accepted from a page. Default 1 MiB. */
+  /** The largest WebSocket message, either way. Default 1 MiB. */
   maxMessageBytes?: number;
-  /** Set wisp-js's process-wide log level when `listen()` runs. Default: leave it. */
+  /** Wisp CONTINUE grant per TCP stream. Default 32. */
+  bufferFrames?: number;
+  /** For the idle cut (tests move it and call `sweep()`). */
+  clock?: { now(): number };
+  /** Accepted for compatibility; the core logs nothing. */
   wispLogLevel?: 'debug' | 'info' | 'warn' | 'error' | 'none';
   /** Told of every refusal, cut, connection and stream. */
   onEvent?: (event: Readonly<RelayEvent>) => void;
@@ -150,9 +285,13 @@ export interface WispRelay {
   close(): Promise<void>;
   /** `ws://127.0.0.1:<port>/wisp/` once listening, else null. */
   readonly url: string | null;
-  readonly policy: CompiledRelayPolicy;
+  readonly policy: RelayPolicy;
   readonly listening: boolean;
   readonly killed: boolean;
+  /** A new policy; null or an invalid one refuses everything and ends what is open. */
+  replacePolicy(next: RelayPolicy | RelayPolicyDocument | string | null | undefined, why?: string): { ok: true } | { ok: false; error: string };
+  /** Run the idle cut now. */
+  sweep(): void;
   /** Exactly what the relay allows, one line per thing. */
   describe(): string[];
   counters(): RelayCounters;

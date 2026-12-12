@@ -1,7 +1,12 @@
 /**
- * Type-only fixture for `@johnhenry/wsh/wisp` (wsh #362): the loopback Wisp relay. Checked by `npm run typecheck`, not run.
+ * Type-only fixture for `@johnhenry/wsh/wisp` (wsh #362, #363): the loopback Wisp relay and the core under it. Checked by
+ * `npm run typecheck`, not run.
  */
-import { createWispRelay, loadRelayPolicy, parseRelayPolicy, DEFAULT_CAPS, type RelayCounters, type WispRelay } from '@johnhenry/wsh/wisp';
+import {
+  createWispRelay, loadRelayPolicy, parseRelayPolicy, DEFAULT_CAPS, createRelayGuard, createWispServer, dataChannelTransport,
+  framedStreamTransport, refuseAllPolicy, WISP_CLOSE, RelayRefusal,
+  type RelayCounters, type WispRelay, type WispTransport, type GuardCounters,
+} from '@johnhenry/wsh/wisp';
 
 async function main(): Promise<void> {
   const loaded = await loadRelayPolicy('/etc/wsh/wisp-policy.json');
@@ -19,16 +24,34 @@ async function main(): Promise<void> {
   void [url, counters.refused.origin, counters.cut.idle, perHost, lines];
   await relay.kill();
 
-  const parsed = parseRelayPolicy({ allowedOrigins: ['https://app.example'], caps: { perHost: 2 } });
+  const parsed = parseRelayPolicy({ version: 1, allowedOrigins: ['https://app.example'], caps: { perHost: 2 } });
   if (parsed.ok) createWispRelay({ policy: parsed.policy });
   else void parsed.error.length;
 
-  createWispRelay({ policy: { allowedOrigins: ['https://app.example'], ports: [443], udp: false } });
-  // @ts-expect-error -- allowedOrigins is required
-  createWispRelay({ policy: { ports: [443] } });
-  // @ts-expect-error -- public is the only address mode
-  createWispRelay({ policy: { allowedOrigins: [], addresses: 'private' } });
+  createWispRelay({ policy: { version: 1, allowedOrigins: ['https://app.example'], ports: [443, '8000-8100'], udp: false } });
+  // @ts-expect-error -- version is required
+  createWispRelay({ policy: { allowedOrigins: [], ports: [443] } });
+  // @ts-expect-error -- public is the only address class
+  createWispRelay({ policy: { version: 1, allowedOrigins: [], addresses: ['private'] } });
   // @ts-expect-error -- udp is a boolean
-  createWispRelay({ policy: { allowedOrigins: [], udp: 'on' } });
+  createWispRelay({ policy: { version: 1, allowedOrigins: [], udp: 'on' } });
+
+  // The core: a guard, a session, a transport.
+  const guard = createRelayGuard(refuseAllPolicy('no file'), {
+    dial: async ({ address, port }) => ({ address, port }),
+    authorizeDestination: ({ host }) => (host.endsWith('.example') ? true : { reason: 'no-grant' }),
+    clock: { now: () => Date.now() },
+  });
+  const g: GuardCounters = guard.counters();
+  const server = createWispServer({ guard, bufferFrames: 32 });
+  const t: WispTransport = dataChannelTransport({} as RTCDataChannel, { client: { kind: 'key', fingerprint: 'a'.repeat(64) } });
+  const ended: { reason: string } = await server.serve(t, { version: 2 });
+  framedStreamTransport(new TransformStream<Uint8Array, Uint8Array>(), { client: { kind: 'origin', origin: 'https://app.example' } });
+  const blocked: 0x48 = WISP_CLOSE.hostBlocked;
+  const r = guard.connect({ kind: 'origin', origin: 'https://app.example' });
+  if (r.ok) {
+    try { await r.connection.openStream({ type: 'tcp', host: 'example.com', port: 443 }); } catch (e) { if (e instanceof RelayRefusal) void e.closeCode; }
+  }
+  void [g.streams.open, ended.reason, blocked];
 }
 void main;

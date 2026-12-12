@@ -75,7 +75,8 @@ async function client(relay, opts = { origin: ORIGIN }) {
   return c;
 }
 
-const policy = (more = {}) => ({ allowedOrigins: [ORIGIN], ...more });
+// The relay policy format (#364) requires `version: 1`; a document without it refuses everything.
+const policy = (more = {}) => ({ version: 1, allowedOrigins: [ORIGIN], ...more });
 
 /** Open a stream and prove it carries bytes both ways (through the echo server). */
 async function echoes(c, id, host, port = 443) {
@@ -150,7 +151,7 @@ describe('who: exact origins, nothing by default', () => {
   });
 
   it('an empty allowedOrigins allows nobody', async () => {
-    const { relay } = await start({ allowedOrigins: [] });
+    const { relay } = await start({ version: 1, allowedOrigins: [] });
     await assert.rejects(openWisp(relay.url, { origin: ORIGIN }), (e) => e.status === 403);
   });
 
@@ -241,11 +242,13 @@ describe('where: public addresses only, judged on the address dialled', () => {
     assert.deepEqual(dials, [{ address: PUBLIC, port: 443 }], 'the address that was checked was dialled, never the name');
   });
 
-  it('a name with a public and a private answer is dialled at the public one only', async () => {
+  it('a name with a public and a private answer is refused, and nothing is dialled (refuseMixed, #363)', async () => {
     const { relay, dials } = await start(policy(), { names: { 'mixed.test': ['10.0.0.9', PUBLIC] } });
     const c = await client(relay);
-    await echoes(c, 1, 'mixed.test');
-    assert.deepEqual(dials, [{ address: PUBLIC, port: 443 }]);
+    c.connect(1, 'mixed.test', 443);
+    assert.equal((await c.closeOf(1)).reason, WISP_CLOSE.hostBlocked);
+    assert.deepEqual(dials, []);
+    assert.equal(relay.counters().refused.address, 1);
   });
 
   it('a host that is neither an address nor a valid name is refused as invalid', async () => {
@@ -304,15 +307,17 @@ describe('TCP only unless UDP is on', () => {
 });
 
 describe('caps', () => {
-  it('perClient: connections from one origin past the cap are refused (HTTP 429)', async () => {
+  it('perClient: open streams of one origin, over all its connections, past the cap are refused (0x49)', async () => {
     const { relay } = await start(policy({ caps: { perClient: 1 } }));
-    const c = await client(relay);
-    await assert.rejects(openWisp(relay.url, { origin: ORIGIN }), (e) => e.status === 429);
+    const a = await client(relay);
+    const b = await client(relay); // a second connection is admitted: the cap counts streams (#364)
+    await echoes(a, 1, 'public.test');
+    b.connect(1, 'other-public.test', 443);
+    assert.equal((await b.closeOf(1)).reason, WISP_CLOSE.throttled);
     assert.equal(relay.counters().refused['per-client'], 1);
-    c.end();
-    await c.closed();
+    a.close(1);
     await new Promise((r) => setTimeout(r, 50));
-    await client(relay); // the slot is free again
+    await echoes(b, 2, 'other-public.test'); // the slot is free again
   });
 
   it('total: streams over the whole relay past the cap are refused', async () => {
@@ -364,11 +369,17 @@ describe('caps', () => {
   });
 
   it('idleTimeout: a quiet stream is closed (0x47), and a connection with no stream is cut', async () => {
-    const { relay } = await start(policy({ caps: { idleTimeout: 150 } }));
+    // idleTimeout is in seconds (#364); the relay's clock is moved by hand instead of waiting.
+    let now = 0;
+    const { relay } = await start(policy({ caps: { idleTimeout: 1 } }), { options: { clock: { now: () => now } } });
     const c = await client(relay);
     await echoes(c, 1, 'public.test');
+    now += 1000;
+    relay.sweep();
     const close = await c.closeOf(1, 3000);
     assert.equal(close.reason, WISP_CLOSE.transferTimeout);
+    now += 1000;
+    relay.sweep();
     const closed = await c.closed();
     assert.equal(closed.code, 1000);
     assert.ok(relay.counters().cut.idle >= 2);

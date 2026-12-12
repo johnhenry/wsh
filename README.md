@@ -1150,7 +1150,7 @@ optional ML-KEM backend, is left out of the measurement. What a page ships is wh
 | `@johnhenry/wsh/host` (whole entry point) | 132.7 kB | 43.6 kB |
 | `@johnhenry/wsh/reverse` (whole entry point) | 235.2 kB | 73.3 kB |
 | `@johnhenry/wsh/pipe-relay` (whole entry point) | 8.0 kB | 3.3 kB |
-| `@johnhenry/wsh/testing` (whole entry point) | 255.3 kB | 80.8 kB |
+| `@johnhenry/wsh/testing` (whole entry point) | 280.6 kB | 89.7 kB |
 | `@johnhenry/wsh/page` (whole entry point) | 346.0 kB | 110.8 kB |
 | `@johnhenry/wsh/objects` (whole entry point) | 209.2 kB | 64.7 kB |
 | `@johnhenry/wsh/objects-types` (whole entry point) | 10.2 kB | 4.2 kB |
