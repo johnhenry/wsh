@@ -44,15 +44,19 @@ describe('wsh-wisp (wsh #362)', () => {
     assert.equal(missing.code, 2);
     assert.match(missing.stderr, /no such file/);
     const file = path.join(dir, 'invalid.json');
-    writeFileSync(file, JSON.stringify({ allowedOrigins: ['https://app.example'], ports: [443], extra: 1 }));
+    writeFileSync(file, JSON.stringify({ version: 1, allowedOrigins: ['https://app.example'], ports: [443], extra: 1 }));
     const invalid = await run(['--policy', file]).exited;
     assert.equal(invalid.code, 2);
-    assert.match(invalid.stderr, /unknown field "extra"/);
+    assert.match(invalid.stderr, /\$\.extra: unknown field/);
+    writeFileSync(file, JSON.stringify({ allowedOrigins: ['https://app.example'] }));
+    const noVersion = await run(['--policy', file]).exited;
+    assert.equal(noVersion.code, 2, 'the format requires version (#364)');
+    assert.match(noVersion.stderr, /version: is required/);
   });
 
   it('refuses a non-loopback --host before binding', async () => {
     const file = path.join(dir, 'ok.json');
-    writeFileSync(file, JSON.stringify({ allowedOrigins: ['https://app.example'] }));
+    writeFileSync(file, JSON.stringify({ version: 1, allowedOrigins: ['https://app.example'] }));
     for (const host of ['0.0.0.0', '192.168.1.2', '::']) {
       const r = await run(['--policy', file, '--host', host]).exited;
       assert.equal(r.code, 2, host);
@@ -62,7 +66,7 @@ describe('wsh-wisp (wsh #362)', () => {
 
   it('prints exactly what it allows, serves the allowed origin, and the kill switch (SIGTERM) cuts everything and exits 0', async () => {
     const file = path.join(dir, 'policy.json');
-    writeFileSync(file, JSON.stringify({ allowedOrigins: ['https://app.example'], ports: [443, 25], caps: { perHost: 3 } }));
+    writeFileSync(file, JSON.stringify({ version: 1, allowedOrigins: ['https://app.example'], ports: [443, 25], caps: { perHost: 3 } }));
     const { child, out, exited } = run(['--policy', file]);
     await waitFor(() => /listening on ws:\/\/127\.0\.0\.1:\d+\/wisp\//.test(out.stdout));
     const text = out.stdout;
@@ -72,7 +76,7 @@ describe('wsh-wisp (wsh #362)', () => {
     assert.match(text, /addresses: public only/);
     assert.match(text, /ports: 443; mail ports 25, 465, 587 always refused \(listed but refused: 25\)/);
     assert.match(text, /udp: off \(TCP only\)/);
-    assert.match(text, /caps: 4 connections per client, 64 streams in total, 32 streams per connection, \d+ bytes per connection, 3 streams per destination host, idle cut after 300000 ms/);
+    assert.match(text, /caps: 32 streams per client, 128 streams in total, 32 streams per connection, \d+ bytes per connection, 3 streams per destination host, idle cut after 300 s/);
     assert.match(text, /stop: Ctrl-C or SIGTERM/);
     const url = /listening on (ws:\S+)/.exec(text)[1];
     await assert.rejects(openWisp(url, { origin: 'https://other.example' }), (e) => e.status === 403);

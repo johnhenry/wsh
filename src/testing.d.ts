@@ -90,5 +90,48 @@ export function createMemoryPair(options?: {
   credentials?: Partial<WshMemoryConnectOptions>;
 }): Promise<MemoryPair>;
 
+/** The kit's in-memory network: a resolver, echo sockets that record what they were asked, and a clock moved by hand. */
+export interface FakeNetwork {
+  names: Record<string, string[] | ((asked: number) => string[])>;
+  lookups: string[];
+  dials: Array<{ address: string; port: number }>;
+  udpDials: Array<{ address: string; port: number }>;
+  sockets: { open: number; bytes: number };
+  clock: { now(): number; advance(ms: number): void };
+  lookup(name: string): Promise<Array<{ address: string }>>;
+  dial(target: { address: string; port: number }): Promise<any>;
+  dialUdp(target: { address: string; port: number }): Promise<any>;
+}
+export function createFakeNetwork(options?: { names?: FakeNetwork['names'] }): FakeNetwork;
+
+/** One Wisp connection as a client sees it: one frame per message. */
+export interface WispTestPipe {
+  send(frame: Uint8Array): void;
+  onMessage(cb: (frame: Uint8Array) => void): void;
+  onClose(cb: (info: { code?: number; reason?: string }) => void): void;
+  close(): void;
+}
+export function wispTestClient(pipe: WispTestPipe, options?: { wantUdp?: boolean }): any;
+export const CONFORMANCE_ORIGIN: string;
+export const CONFORMANCE_KEY: string;
+
+/**
+ * The Wisp relay guard conformance kit (#363): the same cases for any relay built on the Wisp core, over its own transport.
+ * `makeRelay` builds a relay whose guard uses the given network's `lookup`, `dial`, `dialUdp` and `clock`.
+ */
+export function runRelayGuardConformance(options: {
+  describe: (name: string, fn: () => void) => unknown;
+  it: (name: string, fn: () => Promise<void> | void) => unknown;
+  name: string;
+  makeRelay: (a: { policy: unknown; network: FakeNetwork }) => Promise<{
+    open(client: { kind: 'origin'; origin: string } | { kind: 'key'; fingerprint: string }, options: { version: 1 | 2 }): Promise<WispTestPipe>;
+    sweep(): void;
+    kill(): unknown;
+    close(): unknown;
+  }>;
+  clientKinds?: Array<'origin' | 'key'>;
+  versions?: Array<1 | 2>;
+}): void;
+
 /** Machine-readable form of the notice: `stable` is `false`. */
 export const QMUX_TESTING_API: Readonly<{ stable: false; notice: string }>;

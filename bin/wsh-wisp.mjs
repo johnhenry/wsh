@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// wsh-wisp (wsh #362): a Wisp relay on this computer's loopback, for web pages you name. See src/wisp.mjs and the README.
+// wsh-wisp (wsh #362): a Wisp relay on this computer's loopback, for web pages you name. Built on the Wisp core (#363) and
+// the relay policy format (#364). See src/wisp.mjs, spec/wisp-relay.md and the README.
 
 import { parseArgs } from 'node:util';
 import { createRequire } from 'node:module';
@@ -11,8 +12,9 @@ const HELP = `wsh-wisp ${version} -- a Wisp relay on this computer's loopback, f
 
 Usage: wsh-wisp --policy FILE [options]
 
-  --policy FILE     the relay policy (JSON: allowedOrigins, ports, udp, addresses, caps). Required: without
-                    it, or if it is missing or invalid, the relay refuses everything and does not start
+  --policy FILE     the relay policy (JSON, spec/relay-policy.md: version 1, allowedOrigins, ports, udp, addresses,
+                    destinations, caps). Required: without it, or if it is missing or invalid, the relay refuses
+                    everything and does not start
   --host ADDR       a loopback address to listen on (default 127.0.0.1; ::1 and localhost also work; nothing else)
   --port N          the port (default 0: one the system picks, printed on start)
   --path P          the WebSocket path (default /wisp/)
