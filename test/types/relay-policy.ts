@@ -4,8 +4,17 @@
 import {
   parseRelayPolicy, parseStreamRules, combineStreamRules, refuseAllPolicy, portAllowed, originAllowed, keyAllowed,
   destinationAllowed, describeRelayPolicy, loadRelayPolicy, openRelayPolicy, DEFAULT_CAPS,
-  type RelayPolicy, type StreamRules, type RelayCaps, type PortRange,
+  type RelayPolicy, type StreamRules, type RelayCaps, type PortRange, type RelayPolicyDocument,
 } from '@johnhenry/wsh/relay-policy';
+
+const written: RelayPolicyDocument = { version: 1, allowedOrigins: ['https://app.example'], ports: [443, '8000-8100'], caps: { idleTimeout: 60 } };
+void parseRelayPolicy(written);
+// @ts-expect-error -- version is required
+const noVersion: RelayPolicyDocument = { allowedOrigins: [] };
+void noVersion;
+// @ts-expect-error -- public is the only address class
+const privateToo: RelayPolicyDocument = { version: 1, addresses: ['private'] };
+void privateToo;
 
 const r = parseRelayPolicy('{"version":1}');
 if (r.ok) {

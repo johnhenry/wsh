@@ -29,6 +29,34 @@ export interface StreamRules {
   readonly caps: RelayCaps;
 }
 
+/** A port, or a range written "LOW-HIGH". */
+export type PortEntry = number | `${number}-${number}`;
+
+/** `$defs/streamRules` as written: what a system that already says who (an egress grant) embeds. */
+export interface StreamRulesDocument {
+  /** Default [80, 443]; 25, 465 and 587 are refused even when listed. */
+  ports?: PortEntry[];
+  /** Default false: TCP only. */
+  udp?: boolean;
+  /** Default ["public"], the only class in version 1. */
+  addresses?: ['public'];
+  caps?: Partial<RelayCaps>;
+}
+
+/** A relay policy document as written (spec/relay-policy.schema.json). Unknown fields are refused. */
+export interface RelayPolicyDocument extends StreamRulesDocument {
+  $schema?: string;
+  version: 1;
+  description?: string;
+  /** Exact origins, as a browser sends them. */
+  allowedOrigins?: string[];
+  /** Key hashes: a wsh fingerprint (64 hex digits) or a pod id (43 base64url characters). */
+  allowedKeys?: string[];
+  /** Hostport patterns; absent: any host the address and port rules admit. */
+  destinations?: string[];
+  registryProxy?: { enabled?: boolean; allow?: string[] };
+}
+
 /** A validated policy (the effective policy of the spec), or a refuse-all one. Frozen. */
 export interface RelayPolicy extends StreamRules {
   readonly version: 1;
