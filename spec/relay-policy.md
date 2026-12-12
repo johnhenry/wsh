@@ -267,7 +267,7 @@ Together, in the file:
 ```
 
 The design of that extension (how blocks combine, what a Wisp stream needs from the grant's scopes) is in the browsermesh
-design for #487.
+design for #487 ([johnhenry/browsermesh#488](https://github.com/johnhenry/browsermesh/pull/488), `docs/design/egress-wisp.md`).
 
 ## How it maps to #358's hostport notation and host classes
 
