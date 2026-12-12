@@ -17,6 +17,10 @@
       "types": "./src/gateway.d.ts",
       "import": "./src/gateway.mjs"
     },
+    "./relay-policy": {
+      "types": "./src/relay-policy.d.ts",
+      "import": "./src/relay-policy.mjs"
+    },
     "./address-guard": {
       "types": "./src/address-guard.d.ts",
       "import": "./src/address-guard.mjs"

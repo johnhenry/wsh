@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### `@johnhenry/wsh/relay-policy`: the relay policy format, version 1, and its reader (#364)
+
+- `spec/relay-policy.md`, `spec/relay-policy.schema.json` and `spec/relay-policy.vectors.json`: one JSON document for a relay's
+  policy (who, to which hosts and ports, with which caps), versioned, with its defaults written down; a document that is missing
+  or invalid means refuse everything, and unknown fields are refused. Approved as designed.
+- `@johnhenry/wsh/relay-policy` (new entry point, browser-safe except the two loaders): `parseRelayPolicy` implements the schema
+  exactly (`version` required, unknown fields refused at every level, the patterns and limits, then the rules beyond the schema)
+  and gives the effective policy or an error naming the field; `parseStreamRules` and `combineStreamRules` for an embedded
+  `$defs/streamRules` block; `portAllowed`, `originAllowed`, `keyAllowed`, `destinationAllowed`, `registryAllowed`,
+  `describeRelayPolicy`; `loadRelayPolicy(file)` and `openRelayPolicy(file).reload()`, where a missing, empty, non-JSON or
+  invalid file refuses everything (a failed reload does not keep the old policy).
+- Tests: every vector, the loader (missing file, bad JSON, an unreadable path, reload), and the code against the spec test's own
+  schema checker on a few thousand mutated documents.
+
 ### `wsh -R [bind:]PORT`: a reverse dynamic forward, SOCKS5 answered on this machine (#355; Rust CLI)
 
 - `-R` with no destination makes the host listen on PORT and hand each connection back here, where it starts with a SOCKS5
