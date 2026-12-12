@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Relay policy format: a design draft (#364; spec only)
+
+- `spec/relay-policy.md`, `spec/relay-policy.schema.json` and `spec/relay-policy.vectors.json`: one JSON document for a relay's
+  policy (who, to which hosts and ports, with which caps), versioned, with its defaults written down; a document that is missing
+  or invalid means refuse everything, and unknown fields are refused. `test/relay-policy-spec.test.mjs` checks that the three
+  agree. A draft for review: nothing reads the format yet, and the files ship in the package only as documents.
+
 ### `wsh -R [bind:]PORT`: a reverse dynamic forward, SOCKS5 answered on this machine (#355; Rust CLI)
 
 - `-R` with no destination makes the host listen on PORT and hand each connection back here, where it starts with a SOCKS5

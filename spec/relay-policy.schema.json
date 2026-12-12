@@ -1,0 +1,126 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/johnhenry/wsh/main/spec/relay-policy.schema.json",
+  "title": "Relay policy, version 1",
+  "description": "Who may use a relay, to which hosts and ports, with which caps. A document that is missing, does not parse, or does not validate against this schema (and the further rules of spec/relay-policy.md) means: refuse everything. Unknown fields are refused. DESIGN DRAFT for wsh #364: no implementation reads this file yet.",
+  "type": "object",
+  "required": ["version"],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": { "type": "string", "description": "Ignored by readers; lets an editor find this schema." },
+    "version": { "const": 1, "description": "The format version. A reader refuses a version it does not know (refuse everything), so every new field comes with a new version." },
+    "description": { "type": "string", "maxLength": 1024, "description": "Free text for the people who read the file. Never read by a relay." },
+    "allowedOrigins": { "$ref": "#/$defs/allowedOrigins" },
+    "allowedKeys": { "$ref": "#/$defs/allowedKeys" },
+    "destinations": { "$ref": "#/$defs/destinations" },
+    "ports": { "$ref": "#/$defs/ports" },
+    "udp": { "$ref": "#/$defs/udp" },
+    "addresses": { "$ref": "#/$defs/addresses" },
+    "caps": { "$ref": "#/$defs/caps" },
+    "registryProxy": { "$ref": "#/$defs/registryProxy" }
+  },
+  "$defs": {
+    "allowedOrigins": {
+      "description": "Exact web origins (the WebSocket Origin header), compared as strings. Serialized origin form: scheme, host, and a port only when it is not the scheme's default. No path, no trailing slash, no wildcard, lower case. Default: [] (no origin).",
+      "type": "array",
+      "uniqueItems": true,
+      "maxItems": 256,
+      "items": {
+        "type": "string",
+        "maxLength": 300,
+        "pattern": "^https?://([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*|\\[[0-9a-f:.]+\\])(:[1-9][0-9]{0,4})?$"
+      },
+      "default": []
+    },
+    "allowedKeys": {
+      "description": "Peers reached over a peer link, by key: the SHA-256 of the raw Ed25519 public key, as a wsh fingerprint (64 lower-case hex digits) or a browsermesh pod id (43 base64url characters). Both spellings name the same hash (@johnhenry/wsh/identity converts them). Default: [] (no peer).",
+      "type": "array",
+      "uniqueItems": true,
+      "maxItems": 1024,
+      "items": {
+        "type": "string",
+        "pattern": "^([0-9a-f]{64}|[A-Za-z0-9_-]{43})$"
+      },
+      "default": []
+    },
+    "destinations": {
+      "description": "Optional. Hostport patterns (the hostport production of spec/capabilities.md, the notation #358 formalises) a stream may name. Absent: any host the address and port rules admit. Present: a stream must match an entry AND the ports list AND the address rule. No bare * host.",
+      "type": "array",
+      "uniqueItems": true,
+      "maxItems": 1024,
+      "items": { "$ref": "#/$defs/hostport" }
+    },
+    "hostport": {
+      "type": "string",
+      "maxLength": 262,
+      "pattern": "^(\\*\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+|[a-z0-9]([a-z0-9_-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9_-]{0,61}[a-z0-9])?)*|\\[[0-9a-f:.]+\\]):(\\*|[1-9][0-9]{0,4})$"
+    },
+    "ports": {
+      "description": "Destination ports a stream may name, TCP and UDP alike: whole numbers, or ranges written \"LOW-HIGH\". Default: [80, 443]. 25, 465 and 587 are always refused, whatever is listed.",
+      "type": "array",
+      "uniqueItems": true,
+      "maxItems": 256,
+      "items": {
+        "oneOf": [
+          { "type": "integer", "minimum": 1, "maximum": 65535 },
+          { "type": "string", "pattern": "^[1-9][0-9]{0,4}-[1-9][0-9]{0,4}$" }
+        ]
+      },
+      "default": [80, 443]
+    },
+    "udp": {
+      "description": "Whether UDP streams are served at all. Default: false (TCP only).",
+      "type": "boolean",
+      "default": false
+    },
+    "addresses": {
+      "description": "The destination address classes a relay may dial, named as in spec/address-class.vectors.json, judged on the address actually dialled. Version 1 has one mode: [\"public\"]. Default: [\"public\"].",
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 1,
+      "items": { "enum": ["public"] },
+      "default": ["public"]
+    },
+    "caps": {
+      "description": "Bounds. Every cap is a finite positive whole number (there is no 'unlimited'); a cap that is absent takes its default. Counts are of open streams unless said otherwise; bytes are both directions together; times are seconds.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "perClient": { "type": "integer", "minimum": 1, "maximum": 1000000, "default": 32, "description": "Open streams of one client, over all its connections." },
+        "total": { "type": "integer", "minimum": 1, "maximum": 1000000, "default": 128, "description": "Open streams of the whole relay." },
+        "streamsPerConnection": { "type": "integer", "minimum": 1, "maximum": 1000000, "default": 32, "description": "Open streams in one Wisp connection (one WebSocket, one data channel, one channel)." },
+        "bytesPerConnection": { "type": "integer", "minimum": 1, "maximum": 1099511627776, "default": 1073741824, "description": "Bytes over the life of one Wisp connection, both directions, all its streams." },
+        "perHost": { "type": "integer", "minimum": 1, "maximum": 1000000, "default": 8, "description": "Open streams of one client to one destination address (the address actually dialled)." },
+        "idleTimeout": { "type": "integer", "minimum": 1, "maximum": 86400, "default": 300, "description": "Seconds. A stream with no byte either way for this long is closed; so is a connection with no open stream and no frame." }
+      },
+      "default": {}
+    },
+    "registryProxy": {
+      "description": "An HTTP(S) fetch to container registries, for clients that cannot speak TLS themselves. The relay is the HTTP client and sees the requests and responses. Off unless enabled; a redirect is followed only to a host the list allows.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean", "default": false },
+        "allow": {
+          "type": "array",
+          "uniqueItems": true,
+          "maxItems": 256,
+          "items": { "$ref": "#/$defs/hostport" },
+          "default": []
+        }
+      },
+      "default": { "enabled": false, "allow": [] }
+    },
+    "streamRules": {
+      "description": "The part of a policy that bounds streams and names nobody: what a system that already says who (a browsermesh egress grant names its peer) embeds. Same fields, same defaults, same rules as at the top level.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "ports": { "$ref": "#/$defs/ports" },
+        "udp": { "$ref": "#/$defs/udp" },
+        "addresses": { "$ref": "#/$defs/addresses" },
+        "caps": { "$ref": "#/$defs/caps" }
+      }
+    }
+  }
+}

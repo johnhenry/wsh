@@ -1,0 +1,216 @@
+{
+  "version": 1,
+  "description": "Vectors for the relay policy format (spec/relay-policy.md, spec/relay-policy.schema.json; wsh #364). DESIGN DRAFT. `valid` documents validate and resolve to `effective` (defaults filled in; ports as [low, high] ranges with 25, 465 and 587 removed; `destinations: null` means any host the address and port rules admit; `admitsNobody` says whether the who-lists are empty, so the relay refuses every client). `invalid` documents are refused whole, which means the relay refuses everything: `by: schema` fails the JSON schema, `by: rule` passes it and fails a rule of the spec document. `unparseable` is text that is not JSON. `streamRules` are the embeddable part ($defs/streamRules), as a browsermesh egress grant carries it. Test: test/relay-policy-spec.test.mjs.",
+  "mailPorts": [25, 465, 587],
+  "defaults": {
+    "allowedOrigins": [],
+    "allowedKeys": [],
+    "destinations": null,
+    "ports": [[80, 80], [443, 443]],
+    "udp": false,
+    "addresses": ["public"],
+    "caps": { "perClient": 32, "total": 128, "streamsPerConnection": 32, "bytesPerConnection": 1073741824, "perHost": 8, "idleTimeout": 300 },
+    "registryProxy": { "enabled": false, "allow": [] }
+  },
+  "valid": [
+    {
+      "name": "minimal",
+      "note": "Valid, and admits nobody: no origin and no key is listed. A relay started with it says so and refuses every client.",
+      "document": { "version": 1 },
+      "effective": {
+        "allowedOrigins": [], "allowedKeys": [], "destinations": null, "ports": [[80, 80], [443, 443]], "udp": false, "addresses": ["public"],
+        "caps": { "perClient": 32, "total": 128, "streamsPerConnection": 32, "bytesPerConnection": 1073741824, "perHost": 8, "idleTimeout": 300 },
+        "registryProxy": { "enabled": false, "allow": [] }, "admitsNobody": true
+      }
+    },
+    {
+      "name": "laptop-relay",
+      "note": "Example 1: a relay on a person's own computer for one web app.",
+      "document": {
+        "version": 1,
+        "description": "My laptop relay: one web app may reach public hosts on 80 and 443 through my connection.",
+        "allowedOrigins": ["https://containers.example"],
+        "ports": [80, 443],
+        "udp": false,
+        "caps": { "perClient": 32, "total": 32, "idleTimeout": 600 }
+      },
+      "effective": {
+        "allowedOrigins": ["https://containers.example"], "allowedKeys": [], "destinations": null, "ports": [[80, 80], [443, 443]], "udp": false, "addresses": ["public"],
+        "caps": { "perClient": 32, "total": 32, "streamsPerConnection": 32, "bytesPerConnection": 1073741824, "perHost": 8, "idleTimeout": 600 },
+        "registryProxy": { "enabled": false, "allow": [] }, "admitsNobody": false
+      }
+    },
+    {
+      "name": "public-relay",
+      "note": "Example 2: a relay on the open internet for two web apps, to package and image hosts only, with tight caps and the registry proxy on.",
+      "document": {
+        "version": 1,
+        "description": "A public relay for two web apps: package and image hosts only, tight caps.",
+        "allowedOrigins": ["https://containers.example", "https://staging.containers.example"],
+        "destinations": ["registry.npmjs.org:443", "*.debian.org:80", "*.debian.org:443", "github.com:443", "*.githubusercontent.com:443"],
+        "ports": [80, 443],
+        "caps": { "perClient": 8, "total": 512, "streamsPerConnection": 8, "bytesPerConnection": 268435456, "perHost": 4, "idleTimeout": 60 },
+        "registryProxy": { "enabled": true, "allow": ["registry-1.docker.io:443", "auth.docker.io:443", "production.cloudflare.docker.com:443"] }
+      },
+      "effective": {
+        "allowedOrigins": ["https://containers.example", "https://staging.containers.example"], "allowedKeys": [],
+        "destinations": ["registry.npmjs.org:443", "*.debian.org:80", "*.debian.org:443", "github.com:443", "*.githubusercontent.com:443"],
+        "ports": [[80, 80], [443, 443]], "udp": false, "addresses": ["public"],
+        "caps": { "perClient": 8, "total": 512, "streamsPerConnection": 8, "bytesPerConnection": 268435456, "perHost": 4, "idleTimeout": 60 },
+        "registryProxy": { "enabled": true, "allow": ["registry-1.docker.io:443", "auth.docker.io:443", "production.cloudflare.docker.com:443"] }, "admitsNobody": false
+      }
+    },
+    {
+      "name": "peer-link-relay",
+      "note": "A relay reached over a peer link, by key. The two entries are ONE key in its two spellings (its wsh fingerprint and its pod id): a reader compares keys after converting, so this admits one peer.",
+      "document": {
+        "version": 1,
+        "allowedKeys": ["3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29", "O2onvM62pC1io6jQKm8Nc2UyFXcd4kOmOsBIoYtZ2ik"]
+      },
+      "effective": {
+        "allowedOrigins": [], "allowedKeys": ["3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29", "O2onvM62pC1io6jQKm8Nc2UyFXcd4kOmOsBIoYtZ2ik"],
+        "destinations": null, "ports": [[80, 80], [443, 443]], "udp": false, "addresses": ["public"],
+        "caps": { "perClient": 32, "total": 128, "streamsPerConnection": 32, "bytesPerConnection": 1073741824, "perHost": 8, "idleTimeout": 300 },
+        "registryProxy": { "enabled": false, "allow": [] }, "admitsNobody": false
+      }
+    },
+    {
+      "name": "mail-ports-are-removed-from-a-range",
+      "note": "A listed range keeps everything but 25, 465 and 587; UDP is on, so the same ports apply to it.",
+      "document": { "version": 1, "allowedOrigins": ["http://localhost:5173"], "ports": ["1-1024", 8080], "udp": true },
+      "effective": {
+        "allowedOrigins": ["http://localhost:5173"], "allowedKeys": [], "destinations": null,
+        "ports": [[1, 24], [26, 464], [466, 586], [588, 1024], [8080, 8080]], "udp": true, "addresses": ["public"],
+        "caps": { "perClient": 32, "total": 128, "streamsPerConnection": 32, "bytesPerConnection": 1073741824, "perHost": 8, "idleTimeout": 300 },
+        "registryProxy": { "enabled": false, "allow": [] }, "admitsNobody": false
+      }
+    },
+    {
+      "name": "only-mail-ports-listed",
+      "note": "Valid (the list is honoured as written) and serves no stream: every listed port is a mail port. A relay says so at start.",
+      "document": { "version": 1, "allowedOrigins": ["https://containers.example"], "ports": [25, 465, 587] },
+      "effective": {
+        "allowedOrigins": ["https://containers.example"], "allowedKeys": [], "destinations": null, "ports": [], "udp": false, "addresses": ["public"],
+        "caps": { "perClient": 32, "total": 128, "streamsPerConnection": 32, "bytesPerConnection": 1073741824, "perHost": 8, "idleTimeout": 300 },
+        "registryProxy": { "enabled": false, "allow": [] }, "admitsNobody": false
+      }
+    },
+    {
+      "name": "overlapping-ports-merge",
+      "document": { "version": 1, "allowedOrigins": ["https://containers.example"], "ports": [443, "440-450", 8443, "8000-8999"] },
+      "effective": {
+        "allowedOrigins": ["https://containers.example"], "allowedKeys": [], "destinations": null, "ports": [[440, 450], [8000, 8999]], "udp": false, "addresses": ["public"],
+        "caps": { "perClient": 32, "total": 128, "streamsPerConnection": 32, "bytesPerConnection": 1073741824, "perHost": 8, "idleTimeout": 300 },
+        "registryProxy": { "enabled": false, "allow": [] }, "admitsNobody": false
+      }
+    },
+    {
+      "name": "loopback-ipv6-origin",
+      "document": { "version": 1, "allowedOrigins": ["http://[::1]:8080", "http://127.0.0.1:8080"], "caps": {} },
+      "effective": {
+        "allowedOrigins": ["http://[::1]:8080", "http://127.0.0.1:8080"], "allowedKeys": [], "destinations": null, "ports": [[80, 80], [443, 443]], "udp": false, "addresses": ["public"],
+        "caps": { "perClient": 32, "total": 128, "streamsPerConnection": 32, "bytesPerConnection": 1073741824, "perHost": 8, "idleTimeout": 300 },
+        "registryProxy": { "enabled": false, "allow": [] }, "admitsNobody": false
+      }
+    },
+    {
+      "name": "registry-proxy-enabled-with-empty-allow",
+      "note": "Valid and the proxy serves nothing: enabled with no host allowed. A relay says so at start.",
+      "document": { "version": 1, "allowedOrigins": ["https://containers.example"], "registryProxy": { "enabled": true } },
+      "effective": {
+        "allowedOrigins": ["https://containers.example"], "allowedKeys": [], "destinations": null, "ports": [[80, 80], [443, 443]], "udp": false, "addresses": ["public"],
+        "caps": { "perClient": 32, "total": 128, "streamsPerConnection": 32, "bytesPerConnection": 1073741824, "perHost": 8, "idleTimeout": 300 },
+        "registryProxy": { "enabled": true, "allow": [] }, "admitsNobody": false
+      }
+    },
+    {
+      "name": "destination-forms",
+      "document": { "version": 1, "allowedOrigins": ["https://containers.example"], "destinations": ["example.com:*", "93.184.216.34:443", "[2606:2800:220:1:248:1893:25c8:1946]:443", "*.example.net:443"] },
+      "effective": {
+        "allowedOrigins": ["https://containers.example"], "allowedKeys": [],
+        "destinations": ["example.com:*", "93.184.216.34:443", "[2606:2800:220:1:248:1893:25c8:1946]:443", "*.example.net:443"],
+        "ports": [[80, 80], [443, 443]], "udp": false, "addresses": ["public"],
+        "caps": { "perClient": 32, "total": 128, "streamsPerConnection": 32, "bytesPerConnection": 1073741824, "perHost": 8, "idleTimeout": 300 },
+        "registryProxy": { "enabled": false, "allow": [] }, "admitsNobody": false
+      }
+    }
+  ],
+  "invalid": [
+    { "name": "missing-version", "by": "schema", "document": {} },
+    { "name": "unknown-version", "by": "schema", "document": { "version": 2, "allowedOrigins": ["https://containers.example"] } },
+    { "name": "version-as-text", "by": "schema", "document": { "version": "1" } },
+    { "name": "not-an-object", "by": "schema", "document": [{ "version": 1 }] },
+    { "name": "null-document", "by": "schema", "document": null },
+    { "name": "unknown-top-level-field", "by": "schema", "note": "A misspelt field is refused, never ignored: ignoring it would apply a default the author meant to change.", "document": { "version": 1, "allowedOrigin": ["https://containers.example"] } },
+    { "name": "allowedPeers-is-not-a-field", "by": "schema", "note": "Peers are named by key (allowedKeys); see spec/relay-policy.md, 'Refinements'.", "document": { "version": 1, "allowedPeers": ["O2onvM62pC1io6jQKm8Nc2UyFXcd4kOmOsBIoYtZ2ik"] } },
+    { "name": "unknown-cap", "by": "schema", "document": { "version": 1, "caps": { "perclient": 4 } } },
+    { "name": "zero-cap", "by": "schema", "document": { "version": 1, "caps": { "total": 0 } } },
+    { "name": "negative-cap", "by": "schema", "document": { "version": 1, "caps": { "bytesPerConnection": -1 } } },
+    { "name": "fractional-idle", "by": "schema", "document": { "version": 1, "caps": { "idleTimeout": 1.5 } } },
+    { "name": "unlimited-is-not-a-number", "by": "schema", "document": { "version": 1, "caps": { "perHost": "unlimited" } } },
+    { "name": "port-wildcard", "by": "schema", "document": { "version": 1, "ports": ["*"] } },
+    { "name": "port-zero", "by": "schema", "document": { "version": 1, "ports": [0] } },
+    { "name": "port-too-large", "by": "schema", "document": { "version": 1, "ports": [65536] } },
+    { "name": "udp-as-text", "by": "schema", "document": { "version": 1, "udp": "false" } },
+    { "name": "private-addresses", "by": "schema", "document": { "version": 1, "addresses": ["private"] } },
+    { "name": "no-address-class", "by": "schema", "document": { "version": 1, "addresses": [] } },
+    { "name": "origin-with-trailing-slash", "by": "schema", "document": { "version": 1, "allowedOrigins": ["https://containers.example/"] } },
+    { "name": "origin-with-path", "by": "schema", "document": { "version": 1, "allowedOrigins": ["https://containers.example/app"] } },
+    { "name": "origin-wildcard", "by": "schema", "document": { "version": 1, "allowedOrigins": ["https://*.containers.example"] } },
+    { "name": "origin-null", "by": "schema", "document": { "version": 1, "allowedOrigins": ["null"] } },
+    { "name": "origin-upper-case", "by": "schema", "document": { "version": 1, "allowedOrigins": ["HTTPS://Containers.Example"] } },
+    { "name": "origin-not-http", "by": "schema", "document": { "version": 1, "allowedOrigins": ["chrome-extension://abcdefghijklmnop"] } },
+    { "name": "origins-not-a-list", "by": "schema", "document": { "version": 1, "allowedOrigins": "https://containers.example" } },
+    { "name": "key-wrong-length", "by": "schema", "document": { "version": 1, "allowedKeys": ["3b6a27bcceb6a42d"] } },
+    { "name": "key-upper-case-hex", "by": "schema", "document": { "version": 1, "allowedKeys": ["3B6A27BCCEB6A42D62A3A8D02A6F0D73653215771DE243A63AC048A18B59DA29"] } },
+    { "name": "destination-bare-star", "by": "schema", "document": { "version": 1, "destinations": ["*:443"] } },
+    { "name": "destination-one-label-suffix", "by": "schema", "document": { "version": 1, "destinations": ["*.com:443"] } },
+    { "name": "destination-without-port", "by": "schema", "document": { "version": 1, "destinations": ["example.com"] } },
+    { "name": "destination-port-range", "by": "schema", "note": "A destination's port is one number or *; ranges belong in `ports`, which applies as well.", "document": { "version": 1, "destinations": ["example.com:8000-8100"] } },
+    { "name": "registry-proxy-unknown-field", "by": "schema", "document": { "version": 1, "registryProxy": { "enabled": true, "hosts": ["registry-1.docker.io:443"] } } },
+    { "name": "registry-proxy-bare-star", "by": "schema", "document": { "version": 1, "registryProxy": { "enabled": true, "allow": ["*:443"] } } },
+    { "name": "port-range-reversed", "by": "rule", "document": { "version": 1, "ports": ["443-80"] } },
+    { "name": "port-range-one-port", "by": "rule", "note": "A range is LOW-HIGH with LOW < HIGH; one port is written as a number.", "document": { "version": 1, "ports": ["443-443"] } },
+    { "name": "port-range-too-large", "by": "rule", "document": { "version": 1, "ports": ["60000-70000"] } },
+    { "name": "origin-with-default-port", "by": "rule", "note": "The serialized origin omits the scheme's default port, so this string could never equal an Origin header.", "document": { "version": 1, "allowedOrigins": ["https://containers.example:443"] } },
+    { "name": "origin-port-too-large", "by": "rule", "document": { "version": 1, "allowedOrigins": ["https://containers.example:99999"] } },
+    { "name": "origin-bad-ipv6", "by": "rule", "document": { "version": 1, "allowedOrigins": ["http://[1::2::3]:8080"] } },
+    { "name": "destination-legacy-ipv4", "by": "rule", "note": "An all-numeric host must be four canonical decimal octets (wsh #360's legacy spellings are refused, so no rule sees two spellings of one address).", "document": { "version": 1, "destinations": ["127.1:80"] } },
+    { "name": "destination-octal-ipv4", "by": "rule", "document": { "version": 1, "destinations": ["010.0.0.1:80"] } },
+    { "name": "destination-bad-ipv6", "by": "rule", "document": { "version": 1, "destinations": ["[1::2::3]:443"] } },
+    { "name": "destination-port-too-large", "by": "rule", "document": { "version": 1, "destinations": ["example.com:70000"] } },
+    { "name": "pod-id-not-32-bytes", "by": "rule", "note": "A pod id is the base64url of 32 bytes, so its last character is one of AEIMQUYcgkosw048.", "document": { "version": 1, "allowedKeys": ["O2onvM62pC1io6jQKm8Nc2UyFXcd4kOmOsBIoYtZ2iz"] } }
+  ],
+  "unparseable": [
+    { "name": "empty-file", "text": "" },
+    { "name": "trailing-comma", "text": "{ \"version\": 1, }" },
+    { "name": "comments", "text": "{ \"version\": 1 // a laptop\n}" }
+  ],
+  "streamRules": {
+    "valid": [
+      {
+        "name": "egress-provider-ceiling",
+        "note": "Example 3, the provider's own block in grants.json (`wisp` at the top level): what no grant may exceed.",
+        "rules": { "ports": [443], "caps": { "total": 64, "perClient": 16 } },
+        "effective": { "ports": [[443, 443]], "udp": false, "addresses": ["public"], "caps": { "perClient": 16, "total": 64, "streamsPerConnection": 32, "bytesPerConnection": 1073741824, "perHost": 8, "idleTimeout": 300 } }
+      },
+      {
+        "name": "egress-grant-block",
+        "note": "Example 3, one grant's block (`grants[].wisp`): narrows the provider's ceiling for that peer.",
+        "rules": { "caps": { "perClient": 8, "bytesPerConnection": 268435456, "idleTimeout": 120 } },
+        "effective": { "ports": [[80, 80], [443, 443]], "udp": false, "addresses": ["public"], "caps": { "perClient": 8, "total": 128, "streamsPerConnection": 32, "bytesPerConnection": 268435456, "perHost": 8, "idleTimeout": 120 } }
+      },
+      {
+        "name": "empty-block",
+        "rules": {},
+        "effective": { "ports": [[80, 80], [443, 443]], "udp": false, "addresses": ["public"], "caps": { "perClient": 32, "total": 128, "streamsPerConnection": 32, "bytesPerConnection": 1073741824, "perHost": 8, "idleTimeout": 300 } }
+      }
+    ],
+    "invalid": [
+      { "name": "who-field-in-a-block", "by": "schema", "note": "A block names nobody: the grant around it does.", "rules": { "allowedKeys": ["O2onvM62pC1io6jQKm8Nc2UyFXcd4kOmOsBIoYtZ2ik"] } },
+      { "name": "version-in-a-block", "by": "schema", "note": "The version is the enclosing document's.", "rules": { "version": 1 } },
+      { "name": "destinations-in-a-block", "by": "schema", "note": "In an egress grant the destinations are the grant's scopes.", "rules": { "destinations": ["example.com:443"] } },
+      { "name": "registry-proxy-in-a-block", "by": "schema", "note": "In egress the fetch form and its own scopes play this part.", "rules": { "registryProxy": { "enabled": true } } }
+    ]
+  }
+}
