@@ -2163,14 +2163,14 @@ wsh-wisp --policy ./wisp-policy.json [--port N] [--host 127.0.0.1|::1|localhost]
 ```
 
 ```json
-{ "allowedOrigins": ["https://app.example"], "ports": [80, 443], "udp": false, "addresses": "public",
-  "caps": { "perClient": 4, "total": 64, "streamsPerConnection": 32, "bytesPerConnection": 1073741824, "perHost": 16, "idleTimeout": 300000 } }
+{ "version": 1, "allowedOrigins": ["https://app.example"], "ports": [80, 443], "udp": false, "addresses": ["public"],
+  "caps": { "perClient": 32, "total": 128, "streamsPerConnection": 32, "bytesPerConnection": 1073741824, "perHost": 8, "idleTimeout": 300 } }
 ```
 
 The page then dials `ws://127.0.0.1:<port>/wisp/` with any Wisp client (v1 or v2). On start it prints exactly what it allows:
 the URL, the policy file it read, the origins, the address rule, the ports (and the mail ports it refuses even if listed),
-whether UDP is on, and every cap. The policy uses the field names of the shared relay policy format (#364, still being
-designed); until that lands, the subset this relay reads is written down in [spec/wisp-relay.md](spec/wisp-relay.md).
+whether UDP is on, and every cap. The policy is the relay policy format, version 1 (#364, [spec/relay-policy.md](spec/relay-policy.md));
+what this relay does with it is in [spec/wisp-relay.md](spec/wisp-relay.md).
 
 **It is an open relay for the allowed origins, within the policy.** Any page served from an allowed origin, in any browser
 on this computer, can open connections through it as you: to any public address on an allowed port, from your IP address.
@@ -2183,22 +2183,23 @@ Name only origins you trust with that, and stop the relay when you are done. Wha
   every answer is classified with the host classes of `@johnhenry/wsh/address-guard` (the ones the gateway and the Rust
   server use, `spec/address-class.vectors.json`), and the connection is made to an address that passed, never to the name:
   a name that resolves, or re-resolves, to a loopback, private, link-local, CGNAT or cloud-metadata address is refused at
-  connect time (Wisp CLOSE `0x48`). IPv4-mapped, NAT64 and 6to4 addresses are judged by the IPv4 address they wrap; Teredo
-  is refused whatever it wraps.
-- **Ports:** the `ports` allow-list, default 80 and 443. 25, 465 and 587 are refused whatever it lists.
+  connect time (Wisp CLOSE `0x48`), and so is a name with any such answer among public ones. IPv4-mapped, NAT64 and 6to4
+  addresses are judged by the IPv4 address they wrap; Teredo is refused whatever it wraps. `destinations` (hostport
+  patterns) narrows it further when present.
+- **Ports:** the `ports` allow-list (ports or `"LOW-HIGH"` ranges), default 80 and 443. 25, 465 and 587 are refused whatever it lists.
 - **TCP only** unless `"udp": true` (only then is Wisp v2's UDP extension offered).
-- **Caps:** `perClient` (connections from one origin; HTTP 429 past it), `total` (streams over the whole relay),
-  `streamsPerConnection`, `bytesPerConnection` (both directions; the connection is cut with 1008 rather than carry more),
-  `perHost` (streams to one dialled address, whatever name reached it), and `idleTimeout` in milliseconds (a quiet stream is
-  closed with `0x47`; a connection with no stream is closed).
+- **Caps:** `perClient` (streams of one origin from one address, over all its connections), `total` (streams over the whole
+  relay), `streamsPerConnection`, `bytesPerConnection` (both directions; the streams are closed with `0x49` and the connection
+  with 1008 rather than carry more), `perHost` (streams to one dialled address, whatever name reached it), each refused with
+  Wisp CLOSE `0x49` past it; and `idleTimeout` in seconds (a quiet stream is closed with `0x47`; a connection left with no
+  stream is closed).
 - **Counters and the kill switch.** `SIGUSR2` prints the counters on stderr (open connections and streams, bytes each way,
   refusals and cuts by reason); each refusal is also printed as it happens unless `--quiet`.
 
 **Stopping it.** Ctrl-C, `SIGTERM` or `SIGHUP` is the kill switch: every connection and destination socket is cut at once,
 the port is closed, the counters are printed and it exits 0. In code, `relay.kill()`.
 
-The same relay as a library, Node only, with the optional packages `@mercuryworkshop/wisp-js` (the public Wisp server this
-relay is built on) and `ws`:
+The same relay as a library, Node only, with the optional packages `@mercuryworkshop/wisp-js` (its Wisp frame codec) and `ws`:
 
 ```js
 import { createWispRelay, loadRelayPolicy } from '@johnhenry/wsh/wisp';
@@ -2210,9 +2211,24 @@ console.log(relay.describe().join('\n'), relay.counters());
 await relay.kill();                                                       // the kill switch
 ```
 
-**Not in this release:** the relay in the Rust CLI (`wsh wisp`, a follow-up); admission by peer id or key (`allowedPeers`,
-`allowedKeys` are refused when not empty); any address mode but public-only; Wisp v2 password or key authentication (the
-origin is the admission). A browser asks the person before a public page reaches loopback in some cases (Chromium's Local
+**The Wisp core under it (#363).** The relay is one user of a transport-neutral core in the same entry: one guard
+(`createRelayGuard`: who, ports, mail ports, destinations, addresses, caps, the idle cut, the kill switch, counters), one
+session (`createWispServer`) and three transports: a WebSocket (`websocketTransport`), an `RTCDataChannel`
+(`dataChannelTransport`, paced by `bufferedAmount`) and a length-prefixed byte stream (`framedStreamTransport`, web streams
+or a Node socket). A relay over any of them applies the same policy the same way; `@johnhenry/wsh/testing` exports the
+conformance kit (`runRelayGuardConformance`) that checks it. Design: [spec/wisp-core.md](spec/wisp-core.md).
+
+```js
+import { createRelayGuard, createWispServer, dataChannelTransport, refuseAllPolicy } from '@johnhenry/wsh/wisp';
+
+const guard = createRelayGuard(policy ?? refuseAllPolicy('no policy'), { dial, dialUdp });  // dial: connect to a checked address
+const wisp = createWispServer({ guard });
+await wisp.serve(dataChannelTransport(channel, { client: { kind: 'key', fingerprint } }));  // the carrier says who it is
+```
+
+**Not in this release:** the relay in the Rust CLI (`wsh wisp`, a follow-up); admission by key for the WebSocket relay (a
+WebSocket upgrade carries no key; the core admits keys over carriers that verify one); any address class but public; Wisp
+v2 password or key authentication (the origin is the admission). A browser asks the person before a public page reaches loopback in some cases (Chromium's Local
 Network Access): that prompt is the browser's, not the relay's.
 
 ### Sessions: attach / resume / detach
@@ -3138,7 +3154,7 @@ than left to be found.
 | MCP over stdio for MCP clients that launch a command (#127) | `wsh-mcp` (the package's `bin`) and `runMcpStdioBridge()` from `@johnhenry/wsh/mcp-stdio`: opens the host's `mcp` rpc channel, reconnects, a clear error when the host offers none | `wsh mcp [user@]host\|URL` (the next `rust-v` release): the same bridge, behaviour for behaviour (`--channel`, `--host-key`, reconnect with `initialize` replayed, in-flight requests answered with an error, 200 held messages, exit 2 with the channels the host offers). Identity is `-i NAME` (a `wsh keygen` key), the host is pinned by `known_hosts` or `--host-key`, `--via` works, and so does `--sealed` and a host in a page behind a pipe relay (rpc in virtual data mode, #191; `test/rust/wsh-rpc-virtual.test.mjs`). **`wsh-server` serves no `mcp` rpc channel, so `wsh mcp` to it exits 2 and says it offers `wsh-host`** (use `wsh tools` there: it answers `McpDiscover` / `McpCall`) | **Unified** -- no wire change (the channel is #85's); tested against a Node host and a memory host with the MCP SDK's stdio client (`test/rust/wsh-mcp.test.mjs`) |
 | Exec stdin + EOF, separate stderr | `exec({ stdin })`, `session.closeStdin()`, `session.onStderr` | `SessionOpts { stdio: Some("pipes") }`, `WshSession::read_stderr()` / `close_stdin()`; `wsh host command` uses them whenever its stdin is a pipe or a file and the host offers `exec-pipes` | **Wire-unified, negotiated** (#105): `Open.stdio = "pipes"` + `OpenOk.stderr_channel_id` + zero-length `SessionData` as EOF, offered by the `exec-pipes` `ServerHello` feature. `@johnhenry/wsh/server` needs none of it (stream-mode EOF); the Rust `wsh-server` (`rust-v0.5.0`+) runs such an exec on pipes, everything else on the PTY. Against a host without `exec-pipes` the CLI still forwards stdin, but cannot tell the command it ended |
 | Signals and resize for a one-off command | `session.signal()`, `session.resize()` | `wsh host command` forwards SIGINT/SIGTERM/SIGHUP (the same signal twice disconnects); `wsh --tty host command` also forwards terminal resizes | **Wire-unified** (`Signal`, `Resize`). The Rust `wsh-server` delivers `Signal` (#145) to a pty session's foreground process group (what ^C reaches) and to an exec-on-pipes command's own process group, for `HUP INT QUIT TERM KILL USR1 USR2 WINCH CONT STOP TSTP ALRM` (with or without `SIG`); another name is ignored, and only the control attachment of the connection that owns the channel can send one. Not delivered on Windows |
-| A Wisp relay on loopback for named page origins (#362) | `wsh-wisp` (the package's `bin`) and `createWispRelay()` from `@johnhenry/wsh/wisp`, on `@mercuryworkshop/wisp-js` | none yet (`wsh wisp` is a follow-up) | **JS-only** for now; the policy file (#364 field names, `spec/wisp-relay.md`) is what the Rust relay will read |
+| A Wisp relay on loopback for named page origins (#362), on the Wisp core (#363) | `wsh-wisp` (the package's `bin`) and `createWispRelay()` from `@johnhenry/wsh/wisp`; the core (`createRelayGuard`, `createWispServer`, WebSocket, data channel and framed transports) on `@mercuryworkshop/wisp-js`'s codec | none yet (`wsh wisp` is a follow-up) | **JS-only** for now; the policy file (#364, `spec/relay-policy.md`) is what the Rust relay will read |
 | Dial target | a URL | `wsh [user@]host` (dials `https://` then `wss://` on `--port`), or a full URL: `wsh wss://host:8443/rendezvous/ab12 command`, `ws://127.0.0.1:PORT/` | **CLI-only convenience**: a URL is dialled exactly as given (no transport fallback; `--port` and `--transport` do not apply). Plain `ws://` is accepted only to a loopback host |
 | Host that runs in a browser page (`createMemoryHost`, `@johnhenry/wsh/reverse`) | yes, with injected `pty` / `fs` / `hostKey` | no (a Rust host is a process) | **JS-only**. A Rust *client* can operate such a host only with `dataStreams: false` (#132): the released Rust client over WebSocket cannot open QMux data streams, and says nothing in `Hello` that a host could use to decide. `wsh scp` works against such a host with the Rust client of the next `rust-v` release (it speaks `FileChunk`, #140); a released `rust-v0.11.0` or older `wsh scp` hangs against it (`wsh ls` and exec work) |
 | A page's WebMCP tools served as MCP, behind a pipe relay (#190) | `createPageHost`, `webmcpTools`, `captureWebMcp` from `@johnhenry/wsh/page`; the far side is `wsh-mcp --sealed` or `openRpc('mcp')` | the far side only: `wsh --sealed --via <relay>/r/<id> mcp user@host` (the Rust CLI, `rust-v0.17.1`+) lists and calls a page host's tools (`test/rust/wsh-mcp-page-host.test.mjs`); the Rust `wsh objects` is a `wsh-objects` client (next row), and no Rust host serves either | **JS-only** host (a page); the far side is unchanged wire (`mcp` rpc in virtual mode, #191) |
@@ -3548,7 +3564,9 @@ through your connection, as you, and nothing distinguishes that traffic from you
 is only as good as the browser's `Origin` header: a local program (not a page) can send any `Origin`, but such a program
 can already open connections itself. It never dials a non-public address (judged on the address dialled, so DNS rebinding
 does not help) or a mail port, but a public address can still be a service that trusts your IP address. Stop it with
-Ctrl-C or `SIGTERM`.
+Ctrl-C or `SIGTERM`. The Wisp core under it (#363) trusts the identity its embedder hands each transport (an origin, or a
+key the carrier verified): a relay built on it over a data channel or a byte stream must verify that identity itself;
+nothing in a Wisp frame can name or change it.
 
 ### Rust `wsh-server`: what is off until you turn it on
 

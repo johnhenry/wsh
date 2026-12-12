@@ -1,10 +1,12 @@
 # A transport-neutral Wisp core with one guard layer
 
-Status: **design for [#363](https://github.com/johnhenry/wsh/issues/363), for the owner's review. No code yet.** Written
-2026-12-12 against `main` (`@johnhenry/wsh` 0.66.0) and `@mercuryworkshop/wisp-js` 0.5.4. The policy it applies is the relay
-policy format of [#364](https://github.com/johnhenry/wsh/issues/364) (`spec/relay-policy.md`, proposed in [#365](https://github.com/johnhenry/wsh/pull/365)).
-Its first two users are the wsh local relay ([#362](https://github.com/johnhenry/wsh/issues/362), being implemented now) and
-Wisp over browsermesh egress ([johnhenry/browsermesh#487](https://github.com/johnhenry/browsermesh/issues/487)).
+Status: **approved by the owner (2026-12-12, recorded on [#366](https://github.com/johnhenry/wsh/pull/366)) and implemented in
+`src/wisp/` for [#363](https://github.com/johnhenry/wsh/issues/363).** Written 2026-12-12 against `main` (`@johnhenry/wsh` 0.66.0)
+and `@mercuryworkshop/wisp-js` 0.5.4. The policy it applies is the relay policy format of
+[#364](https://github.com/johnhenry/wsh/issues/364) (`spec/relay-policy.md`, `src/relay-policy.mjs`). Its first two users are
+the wsh local relay ([#362](https://github.com/johnhenry/wsh/issues/362), `wsh-wisp`, now built on this core) and Wisp over
+browsermesh egress ([johnhenry/browsermesh#487](https://github.com/johnhenry/browsermesh/issues/487), not moved yet).
+Section 11 lists the names the code settled on, where they differ from the design text below.
 
 ## 0. The short version
 
@@ -383,3 +385,18 @@ client CONTINUE and a frame on stream 0 end the connection.
 5. **A wsh channel transport:** should a wsh host offer Wisp to its logged-in clients on an `rpc:wisp` channel (a relay reached
    by key with no WebSocket), or is that out of scope until someone asks?
 6. **Rust:** a `wsh-core` Wisp on `wisp-mux` with parity by vectors, as a follow-up issue once the JavaScript core lands?
+
+## 11. In code: the names settled
+
+The design text above is kept as approved; where the code chose a name or a detail the design left open, this is what it is.
+
+| Design | Code |
+| --- | --- |
+| `createWispRelay({ guard, … }).serve(transport)` (the session) | `createWispServer({ guard, bufferFrames, maxQueuedBytes, handshakeTimeoutMs, version }).serve(transport)`, in `src/wisp/session.mjs`. `createWispRelay` keeps its #362 meaning: the loopback WebSocket relay, built on `createWispServer`. |
+| `parseRelayPolicy` throws `RelayPolicyError` | `parseRelayPolicy` returns `{ ok, policy }` or `{ ok: false, error, path }` and never throws (`src/relay-policy.mjs`); `createRelayGuard` throws a TypeError on a missing or invalid policy, so "refuse everything" is always explicit (`refuseAllPolicy(reason)`). |
+| The guard | `createRelayGuard(policy, { lookup, dial, dialUdp, authorizeDestination, connectTimeoutMs, clock, onEvent })` in `src/wisp/guard.mjs`: `connect(client)` gives a connection whose `openStream({ type, host, port })` runs the checks of section 6.1 in order and rejects with a `RelayRefusal { reason, closeCode }`. Also `admit`, `check` (counts the refusal: for a relay that refuses at an HTTP upgrade), `kill`, `replacePolicy` (null or invalid refuses everything and ends what is open, `policy-invalid`), `sweep` (the idle cut, also run on a timer while anything is open) and `counters`. |
+| Transports | `websocketTransport`, `dataChannelTransport`, `framedStreamTransport` in `src/wisp/transports.mjs`, as section 5. A message that arrives before the session listens is kept, in order. |
+| Flow control | A client's grant is exact: a stream that receives more DATA than the first grant plus the figures of every CONTINUE sent so far is closed with `0x49` (a CONTINUE can cross frames already sent, which this bound allows for). |
+| The conformance kit | `runRelayGuardConformance({ describe, it, name, makeRelay, clientKinds, versions })`, with `createFakeNetwork` and `wispTestClient`, exported from `@johnhenry/wsh/testing` (it has no Node imports, so it runs where the relay runs). `test/wisp-core.test.mjs` runs it over a WebSocket (`createWispRelay`), a data channel, length-prefixed web streams and a length-prefixed TCP socket. |
+| Questions 5 and 6 (an `rpc:wisp` channel; Rust) | Not built; still follow-ups. |
+

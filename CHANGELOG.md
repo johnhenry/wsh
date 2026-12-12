@@ -16,6 +16,32 @@
 - Tests: every vector, the loader (missing file, bad JSON, an unreadable path, reload), and the code against the spec test's own
   schema checker on a few thousand mutated documents.
 
+### The Wisp core: one guard and one session for any carrier (#363; npm)
+
+- **In `@johnhenry/wsh/wisp`: `createRelayGuard`, `createWispServer`, and three transports.** The guard applies a relay policy
+  (#364) to every stream in a fixed order, each refusal with its Wisp close code: not killed and a policy, UDP, mail ports,
+  ports, the host's form (`0x41`), `destinations`, an embedder's `authorizeDestination`, then the caps (`0x49`), then the
+  addresses of every answer (`0x48`; a name with any non-public answer is refused), then `perHost`. It owns the caps, the
+  idle cut, the byte cap, the kill switch, policy replacement (`replacePolicy`; null or invalid refuses everything and ends
+  what is open) and the counters. The session speaks Wisp v1 and v2 with `@mercuryworkshop/wisp-js`'s codec and v2
+  extensions (still an optional peer dependency) and enforces flow control both ways: a client's DATA grant (`0x49` past
+  it), CONTINUE only as the destination takes the data, a byte limit on what waits, and destination reads paused while the
+  carrier's buffer is above its high-water mark. Transports: `websocketTransport`, `dataChannelTransport` (paced by
+  `bufferedAmount`) and `framedStreamTransport` (a 4-byte big-endian length before each frame, over web streams or a Node
+  socket). Design: `spec/wisp-core.md` (approved).
+- **A conformance kit in `@johnhenry/wsh/testing`: `runRelayGuardConformance`,** with an in-memory network
+  (`createFakeNetwork`) and a Wisp test client, so any relay on the core can show it applies a policy the same way.
+  `test/wisp-core.test.mjs` runs it over a WebSocket, a data channel, web streams and a TCP socket (150 cases).
+- **`wsh-wisp` now runs on the core and reads the full relay policy format** (`version: 1` required; ranges; `destinations`;
+  `addresses: ["public"]`). Behaviour changes against the first `wsh-wisp` below: caps take the format's defaults and meaning
+  (`perClient` counts streams of one origin from one address, refused with `0x49`, no longer connections refused with HTTP
+  429; `perHost` is per client; `idleTimeout` is in seconds); a name with any non-public answer is refused instead of dialled
+  at a public one; a refused connection tries the next answer; `createWispRelay` gains `replacePolicy`, `sweep`,
+  `authorizeDestination`, `bufferFrames` and `clock`; `counters()` gains `guard`; `wispLogLevel` is accepted and ignored.
+- Tests: `test/wisp-core.test.mjs`, `test/wisp-guard.test.mjs`, `test/wisp-session.test.mjs` (wisp-js's own client, v2 and v1,
+  4 MiB each way over a real loopback WebSocket; random and truncated frames); the first relay's tests kept, adapted where
+  the behaviour changed. Not in this change: browsermesh egress on the core, a Rust core, a real browser `RTCDataChannel`.
+
 ### `wsh-wisp`: a loopback-only Wisp relay on the person's own computer, off unless started (#362; npm)
 
 - **New entry `@johnhenry/wsh/wisp` and command `wsh-wisp`.** A [Wisp](https://github.com/MercuryWorkshop/wisp-protocol)
