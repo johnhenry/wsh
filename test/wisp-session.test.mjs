@@ -157,6 +157,33 @@ describe('flow control', () => {
     cli.close();
   });
 
+  it('a CONTINUE never carries a figure below zero, even when more frames wait than bufferFrames', async () => {
+    // A socket that completes writes only when told: the test decides when frames count as written.
+    const held = [];
+    const handlers = {};
+    const slow = {
+      on(t, f) { (handlers[t] ??= []).push(f); return this; },
+      write(_b, cb) { held.push(cb); return true; },
+      pause() {}, resume() {}, end() {}, destroy() { for (const f of handlers.close ?? []) f(false); },
+    };
+    const release = async (n) => { for (const cb of held.splice(0, n)) cb(); await tick(10); };
+    const { c, cli } = await dcRelay(doc(), { dial: async () => slow, server: { bufferFrames: 8 } });
+    await c.ready();
+    c.connect(1, 'public.test', 443);
+    await tick(10);
+    // Three rounds in which only half a grant is used: each CONTINUE grants 8, so the frames a client may have sent add up.
+    for (let round = 0; round < 3; round++) { for (let i = 0; i < 4; i++) c.data(1, 'x'); await tick(10); await release(4); }
+    for (let i = 0; i < 20; i++) c.data(1, 'y'); // 20 waiting: more than bufferFrames
+    await tick(10);
+    await release(4);
+    const figures = c.packets.filter((p) => p.type === 0x03 && p.id === 1).map((p) => p.remaining);
+    assert.ok(figures.length >= 3, String(figures));
+    assert.ok(figures.every((n) => n >= 1 && n <= 8), `every CONTINUE is from 1 to bufferFrames: ${figures}`);
+    assert.equal(c.packets.some((p) => p.type === 0x04 && p.id === 1), false, 'the stream stays open');
+    await release(held.length);
+    cli.close();
+  });
+
   it('a connection whose waiting bytes pass maxQueuedBytes is ended (a carrier that cannot pause its input)', async () => {
     const { c, ended } = await dcRelay(doc(), { dial: async () => stuckSocket(), server: { bufferFrames: 64, maxQueuedBytes: 4096 } });
     await c.ready();

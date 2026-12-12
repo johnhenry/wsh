@@ -183,9 +183,13 @@ export function createWispServer(options = {}) {
         s.consumed++;
         if (s.consumed >= bufferFrames / 2) {
           s.consumed = 0;
-          const grant = bufferFrames - s.queuedFrames;
-          s.limit += grant;
-          sendContinue(s.id, grant);
+          // Never below zero: frames a client sent under earlier grants can still be waiting here, and a negative figure would
+          // go out as a u32 near 2^32, an unlimited grant. With none to give, the next CONTINUE comes as the queue drains.
+          const grant = Math.max(0, bufferFrames - s.queuedFrames);
+          if (grant > 0) {
+            s.limit += grant;
+            sendContinue(s.id, grant);
+          }
           s.lease.touch();
         }
         queueChanged();
