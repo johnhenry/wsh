@@ -1,8 +1,11 @@
 # Relay policy format, version 1
 
-Status: **design draft for [#364](https://github.com/johnhenry/wsh/issues/364).** Nothing reads this format yet. The schema is
-[`relay-policy.schema.json`](relay-policy.schema.json) (JSON Schema 2020-12), the vectors are
-[`relay-policy.vectors.json`](relay-policy.vectors.json), and `test/relay-policy-spec.test.mjs` checks that the three agree.
+Status: **version 1, approved** ([#364](https://github.com/johnhenry/wsh/issues/364); owner decision on
+[#365](https://github.com/johnhenry/wsh/pull/365), 2026-12-12). The schema is [`relay-policy.schema.json`](relay-policy.schema.json)
+(JSON Schema 2020-12) and the vectors are [`relay-policy.vectors.json`](relay-policy.vectors.json);
+`test/relay-policy-spec.test.mjs` checks that the three agree. The implementation is `@johnhenry/wsh/relay-policy`
+(`src/relay-policy.mjs`; see "Reading it in code" below): it runs every vector, and is checked against the schema on a few
+thousand mutated documents.
 
 One JSON document says, for a relay that dials out on a client's behalf:
 
@@ -329,7 +332,37 @@ every name but one, and adds one field:
    are kept as announced so that a relay already being designed with them need not change; see open question 2.
 5. **`version` is required**, because "missing means refuse" needs a way to tell a document from an empty object.
 
-## Open questions for the owner
+## Reading it in code
+
+`@johnhenry/wsh/relay-policy` is the one reader. It is pure (a page can bundle it); only the two file loaders touch `node:fs`.
+
+```js
+import { parseRelayPolicy, openRelayPolicy, portAllowed, originAllowed, keyAllowed, destinationAllowed } from '@johnhenry/wsh/relay-policy';
+
+const r = parseRelayPolicy(text);          // JSON text or a parsed value
+if (!r.ok) console.error(r.error);         // "$.caps.perClient: must be from 1 to 1000000"; r.path is "$.caps.perClient"
+
+const live = await openRelayPolicy('/etc/relay-policy.json');
+live.policy;                               // always usable: the document, or a policy that refuses everything (live.error says why)
+await live.reload();                       // when asked to: a now-missing or broken file switches to refusing everything
+portAllowed(live.policy, 443);             // listed, never a mail port
+destinationAllowed(live.policy, 'api.example.com', 443); // `destinations` only; the address dialled is still checked
+```
+
+- `parseRelayPolicy(input)` gives `{ ok: true, policy }` (the effective policy above, frozen, plus `keyFingerprints`, every key as
+  64 hex digits) or `{ ok: false, error, path }`. It never returns a partly understood policy.
+- `parseStreamRules(input)` reads an embedded `$defs/streamRules` block; `combineStreamRules(ceiling, grant)` is the stricter of
+  the two, field by field (ports in both, UDP only if both, the smaller of each cap).
+- `loadRelayPolicy(file)` reads once; `openRelayPolicy(file)` adds `reload()`. A missing, unreadable, empty, non-JSON or invalid
+  file gives `refuseAllPolicy(reason)`; neither throws for those. Ending the streams that are open when a reload fails is the
+  relay's part (the Wisp core, #363).
+- `originAllowed`, `keyAllowed` (either spelling), `portAllowed`, `destinationAllowed`, `registryAllowed`, and
+  `describeRelayPolicy(policy)`, the lines a relay prints on start.
+
+## The questions put to the owner, and the answers
+
+The owner approved the draft as designed (#365, 2026-12-12): `allowedPeers` is folded into `allowedKeys`, `destinations` is
+optional, `addresses` is a list, and the draft's answer to every other question below stands.
 
 1. Fold `allowedPeers` into `allowedKeys` (this draft), or keep `allowedPeers` as an alias that accepts the same values?
 2. Keep `idleTimeout` in seconds, or rename it `idleTimeoutSeconds` (or `idleTimeoutMs`, as wsh's pipe relay spells its own)

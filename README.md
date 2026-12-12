@@ -645,6 +645,26 @@ const { socket: udp } = await dialUdpChecked('example.com', 53);
   redirects or check an address a peer later hands over (check every address you are about to dial); and a host's own
   firewall or network policy remains the second layer under it.
 
+**A relay's policy file: `@johnhenry/wsh/relay-policy` (#364).** A relay that dials out for its clients (a Wisp relay, a
+mesh egress provider) reads one JSON document that says who may use it, to which hosts and ports, and with which caps:
+[`spec/relay-policy.md`](spec/relay-policy.md), with a JSON Schema and test vectors beside it. The entry point is its one
+reader, browser-safe except the two loaders:
+
+```js
+import { openRelayPolicy, originAllowed, portAllowed, destinationAllowed } from '@johnhenry/wsh/relay-policy';
+
+const live = await openRelayPolicy('relay-policy.json');  // { "version": 1, "allowedOrigins": ["https://app.example"] }
+live.policy;            // the document with its defaults filled in, or a policy that refuses everything (live.error says why)
+await live.reload();    // a file that is now missing or broken switches to refusing everything; it never keeps the old one
+originAllowed(live.policy, 'https://app.example'); portAllowed(live.policy, 443); destinationAllowed(live.policy, 'api.example.com', 443);
+```
+
+`version` is required and unknown fields are refused at every level, so a misspelt cap never silently means "the default".
+Mail ports (25, 465, 587) are refused whatever `ports` says, and the address class is checked on the address actually dialled
+(this module says what the policy allows; `address-guard` above is what checks the address). `parseRelayPolicy(text)` gives
+`{ ok, policy }` or `{ ok: false, error, path }`; `parseStreamRules` and `combineStreamRules` read the `streamRules` block a
+system that already knows who (an egress grant) embeds.
+
 **Flow control.** Gateway data is metered in both directions when both ends offer the `gateway-credit` feature: each
 direction of each connection starts with 256 KiB of credit that the receiver tops up (`GatewayCredit`) as its
 application consumes data, so a slow reader stops its peer (the origin socket is paused, `write()` results and `drain`
@@ -1139,6 +1159,7 @@ optional ML-KEM backend, is left out of the measurement. What a page ships is wh
 | `@johnhenry/wsh/duplex` (whole entry point) | 144.6 kB | 44.0 kB |
 | `@johnhenry/wsh/address-guard` (whole entry point) | 9.1 kB | 3.6 kB |
 | `@johnhenry/wsh/gateway` (whole entry point) | 57.9 kB | 18.6 kB |
+| `@johnhenry/wsh/relay-policy` (whole entry point) | 15.4 kB | 6.1 kB |
 | `import { encodeRecord } from '@johnhenry/wsh/testing'` | 1.8 kB | 0.9 kB |
 | `import { generateKeyPair } from '@johnhenry/wsh'` | 0.4 kB | 0.3 kB |
 | `import { WshClient } from '@johnhenry/wsh'` | 140.4 kB | 42.3 kB |

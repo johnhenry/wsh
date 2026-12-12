@@ -2,21 +2,23 @@
  * The relay policy format (#364, a design draft): spec/relay-policy.schema.json, spec/relay-policy.vectors.json and
  * spec/relay-policy.md must agree.
  *
- * No relay reads the format yet, so this file checks the documents against each other, not an implementation:
+ * This file checks the documents against each other:
  *  - every `valid` vector passes the schema and the spec's extra rules, and resolves to its `effective` policy;
  *  - every `invalid` vector fails exactly where it says (`by: schema` fails the schema; `by: rule` passes it and fails a rule);
  *  - `unparseable` text is not JSON;
  *  - the schema's defaults are the vectors' defaults, every object in the schema refuses unknown fields, and the
  *    examples in the spec document are the vectors of the same name.
  * The schema checker below covers the keywords the schema uses and nothing else; an unknown keyword fails the test, so the
- * schema cannot silently grow a rule this file does not check. When the Wisp core (#363) implements the format, its own
- * parser runs the same vectors.
+ * schema cannot silently grow a rule this file does not check. The implementation, src/relay-policy.mjs, runs the same
+ * vectors in test/relay-policy.test.mjs; the last test here checks it against this file's schema checker and rules on a few
+ * thousand mutated documents, so the code and the published schema cannot drift apart.
  */
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { isIPv6 } from 'node:net';
+import { parseRelayPolicy, parseStreamRules } from '../src/relay-policy.mjs';
 
 const read = (name) => readFileSync(new URL(`../spec/${name}`, import.meta.url), 'utf8');
 const schema = JSON.parse(read('relay-policy.schema.json'));
@@ -236,5 +238,60 @@ test('the defaults table in spec/relay-policy.md says what the schema says', () 
     const row = doc.split('\n').find((l) => l.startsWith(`| \`${cap}\` |`));
     assert.ok(row, `${cap} has a row in the caps table`);
     assert.ok(row.split('|')[2].trim().startsWith(String(s.default)), `${cap}: the table's default is ${s.default}`);
+  }
+});
+
+test('src/relay-policy.mjs agrees with the schema and the rules on mutated documents', () => {
+  // Every valid vector, with each field (at every level) removed, replaced by an odd value, or joined by an unknown sibling.
+  const ODD = [null, true, false, 0, -1, 1, 1.5, 65535, 65536, 1000001, 86401, '', 'x', '1', '80-80', '80-443', '0-9', '*', 'public', 'private',
+    [], [1], [0], [80, 80], ['*'], ['public'], ['public', 'public'], ['https://a.example'], ['https://a.example/'], ['HTTPS://A.EXAMPLE'],
+    ['a.example:443'], ['*.example:443'], ['*.a.example:*'], ['127.1:80'], ['1.2.3.4:80'], ['[::1]:443'], ['[::1::]:443'], ['a.example:65536'],
+    ['a'.repeat(64)], ['A'.repeat(64)], ['B'.repeat(43)], ['B'.repeat(42) + 'A'], {}, { enabled: true }, { allow: [] }, { x: 1 }];
+  const mutants = [];
+  const walk = (value, set) => {
+    if (value === null || typeof value !== 'object') return;
+    const keys = Object.keys(value);
+    for (const k of keys) {
+      const without = Array.isArray(value) ? value.filter((_, i) => String(i) !== k) : Object.fromEntries(Object.entries(value).filter(([kk]) => kk !== k));
+      mutants.push(set(without));
+      for (const o of ODD) mutants.push(set(Array.isArray(value) ? value.map((x, i) => (String(i) === k ? o : x)) : { ...value, [k]: o }));
+      walk(value[k], (inner) => set(Array.isArray(value) ? value.map((x, i) => (String(i) === k ? inner : x)) : { ...value, [k]: inner }));
+    }
+    if (!Array.isArray(value)) mutants.push(set({ ...value, unknownField: 1 }));
+  };
+  for (const v of vectors.valid) {
+    mutants.push(v.document);
+    walk(v.document, (d) => d);
+    for (const field of ['ports', 'udp', 'addresses', 'caps', 'destinations', 'allowedKeys', 'registryProxy', 'allowedOrigins']) {
+      for (const o of ODD) mutants.push({ ...v.document, [field]: o });
+    }
+  }
+  let accepted = 0;
+  for (const d of mutants) {
+    // The rules are checked only on what passes the schema (as in the spec: the rules come after the schema).
+    const schemaErrors = check(d, schema);
+    const errors = schemaErrors.length ? schemaErrors : ruleErrors(d);
+    const oracleOk = errors.length === 0;
+    const r = parseRelayPolicy(d);
+    assert.equal(r.ok, oracleOk, `${JSON.stringify(d)}: the oracle says ${oracleOk ? 'valid' : `invalid (${errors.join('; ')})`}, the code says ${r.ok ? 'valid' : r.error}`);
+    if (!oracleOk) continue;
+    accepted++;
+    const p = r.policy;
+    assert.deepEqual(JSON.parse(JSON.stringify({
+      allowedOrigins: p.allowedOrigins, allowedKeys: p.allowedKeys, destinations: p.destinations, ports: p.ports, udp: p.udp,
+      addresses: p.addresses, caps: p.caps, registryProxy: p.registryProxy, admitsNobody: p.admitsNobody,
+    })), resolve(d), JSON.stringify(d));
+  }
+  assert.ok(mutants.length > 2000 && accepted > 100, `${mutants.length} documents, ${accepted} valid`);
+  // The embeddable block, the same way.
+  const blockSchema = schema.$defs.streamRules;
+  for (const v of vectors.streamRules.valid) {
+    const blocks = [];
+    walk(v.rules, (d) => d);
+    for (const field of ['ports', 'udp', 'addresses', 'caps', 'version', 'allowedOrigins']) for (const o of ODD) blocks.push({ ...v.rules, [field]: o });
+    for (const d of blocks) {
+      const oracleOk = check(d, blockSchema).length === 0 && ruleErrors(d, { block: true }).length === 0; // && short-circuits: rules only after the schema
+      assert.equal(parseStreamRules(d).ok, oracleOk, JSON.stringify(d));
+    }
   }
 });
