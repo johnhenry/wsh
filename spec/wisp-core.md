@@ -323,6 +323,9 @@ relay policy vectors, and guard vectors added with the code), as the address-cla
 
 ### Egress Wisp (browsermesh#487)
 
+The egress side is designed in [johnhenry/browsermesh#488](https://github.com/johnhenry/browsermesh/pull/488)
+(`docs/design/egress-wisp.md`).
+
 The issue says: implement it in egress behind the same field names until the core exists, then move. The move:
 
 1. a Wisp session over egress is a stream pair on the egress protocol channel; it becomes `framedStreamTransport` with
