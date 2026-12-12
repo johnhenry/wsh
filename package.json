@@ -69,13 +69,18 @@
       "types": "./src/identity.d.ts",
       "import": "./src/identity.mjs"
     },
+    "./wisp": {
+      "types": "./src/wisp.d.ts",
+      "import": "./src/wisp.mjs"
+    },
     "./spec/*.json": "./spec/*.json",
     "./spec/*.md": "./spec/*.md",
     "./spec/wsh-v1.yaml": "./spec/wsh-v1.yaml"
   },
   "bin": {
     "wsh-mcp": "./bin/wsh-mcp.mjs",
-    "wsh-objects-types": "./bin/wsh-objects-types.mjs"
+    "wsh-objects-types": "./bin/wsh-objects-types.mjs",
+    "wsh-wisp": "./bin/wsh-wisp.mjs"
   },
   "sideEffects": false,
   "types": "./src/index.d.ts",
@@ -95,7 +100,8 @@
     "@fails-components/webtransport": "^1.6.4",
     "@fails-components/webtransport-transport-http3-quiche": "^1.6.4",
     "ws": "^8.0.0",
-    "@modelcontextprotocol/sdk": "^1.17.0"
+    "@modelcontextprotocol/sdk": "^1.17.0",
+    "@mercuryworkshop/wisp-js": "^0.5.4"
   },
   "peerDependenciesMeta": {
     "@fails-components/webtransport": {
@@ -109,12 +115,16 @@
     },
     "@modelcontextprotocol/sdk": {
       "optional": true
+    },
+    "@mercuryworkshop/wisp-js": {
+      "optional": true
     }
   },
   "devDependencies": {
     "@fails-components/webtransport": "^1.6.4",
     "@fails-components/webtransport-transport-http3-quiche": "^1.6.4",
     "@johnhenry/browsermesh-primitives": "^0.5.0",
+    "@mercuryworkshop/wisp-js": "^0.5.4",
     "@modelcontextprotocol/client": "^2.4.0",
     "@playwright/test": "^1.65.1",
     "esbuild": "^0.28.2",
