@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### `wsh -R [bind:]PORT`: a reverse dynamic forward, SOCKS5 answered on this machine (#355; Rust CLI)
+
+- `-R` with no destination makes the host listen on PORT and hand each connection back here, where it starts with a SOCKS5
+  request that this machine dials: OpenSSH's `ssh -R port`. `--dynamic-allow RULE` (repeatable, required) says what may be
+  reached, with the relay gateway's rules and address checks: a loopback, private or link-local address only when a rule
+  names it, and a name resolved once and connected to as resolved.
+- `CONNECT`, no authentication. `BIND` and `UDP ASSOCIATE` are refused (0x07), a destination no rule names 0x02, and the
+  refusal is said on this machine's stderr.
+- No wire change. `-R 9000` alone used to be refused as malformed; it is now this forward. `--dynamic-allow` without a
+  dynamic `-R` is refused (exit 2).
+
+## 0.67.0 (Rust unchanged at `rust-v0.31.0`)
+
 ### `@johnhenry/wsh/relay-policy`: the relay policy format, version 1, and its reader (#364)
 
 - `spec/relay-policy.md`, `spec/relay-policy.schema.json` and `spec/relay-policy.vectors.json`: one JSON document for a relay's
@@ -63,17 +76,6 @@
 - Not in this change: the Rust relay (`wsh wisp`), admission by peer or key, Wisp v2 authentication.
 - Tests: `test/wisp-relay.test.mjs`, `test/wisp-policy.test.mjs`, `test/wisp-cli.test.mjs` (a resolver stub and a dial seam,
   nothing reaches the internet); types in `test/types/wisp.ts`.
-
-### `wsh -R [bind:]PORT`: a reverse dynamic forward, SOCKS5 answered on this machine (#355; Rust CLI)
-
-- `-R` with no destination makes the host listen on PORT and hand each connection back here, where it starts with a SOCKS5
-  request that this machine dials: OpenSSH's `ssh -R port`. `--dynamic-allow RULE` (repeatable, required) says what may be
-  reached, with the relay gateway's rules and address checks: a loopback, private or link-local address only when a rule
-  names it, and a name resolved once and connected to as resolved.
-- `CONNECT`, no authentication. `BIND` and `UDP ASSOCIATE` are refused (0x07), a destination no rule names 0x02, and the
-  refusal is said on this machine's stderr.
-- No wire change. `-R 9000` alone used to be refused as malformed; it is now this forward. `--dynamic-allow` without a
-  dynamic `-R` is refused (exit 2).
 
 ## 0.66.0 / Rust `rust-v0.31.0`
 
