@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+### `wsh-wisp`: a loopback-only Wisp relay on the person's own computer, off unless started (#362; npm)
+
+- **New entry `@johnhenry/wsh/wisp` and command `wsh-wisp`.** A [Wisp](https://github.com/MercuryWorkshop/wisp-protocol)
+  relay (v1 and v2) on `ws://127.0.0.1:<port>/wisp/`, built on the public `@mercuryworkshop/wisp-js` server (a new optional
+  peer dependency, loaded only by `listen()`), so a web page that runs workloads in the browser can reach the network
+  through the person's own connection. Nothing listens until `wsh-wisp` is run or `listen()` is called, and `wsh-wisp`
+  will not start without a valid policy file. It listens on a loopback address only, and prints exactly what it allows.
+- **The policy** is a JSON file with the field names of the shared relay policy format (#364): `allowedOrigins` (exact,
+  nothing by default), `ports` (default 80 and 443; 25, 465 and 587 always refused), `udp` (default off), `addresses`
+  (`public`, the only mode), `caps` (`perClient`, `total`, `streamsPerConnection`, `bytesPerConnection`, `perHost`,
+  `idleTimeout`). A missing or invalid file refuses everything; unknown fields are refused. Written down in
+  `spec/wisp-relay.md`.
+- **Destinations are judged on the address dialled.** wisp-js's stream-open path is replaced (its filter judges only the
+  first DNS answer, caches answers across streams and does not unwrap NAT64): each stream resolves once, every answer is
+  classified by `@johnhenry/wsh/address-guard`, and the connection goes to an address that passed, never to the name.
+  IPv4-mapped, NAT64 and 6to4 are judged by the IPv4 address they wrap; Teredo is refused.
+- **Kill switch and counters.** `kill()` (`wsh-wisp`: Ctrl-C, SIGTERM, SIGHUP) cuts every connection and destination socket
+  at once; `counters()` (`wsh-wisp`: SIGUSR2 and on exit) gives open connections and streams, bytes and refusals by reason.
+- Not in this change: the Rust relay (`wsh wisp`), admission by peer or key, Wisp v2 authentication.
+- Tests: `test/wisp-relay.test.mjs`, `test/wisp-policy.test.mjs`, `test/wisp-cli.test.mjs` (a resolver stub and a dial seam,
+  nothing reaches the internet); types in `test/types/wisp.ts`.
+
 ### `wsh -R [bind:]PORT`: a reverse dynamic forward, SOCKS5 answered on this machine (#355; Rust CLI)
 
 - `-R` with no destination makes the host listen on PORT and hand each connection back here, where it starts with a SOCKS5
