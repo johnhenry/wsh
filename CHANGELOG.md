@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## Rust `rust-v0.32.0` (npm unchanged at 0.67.0)
 
 ### `wsh -R [bind:]PORT`: a reverse dynamic forward, SOCKS5 answered on this machine (#355; Rust CLI)
 
