@@ -1,9 +1,9 @@
 /**
  * A recording replays with its original timing.
  *
- * wsh records PTY sessions as timestamped event streams and exports them in
- * an asciicast-v2-compatible shape, so recordings interop with standard
- * terminal players (asciinema et al.). This example records a short session,
+ * wsh records PTY sessions as timestamped event streams and exports them as
+ * JSON in an asciicast-v2-shaped schema (not a playable asciicast file; see
+ * the README's Session recording note). This example records a short session,
  * round-trips it through JSON export/import, and replays it — verifying that
  * output comes back in order and that inter-event timing is preserved
  * (sped up 20x so the example finishes quickly).
