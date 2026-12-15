@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.67.3 (2026-12-15; Rust unchanged at `rust-v0.32.0`)
+
+### Documentation
+
+- The README is now a front door of about 200 lines: what wsh is, install, a quick start, the entry-point and command tables, and
+  links. The detail moved, unchanged, to `docs/reference/` (client, server, hosts, gateway, relay, objects, MCP, RPC, browser, API
+  and protocol, Rust, security), and `docs/` ships in the npm package.
+- `docs/guide/` has task-first guides that take a job to a working result: getting started (a host and a client in one file, then
+  over a loopback socket), the handshake by hand, the client, the Node server, hosts and relays, the gateway and Wisp, and the Rust
+  commands. Examples 12 (a Node server on loopback) and 13 (relay policy and the Wisp core) were added with them.
+- `docs/api/` lists every export of every entry point, one page each, generated from the source by `scripts/api-index.mjs`
+  (`npm run docs:api`); the wire table in `docs/reference/api.md` is generated with it. Exports without a doc comment are held in a
+  shrink-only baseline.
+- `docs/reference/rust-cli.md` is generated from the `--help` of the `wsh` and `wsh-server` binaries
+  (`scripts/cli-reference.mjs`), and `docs/reference/wsh-server-config.md` documents every key of the server's config file. Install
+  instructions cover the release binaries and `cargo install --git ... --tag rust-vX.Y.Z --locked`.
+- Guardrails: relative links and anchors in every tracked Markdown file resolve; blocks marked `// runnable` in the README and the
+  guides are run; the message-type count, the channel kinds, the entry-point and command tables, the Node floor, the example count
+  and scripts, the changelog entry for the package version, the imports shown in the docs and the flags of the JavaScript commands
+  are checked against the code. `npm run test:docs` runs them.
+- `spec/relay-policy.md` and `spec/wisp-core.md` say "maintainers" where they said "owner".
+
 ## 0.67.2 (2026-12-15; Rust unchanged at `rust-v0.32.0`)
 
 ### Documentation

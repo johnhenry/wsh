@@ -1,6 +1,6 @@
 {
   "name": "@johnhenry/wsh",
-  "version": "0.67.2",
+  "version": "0.67.3",
   "description": "Web Shell \u2014 browser-native remote command execution, file transfer, TCP gateway and MCP tools over WebTransport and WebSocket with Ed25519 authentication",
   "type": "module",
   "main": "./src/index.mjs",
@@ -139,6 +139,7 @@
   },
   "scripts": {
     "test": "node scripts/run-tests.mjs",
+    "test:docs": "node scripts/run-tests.mjs test/docs-links.test.mjs test/docs-facts.test.mjs test/docs-runnable.test.mjs test/api-index.test.mjs",
     "test:rust": "node --test --test-timeout=180000 test/rust/*.test.mjs",
     "test:browser": "playwright test --config test/browser/playwright.config.mjs",
     "size": "node scripts/bundle-size.mjs",

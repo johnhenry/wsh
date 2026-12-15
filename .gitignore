@@ -5,3 +5,4 @@ target/
 coverage/
 test-results/
 playwright-report/
+.docs-runnable*/

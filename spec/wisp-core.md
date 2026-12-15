@@ -1,6 +1,6 @@
 # A transport-neutral Wisp core with one guard layer
 
-Status: **approved by the owner (2026-12-12, recorded on [#366](https://github.com/johnhenry/wsh/pull/366)) and implemented in
+Status: **approved by the maintainers (2026-12-12, recorded on [#366](https://github.com/johnhenry/wsh/pull/366)) and implemented in
 `src/wisp/` for [#363](https://github.com/johnhenry/wsh/issues/363).** Written 2026-12-12 against `main` (`@johnhenry/wsh` 0.66.0)
 and `@mercuryworkshop/wisp-js` 0.5.4. The policy it applies is the relay policy format of
 [#364](https://github.com/johnhenry/wsh/issues/364) (`spec/relay-policy.md`, `src/relay-policy.mjs`). Its first two users are
@@ -374,7 +374,7 @@ client CONTINUE and a frame on stream 0 end the connection.
 **Real browser** (`npm run test:browser`, Playwright): a page's wisp-js client to `wsh wisp` on loopback, and an
 `RTCDataChannel` transport between two pages. Not part of `npm test`.
 
-## 10. Open questions for the owner
+## 10. Open questions for the maintainers
 
 1. **Location and name:** `@johnhenry/wsh/wisp` in this package (this design), or a separate package or repository?
 2. **wisp-js as an optional peer dependency** of `@johnhenry/wsh` (this design; LGPL-3.0-or-later, used unmodified), or an
