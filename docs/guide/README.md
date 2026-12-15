@@ -14,6 +14,8 @@ Blocks that start with `// runnable` are run as written by the repository's chec
 | [Gateway, forwarding and Wisp](gateway.md) | reach TCP, UDP, DNS and Unix sockets through a host; guard addresses; run a Wisp relay on your own computer |
 | [Rust CLI and server](rust.md) | run commands, forward ports and share directories with the `wsh` binary; run `wsh-server` |
 
+Every export of every entry point is listed in the [API index](../api/README.md).
+
 The runnable files in [`examples/`](../../examples/README.md) show the same things in more detail, and the
 [security model](../reference/security.md) says what wsh protects and what it does not. For how wsh and
 [browsermesh](https://github.com/johnhenry/browsermesh) fit together, see [`spec/wsh-and-browsermesh.md`](../../spec/wsh-and-browsermesh.md).

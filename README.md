@@ -159,6 +159,7 @@ material.
 | [MCP](docs/reference/mcp.md) | MCP tools through the control channel, and `wsh-mcp` |
 | [RPC channels](docs/reference/rpc.md) | typed JSON-RPC channels (`client.openRpc`) |
 | [Browser](docs/reference/browser.md) | entry points, bundle sizes, browser support, browser tests |
+| [API index](docs/api/README.md) | every export of every entry point, one page each, generated from the source |
 | [API and protocol](docs/reference/api.md) | features, **[glossary](docs/reference/api.md#glossary)**, QMux, exports at a glance |
 | [Rust implementation](docs/reference/rust.md) | the crates, `wsh` and `wsh-server`, capability matrix, build |
 | [Security model](docs/reference/security.md) | what wsh protects, and what it does not |

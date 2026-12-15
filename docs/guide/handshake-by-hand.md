@@ -1,5 +1,7 @@
 # The handshake by hand
 
+Exports used here: [`@johnhenry/wsh`](../api/index.md) (frames, messages, keys).
+
 [Getting started](getting-started.md) uses a host that does the protocol for you. This page does the protocol yourself:
 authenticate with an Ed25519 challenge-response, then run one command, using wsh's own wire-format encode and decode functions
 directly against a small hand-written stand-in for a server. Every byte that moves is the real length-prefixed CBOR frame a live

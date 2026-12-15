@@ -1,5 +1,7 @@
 # Hosts in a page, relays and remote objects
 
+Exports: [`/memory`](../api/memory.md), [`/host`](../api/host.md), [`/reverse`](../api/reverse.md), [`/pipe-relay`](../api/pipe-relay.md), [`/page`](../api/page.md), [`/objects`](../api/objects.md), [`/objects-types`](../api/objects-types.md), [`/duplex`](../api/duplex.md), [`/mcp-stdio`](../api/mcp-stdio.md).
+
 [`@johnhenry/wsh/server`](server.md) is a host that listens. Everything on
 this page is a host, or a way to reach one, for a place that cannot listen: a
 browser tab, a Worker, a process behind NAT, a peer on another library's

@@ -1,5 +1,7 @@
 # Gateway, forwarding and Wisp
 
+Exports: [`/gateway`](../api/gateway.md), [`/address-guard`](../api/address-guard.md), [`/relay-policy`](../api/relay-policy.md), [`/wisp`](../api/wisp.md), [`/testing`](../api/testing.md).
+
 The gateway lets an authenticated client open connections **from the host**:
 the wsh counterpart of OpenSSH's `-L`, `-R` and streamlocal forwarding. It is
 how a browser tab, which cannot open a TCP socket, reaches one. Everything

@@ -1,5 +1,7 @@
 # Client guide: sessions, keys and authentication
 
+Exports: [`@johnhenry/wsh`](../api/index.md) (`WshClient`, `WshSession`, keys, `WshKnownHosts`).
+
 This page is the client, `WshClient` from the package root. It works the same
 against any host: the [Node server](server.md), a
 [host in a page](hosts.md) or the [Rust `wsh-server`](rust.md). The snippets

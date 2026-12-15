@@ -1,5 +1,7 @@
 # Node server
 
+Exports: [`@johnhenry/wsh/server`](../api/server.md), [`/capabilities`](../api/capabilities.md), [`/identity`](../api/identity.md), [`/relay-policy`](../api/relay-policy.md).
+
 The package root is a client and stays browser-safe. `@johnhenry/wsh/server` is
 a separate subpath: a Node host for the same protocol, over WebSocket (QMux)
 and, optionally, WebTransport. The root never imports it. It needs the

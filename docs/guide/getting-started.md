@@ -1,5 +1,7 @@
 # Getting started
 
+Exports used here: [`@johnhenry/wsh`](../api/index.md), [`/memory`](../api/memory.md), [`/server`](../api/server.md).
+
 This page starts a wsh host and a client in one file, on one machine, then does the same over a real socket. It takes about
 ten minutes, needs no account and contacts no other machine. Blocks that start with `// runnable` are run as written by the
 repository's checks, so what you read is what works.
