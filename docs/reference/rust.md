@@ -1,6 +1,8 @@
 # Rust implementation
 
-The native crates, the `wsh` and `wsh-server` commands, the capability matrix, the build, and related projects.
+The native crates, how to install the `wsh` and `wsh-server` commands, the capability matrix, the build, and related projects.
+
+See also the [command-line reference](rust-cli.md) and the [`wsh-server` config reference](wsh-server-config.md).
 
 Part of the wsh reference. Back to the [README](../../README.md).
 
@@ -8,7 +10,7 @@ Part of the wsh reference. Back to the [README](../../README.md).
 
 `crates/` is a native Rust implementation of the wsh protocol, living next to the JS client whose wire spec
 (`spec/wsh-v1.yaml`) it implements. It provides a client library, a command-line client and a server, and ships prebuilt
-binaries (see [Release binaries](#release-binaries)).
+binaries (see [Install](#install)).
 
 Four crates, workspace-versioned (see the latest `rust-v*` release for the current version):
 
@@ -18,6 +20,42 @@ Four crates, workspace-versioned (see the latest `rust-v*` release for the curre
 | `wsh-client` | library | Native Rust client -- WebTransport/WebSocket transports, sessions, file transfer, E2E |
 | `wsh-cli` | binary (`wsh`) | SSH-like CLI: connect, exec, scp-style copy, reverse tunnels, key management |
 | `wsh-server` | binary (`wsh-server`) | Server: WebTransport/WebSocket listener, real PTY sessions (`portable-pty`), relay/reverse-connect, WISP bridging |
+
+### Install
+
+The crates are not published to crates.io. (The crates.io package named `wsh` is an unrelated project; `cargo install wsh`
+does not install this one.) Two ways to get the binaries:
+
+**Prebuilt binaries** from a [`rust-v*` GitHub release](https://github.com/johnhenry/wsh/releases). Targets:
+`x86_64-unknown-linux-gnu`, `i686-unknown-linux-musl`, `aarch64-apple-darwin` and `x86_64-apple-darwin`. On Linux x86_64:
+
+```sh
+TAG=rust-v0.32.0   # pick the latest rust-v* release
+TARGET=x86_64-unknown-linux-gnu
+BASE=https://github.com/johnhenry/wsh/releases/download/$TAG
+
+curl -fsSLO $BASE/wsh-cli-$TARGET.tar.gz
+curl -fsSLO $BASE/wsh-server-$TARGET.tar.gz
+curl -fsSLO $BASE/SHA256SUMS
+sha256sum --ignore-missing -c SHA256SUMS      # macOS: shasum -a 256 -c SHA256SUMS (it reports the archives you did not download as missing)
+
+tar -xzf wsh-cli-$TARGET.tar.gz               # unpacks `wsh`
+tar -xzf wsh-server-$TARGET.tar.gz            # unpacks `wsh-server`
+install -m 0755 wsh wsh-server ~/.local/bin/  # any directory on your PATH
+wsh --version
+```
+
+**From source** with a Rust toolchain, from a tag (the lockfile is committed, so use `--locked`):
+
+```sh
+cargo install --git https://github.com/johnhenry/wsh --tag rust-v0.32.0 --locked wsh-cli      # installs `wsh`
+cargo install --git https://github.com/johnhenry/wsh --tag rust-v0.32.0 --locked wsh-server   # installs `wsh-server`
+```
+
+Or clone the repository and run `cargo build --release -p wsh-cli -p wsh-server`; the binaries are in `target/release/`.
+
+Next: [`wsh` and `wsh-server` command-line reference](rust-cli.md) (generated from `--help`) and the
+[`wsh-server` config reference](wsh-server-config.md).
 
 ### Running a command with `wsh`
 
@@ -273,30 +311,33 @@ npm run codegen:check  # CI check: fails if any output has drifted from the sche
 
 ### Release binaries
 
-Tagging `rust-vX.Y.Z` (or running the `Release Rust binaries` workflow
-manually with a tag input) builds and publishes prebuilt `wsh-server` and
-`wsh-cli` binaries for four targets to a GitHub Release:
+Each `rust-vX.Y.Z` release carries prebuilt `wsh-server` and `wsh` binaries for four targets (see [Install](#install)):
 
 - `x86_64-unknown-linux-gnu`
 - `aarch64-apple-darwin`
 - `x86_64-apple-darwin`
 - `i686-unknown-linux-musl` (a statically linked 32-bit build, for guest images that emulate 32-bit x86)
 
-Each target produces two archives, each containing a single binary at the
-archive root:
+Each target produces two archives, each containing a single binary at the archive root:
 
 ```
 wsh-server-<target>.tar.gz   # binary: wsh-server
 wsh-cli-<target>.tar.gz      # binary: wsh
 ```
 
-plus one `SHA256SUMS` file covering every archive in the release. These
-names are a stable contract that downstream consumers pin and download by --
-do not change them without coordinating downstream.
+plus one `SHA256SUMS` file covering every archive in the release. These names are a stable contract that downstream
+consumers pin and download by: do not change them without coordinating downstream.
 
 `wsh --version` and `wsh-server --version` print the workspace version the binary was built from (`wsh X.Y.Z`), which is the
 number in the `rust-vX.Y.Z` tag. Binaries of `rust-v0.9.0` to `rust-v0.10.0` printed a fixed `0.1.0`, so against one of those the
 version cannot be read from the binary (look for a flag in `wsh --help` instead).
+
+### Releasing
+
+For maintainers. Tagging `rust-vX.Y.Z` (or running the `Release Rust binaries` workflow manually with a tag input) builds and
+publishes the archives above to a GitHub Release. The crates are not published to crates.io (`publish = false` on all four).
+The CLI reference ([`rust-cli.md`](rust-cli.md)) is generated from the built binaries and checked in CI: after a change to a
+command or option, run `cargo build --workspace && npm run cli-reference` and commit the result.
 
 ## Related projects
 

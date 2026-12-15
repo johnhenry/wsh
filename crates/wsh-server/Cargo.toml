@@ -3,6 +3,8 @@ name = "wsh-server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 description = "Server binary for wsh (Web Shell) — accepts WebTransport/WebSocket connections"
 publish = false
 

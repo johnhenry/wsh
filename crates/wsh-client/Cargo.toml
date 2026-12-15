@@ -3,7 +3,10 @@ name = "wsh-client"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 description = "Rust client library for wsh (Web Shell) — native WebTransport/WebSocket client"
+publish = false
 
 [dependencies]
 wsh-core = { path = "../wsh-core" }
