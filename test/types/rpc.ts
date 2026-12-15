@@ -1,4 +1,4 @@
-/** Type-only fixture for the typed RPC channel API (wsh #85), as documented in the README. */
+/** Type-only fixture for the typed RPC channel API (wsh #85), as documented in docs/reference/rpc.md#rpc-channels-object-mode. */
 import {
   WshClient, RpcChannel, RpcError, RPC_FEATURE, RPC_VIRTUAL_FEATURE, RPC_CREDIT_WINDOW, rpcVirtualOffered, RPC_ERROR, rpcProtocolFeature, mcpClientTransport, parseRpcFeatures,
   type RpcContext, type RpcRequestPromise,

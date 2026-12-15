@@ -719,7 +719,7 @@ export interface WshServer {
   /**
    * The `serverCertificateHashes` a WebTransport client should pin right now: the `selfSigned` certificate being
    * presented and, during a rotation's overlap window, the next one. `[]` without a WebTransport listener or with a
-   * certificate you supplied. Serve it to your clients out of band (see the README's re-pin flow).
+   * certificate you supplied. Serve it to your clients out of band (see the re-pin flow in docs/reference/server.md#certificate-rotation).
    */
   certificateHashes(): WshPinnedCertificateHash[];
   /**

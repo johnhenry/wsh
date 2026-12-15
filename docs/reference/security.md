@@ -2,7 +2,7 @@
 
 What wsh protects, what it does not, and who can do what.
 
-Part of the wsh reference. Back to the [README](../../README.md).
+Part of the wsh reference. Back to the [README](../../README.md). Exports: [`@johnhenry/wsh/capabilities`](../api/capabilities.md), [`@johnhenry/wsh/identity`](../api/identity.md), [`@johnhenry/wsh/address-guard`](../api/address-guard.md).
 
 ## Security model
 

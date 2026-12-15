@@ -32,8 +32,8 @@
  * honest state of host verification in this protocol version, not a bug
  * in this class.
  *
- * The README's `serverCertificateHashes` pinning
- * (see "Pinning a Self-Signed Certificate") is a different mechanism: it
+ * The `serverCertificateHashes` pinning
+ * (see docs/reference/client.md#pinning-a-self-signed-certificate) is a different mechanism: it
  * pins a certificate supplied *per connection*, decided by the caller in
  * advance -- it is not a persisted record of what a host presented last
  * time, so it does not already solve TOFU. `WshKnownHosts` is the

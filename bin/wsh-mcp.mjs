@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// wsh-mcp (wsh #127): a stdio bridge so an MCP client can reach an MCP server behind a wsh host. See src/mcp-stdio.mjs and the README.
+// wsh-mcp (wsh #127): a stdio bridge so an MCP client can reach an MCP server behind a wsh host. See src/mcp-stdio.mjs and docs/reference/mcp.md#wsh-mcp-a-stdio-bridge-for-mcp-clients-127.
 
 import { parseArgs } from 'node:util';
 import { createRequire } from 'node:module';

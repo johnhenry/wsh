@@ -8,7 +8,7 @@
  * `createMemoryHost().accept`), so it runs the ordinary handshake and verifies the OPERATOR'S OWN signature; the
  * operator connects with the ordinary `WshClient.connect(pipeUrl(...))` and can pin the host key. Compare relay
  * mode (`createWshServer({ relay })`), where the relay authenticates the operator and tells the peer who it is.
- * What a pipe relay can still do is in the README's Security model: it sees metadata and ciphertext-free traffic
+ * What a pipe relay can still do is in the Security model (docs/reference/security.md#security-model): it sees metadata and ciphertext-free traffic
  * volume, can drop or delay bytes, and can offer a host or operator to whoever holds the rendezvous id.
  *
  * THIS MODULE IMPORTS NOTHING, statically or by name: it is browser-safe (a page can bundle it for `pipeUrl`,

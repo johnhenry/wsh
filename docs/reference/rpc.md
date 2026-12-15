@@ -2,7 +2,7 @@
 
 Typed JSON-RPC 2.0 channels over a CBOR sequence (`client.openRpc`).
 
-Part of the wsh reference. Back to the [README](../../README.md).
+Part of the wsh reference. Back to the [README](../../README.md). Exports: [`@johnhenry/wsh`](../api/index.md) (`RpcChannel`, `RpcError`, `RPC_*`) and [`@johnhenry/wsh/server`](../api/server.md).
 
 ## RPC channels (object mode)
 

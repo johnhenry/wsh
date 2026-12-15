@@ -4,7 +4,7 @@
  * `buildTranscript()` has always had a `channel_binding` slot; nothing filled it, so a client's signature said
  * nothing about WHICH connection it was made over. An intermediary that terminates the client's connection and
  * opens its own to the host could pass a genuine challenge through and get the client's signature back
- * (the same limit the README states for host keys on `ws://`).
+ * (the same limit docs/reference/server.md#host-key-fingerprint--tofu states for host keys on `ws://`).
  *
  * The binding is a SHA-256 over what the two ends of the connection both know, each part tagged with its kind:
  *

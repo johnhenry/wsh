@@ -2,7 +2,7 @@
 
 MCP tools through the control channel, and the `wsh-mcp` stdio bridge.
 
-Part of the wsh reference. Back to the [README](../../README.md).
+Part of the wsh reference. Back to the [README](../../README.md). Exports: [`@johnhenry/wsh/mcp-stdio`](../api/mcp-stdio.md).
 
 ## MCP tools
 

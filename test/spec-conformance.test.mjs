@@ -87,7 +87,7 @@ before(() => { spec = loadSpecRequirements(SPEC_PATH); });
 describe('the spec reader actually read the spec', () => {
   // Without these, a parser bug would make every assertion below pass by
   // finding nothing to check.
-  it('finds the full set of message types the README advertises', () => {
+  it('finds the full set of message types the docs advertise (docs/reference/api.md#features)', () => {
     // wsh #59 added two: AuthorizedKeyAdd, AuthorizedKeyResult. wsh #89 added ReverseClose. wsh #108 added McpCancel. wsh #117 added ReverseChallenge, ReverseProof. wsh #120/#123 added GatewayCredit, OpenUnix, OpenEndpoint, ListenUnix. wsh #159 added ShareOffer, ShareRequest, ShareReply. wsh #121 added ListTargets, TargetList.
     assert.equal(Object.keys(spec.byName).length, 110);
     assert.equal(spec.byCode.size, 110);

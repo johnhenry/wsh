@@ -2,7 +2,7 @@
 
 Reverse hosts, relays, operator proof and sealed bridges, sealed sessions, the pipe relay, and a Wisp relay on your own computer.
 
-Part of the wsh reference. Back to the [README](../../README.md).
+Part of the wsh reference. Back to the [README](../../README.md). Exports: [`@johnhenry/wsh/reverse`](../api/reverse.md), [`@johnhenry/wsh/pipe-relay`](../api/pipe-relay.md), [`@johnhenry/wsh/relay-policy`](../api/relay-policy.md), [`@johnhenry/wsh/wisp`](../api/wisp.md).
 
 ## Relay / reverse mode
 

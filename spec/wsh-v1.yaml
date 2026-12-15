@@ -2952,7 +2952,7 @@ relay:
   # opaque bytes and holds no key. KeyExchange is an UNAUTHENTICATED ephemeral
   # exchange, so it protects against a relay that only observes, not one that
   # substitutes keys; peers who need that must authenticate the derived key
-  # themselves (see the README's Security model).
+  # themselves (see docs/reference/security.md#security-model).
   forwardable: [Open, OpenOk, OpenFail, Close, Exit, Resize, Signal, SessionData, GatewayData, GatewayCredit, GatewayOk, GatewayFail, GatewayClose, McpDiscover, McpTools, McpCall, McpResult, McpCancel, ReverseAccept, ReverseReject, GuestJoin, GuestRevoke, CopilotAttach, CopilotDetach, FileOp, FileResult, FileChunk, PolicyEval, EchoAck, EchoState, TermSync, TermDiff, KeyExchange, EncryptedFrame]
 
   # The messages a relay carries ONLY for a bridge whose peer stated the feature "relay-gateway" in

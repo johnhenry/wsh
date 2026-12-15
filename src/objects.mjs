@@ -16,7 +16,7 @@
  * ```
  *
  * The transport-neutral core is `objects-core.mjs`; this file is the wsh adapter (an `RpcChannel` is the seam the core needs) and the client
- * method. Read the README's "Remote objects" section for what an allow-list of paths can and cannot promise.
+ * method. Read docs/reference/objects.md#remote-objects-johnhenrywshobjects-190 for what an allow-list of paths can and cannot promise.
  */
 
 import { RpcError } from './rpc.mjs';

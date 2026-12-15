@@ -147,6 +147,8 @@
     "codegen:check": "node scripts/codegen-check.mjs",
     "matrix": "node scripts/message-matrix.mjs",
     "matrix:check": "node scripts/message-matrix.mjs --check",
+    "docs:api": "node scripts/api-index.mjs --write",
+    "docs:api:check": "node scripts/api-index.mjs --check",
     "examples": "for f in examples/[0-9]*.mjs; do echo \"== $f\" && node \"$f\" || exit 1; done",
     "example:01": "node examples/01-frames-survive-fragmented-transport.mjs",
     "example:02": "node examples/02-tampered-challenge-fails-authentication.mjs",

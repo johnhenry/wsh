@@ -1,6 +1,6 @@
 // test/rust/wsh-rust-server-defaults.test.mjs -- what the Rust `wsh-server` does with NO configuration:
 // the gateway, reverse listeners and password login are all off, and the settings that turn them on
-// behave as documented in the README's Security model and the CHANGELOG's breaking-change notes.
+// behave as documented in the Security model (docs/reference/security.md#rust-wsh-server-what-is-off-until-you-turn-it-on) and the CHANGELOG's breaking-change notes.
 //
 // Drives the real binary (cargo build --release -p wsh-server, or WSH_SERVER_BIN) with this repo's own
 // JS client. Every server runs with HOME in a scratch directory.

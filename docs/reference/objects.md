@@ -2,7 +2,7 @@
 
 `@johnhenry/wsh/objects`: a page's objects reached over a wsh session, handles, callbacks, an MCP face and typed remotes.
 
-Part of the wsh reference. Back to the [README](../../README.md).
+Part of the wsh reference. Back to the [README](../../README.md). Exports: [`@johnhenry/wsh/objects`](../api/objects.md), [`@johnhenry/wsh/objects-types`](../api/objects-types.md).
 
 ## Remote objects: `@johnhenry/wsh/objects` (#190)
 

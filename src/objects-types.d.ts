@@ -28,7 +28,7 @@ export interface RootDescription {
  */
 export function describeRootTypes(description: RootDescription, options?: { name?: string }): string;
 
-/** Check the text of one type: returns it, or throws a `TypeError` naming the rule. A conservative subset of type syntax; see the README. */
+/** Check the text of one type: returns it, or throws a `TypeError` naming the rule. A conservative subset of type syntax; see docs/reference/objects.md#typed-remotes-219. */
 export function checkTypeText(text: unknown, what?: string): string;
 
 export const TYPE_TEXT_LIMITS: Readonly<{ maxTextChars: number; maxStringChars: number; maxNesting: number; maxEntries: number; maxTotalChars: number }>;

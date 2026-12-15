@@ -2,7 +2,7 @@
 
 TCP and DNS egress from the host, UDP, reverse tunnels, a network you supply, and Unix-domain sockets and named endpoints.
 
-Part of the wsh reference. Back to the [README](../../README.md).
+Part of the wsh reference. Back to the [README](../../README.md). Exports: [`@johnhenry/wsh/gateway`](../api/gateway.md), [`@johnhenry/wsh/address-guard`](../api/address-guard.md).
 
 ## Gateway (TCP and DNS egress from the host)
 

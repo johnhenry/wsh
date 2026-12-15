@@ -2,7 +2,7 @@
 
 The Node host, `createWshServer` (`@johnhenry/wsh/server`): authorized-key options and capabilities, TLS, pre-upgraded transports, the WebTransport listener, sessions, the host key, channel binding, password authentication, files and execution targets.
 
-Part of the wsh reference. Back to the [README](../../README.md).
+Part of the wsh reference. Back to the [README](../../README.md). Exports: [`@johnhenry/wsh/server`](../api/server.md), [`@johnhenry/wsh/host`](../api/host.md).
 
 ## Node Server
 

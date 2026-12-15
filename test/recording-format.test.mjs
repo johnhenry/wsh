@@ -1,7 +1,7 @@
 // test/recording-format.test.mjs -- what SessionRecorder.toJSON() really is, relative to asciicast v2 (#102).
-// The README and recording.mjs say: asciicast-v2-*shaped* (same header names, [seconds, code, data] events with the
+// The docs (docs/reference/api.md#features) and recording.mjs say: asciicast-v2-*shaped* (same header names, [seconds, code, data] events with the
 // o/i/r codes), but ONE JSON document with extra fields and non-asciicast event codes, so not a file `asciinema play`
-// can read as-is; the README gives a conversion. These tests keep that statement true.
+// can read as-is; the docs give a conversion. These tests keep that statement true.
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
@@ -17,7 +17,7 @@ function sample() {
   return rec;
 }
 
-/** The conversion documented in the README: header line + o/i/r events, one JSON value per line. */
+/** The conversion documented in docs/reference/api.md#features: header line + o/i/r events, one JSON value per line. */
 function toAsciicastLines(json) {
   const { version, width, height, timestamp, env, events } = json;
   const lines = [JSON.stringify({ version, width, height, timestamp, env })];
