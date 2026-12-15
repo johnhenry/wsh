@@ -20,6 +20,24 @@ other is the way between places.
 derivation (`test/identity.test.mjs`) and by the gateway code table test (`test/gateway-errors.test.mjs`). Every browsermesh package that depends on wsh at all
 does so as a peer or a dev dependency, never the other way.
 
+## Where they meet
+
+- **The mesh's wsh peer link** (`@johnhenry/browsermesh-transport`, off by default): a link between two pods is one wsh session, sealed and
+  authenticated in both directions, carrying one named endpoint (`mesh`) on which the mesh's frames travel. A pod's Ed25519 key is its wsh
+  login, and the pod id it claims must equal the hash of the key wsh authenticated. wsh supplies the session (login, host key, seal,
+  endpoints); the mesh supplies the frames.
+- **The relay's pipe route:** browsermesh's relay server serves wsh's [pipe relay](../docs/reference/relay.md#a-pipe-relay-johnhenrywshpipe-relay-118)
+  (rendezvous and byte copying, no keys), so two pods that cannot reach each other directly still run the ordinary wsh handshake end to end.
+  `@johnhenry/wsh/testing` has the same relay in process, with a tap for a hostile one, as a test double.
+- **netway's gateway backend** (`@johnhenry/browsermesh-netway`): its `GatewayBackend` takes a `WshClient` and proxies every network
+  operation through the host's [gateway](../docs/reference/gateway.md); it decodes the `GatewayFail` codes of `GATEWAY_FAIL` /
+  `GATEWAY_FAIL_TABLE`, exported here as data so there is one table (see "The gateway failure table both share").
+- **Objects and MCP over a mesh channel**, through the browsermesh adapter package (a separate, small package that peer-depends on
+  `@johnhenry/wsh`): a page's [remote objects](../docs/reference/objects.md) and WebMCP tools reachable over a protocol channel with no wsh
+  relay. wsh exports the seams it needs: `createDuplexPeer({ send, who, permit })` and `createObjectsServer(...).attach` for objects,
+  `serveMcpOverDuplex` for MCP, the identity object `{ username, fingerprint, podId }`, and `permits()` of the notation under "One
+  capability notation".
+
 ## Which browsermesh packages build on wsh
 
 This table says which wsh entry points each package uses. It names no versions: for the peer range of each package and the reason for its floor, read
