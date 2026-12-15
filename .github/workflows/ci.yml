@@ -95,6 +95,15 @@ jobs:
       - name: cargo test --workspace
         run: cargo test --workspace
 
+      # docs/reference/rust-cli.md is generated from the debug binaries built
+      # above; this fails if a command or option changed without regenerating.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: docs/reference/rust-cli.md matches --help
+        run: node scripts/cli-reference.mjs --check
+
       # Non-blocking: the imported workspace has pre-existing clippy
       # warnings (dead_code, too_many_arguments, etc.) that haven't been
       # triaged yet. Flip this to a hard failure once `cargo clippy

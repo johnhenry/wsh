@@ -3,7 +3,10 @@ name = "wsh-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 description = "Shared protocol library for wsh (Web Shell) — CBOR messages, codec, identity, auth"
+publish = false
 
 [dependencies]
 serde = { workspace = true }

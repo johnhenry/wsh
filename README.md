@@ -127,8 +127,8 @@ Every import below is a subpath of `@johnhenry/wsh`. All of them are browser-saf
 | `wsh-mcp` | a stdio bridge so an MCP client can reach an MCP server behind a wsh host | [mcp](docs/reference/mcp.md) |
 | `wsh-objects-types` | prints the TypeScript declarations for a host's remote objects | [objects](docs/reference/objects.md) |
 | `wsh-wisp` | a Wisp relay on your own computer | [relay](docs/reference/relay.md) |
-| `wsh` (Rust) | the native client: run a command, forward ports, share a directory | [rust](docs/reference/rust.md) |
-| `wsh-server` (Rust) | the native host | [rust](docs/reference/rust.md) |
+| `wsh` (Rust) | the native client: run a command, forward ports, share a directory | [install](docs/reference/rust.md#install), [commands](docs/reference/rust-cli.md) |
+| `wsh-server` (Rust) | the native host | [install](docs/reference/rust.md#install), [commands](docs/reference/rust-cli.md#wsh-server), [config file](docs/reference/wsh-server-config.md) |
 
 The Rust commands are built from [`crates/`](crates) and released as binaries under `rust-v*` tags on the
 [releases page](https://github.com/johnhenry/wsh/releases); they are not on npm.
@@ -161,7 +161,9 @@ material.
 | [Browser](docs/reference/browser.md) | entry points, bundle sizes, browser support, browser tests |
 | [API index](docs/api/README.md) | every export of every entry point, one page each, generated from the source |
 | [API and protocol](docs/reference/api.md) | features, **[glossary](docs/reference/api.md#glossary)**, QMux, exports at a glance |
-| [Rust implementation](docs/reference/rust.md) | the crates, `wsh` and `wsh-server`, capability matrix, build |
+| [Rust implementation](docs/reference/rust.md) | install, the crates, `wsh` and `wsh-server`, capability matrix, build |
+| [Rust command-line reference](docs/reference/rust-cli.md) | every `wsh` and `wsh-server` command and option, generated from `--help` |
+| [`wsh-server` config reference](docs/reference/wsh-server-config.md) | every key of the server's config file, with type and default |
 | [Security model](docs/reference/security.md) | what wsh protects, and what it does not |
 | [Protocol specification](spec/wsh-v1.md) | the wire protocol, generated from [`spec/wsh-v1.yaml`](spec/wsh-v1.yaml); see also [`spec/`](spec) |
 | [Message matrix](spec/message-matrix.md) | which implementation handles which message |
