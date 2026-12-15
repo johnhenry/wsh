@@ -68,7 +68,7 @@ before pushing a change that touches `crates/`.
   the key and a replay-proof signature carried in `features` strings
   (`src/host-key.mjs`).** A `wsh-server` populates it only with `host_key` set, so don't
   write code, docs, or tests that assume every server pins its host identity
-  -- see the README's [Security model](README.md#security-model).
+  -- see the [Security model](docs/reference/security.md#security-model).
 - **Release binary target names are a stable external contract.** The
   `x86_64-unknown-linux-gnu` / `aarch64-apple-darwin` /
   `x86_64-apple-darwin` / `i686-unknown-linux-musl` archive names under a
@@ -79,9 +79,9 @@ before pushing a change that touches `crates/`.
 
 A change is done when all of the following hold, not just when tests pass:
 - A regression test exists for any bug fixed.
-- Anything the feature does **not** do is stated in the README (the
-  capability matrix under [Rust implementation](README.md#rust-implementation)
-  for JS/Rust asymmetries, or [Security model](README.md#security-model) for
+- Anything the feature does **not** do is stated in the reference docs under `docs/reference/` (the
+  capability matrix under [Rust implementation](docs/reference/rust.md#rust-implementation)
+  for JS/Rust asymmetries, or [Security model](docs/reference/security.md#security-model) for
   trust-boundary caveats), not only in an issue comment.
 - `CHANGELOG.md` has an entry citing the issue/PR, in the style the rest of
   the file already uses. Style: each release heading carries its date
@@ -98,8 +98,8 @@ Interop with standard asciicast players (`asciinema play`) is explicitly
 not a rename target -- both `SessionRecorder` implementations capture
 lifecycle events (`open`/`exit`/`Snapshot`) asciicast v2's three event
 codes can't represent, and `RecordingExport`'s `format: "asciicast"` option
-is accepted on the wire but not implemented server-side. See the README's
-"Session recording" feature note before treating this as a bug.
+is accepted on the wire but not implemented server-side. See the "Session recording" feature note in
+[`docs/reference/api.md`](docs/reference/api.md#features) before treating this as a bug.
 
 ## Releases
 

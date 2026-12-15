@@ -94,6 +94,7 @@
     "spec/*.json",
     "spec/*.md",
     "spec/wsh-v1.yaml",
+    "docs",
     "LICENSE",
     "README.md"
   ],

@@ -5,7 +5,7 @@ How the wsh protocol and its two implementations (the npm package `@johnhenry/ws
 the checklist for a change to `spec/wsh-v1.yaml`, to a default, or to a file format that two implementations both read.
 
 Which message each implementation actually handles is [`spec/message-matrix.md`](spec/message-matrix.md) (generated; CI fails when it is
-stale). What each side can do beyond the messages is the README's [capability matrix](README.md#rust-implementation).
+stale). What each side can do beyond the messages is the [capability matrix](docs/reference/rust.md#rust-implementation).
 
 ## Versions and what a release may change
 
@@ -58,7 +58,7 @@ Counter-examples this repository has paid for: `ReverseAccept.features` was reje
 - A host states what it can do in `ServerHello.features` (and, behind a relay or a bridge, `ReverseAccept.features`); the other side sends
   the new field or message **only** to a peer that stated the feature. Examples: `mcp-call-id`, `mcp-cancel`, `targets`,
   `relay-multi-operator`, `relay-gateway`, `e2e-sign`, `operator-proof`, `e2e-sealed`, `e2e-session`, `exec-pipes`, `stream-announce`. The names live in
-  `src/features.mjs` and next to their handlers in the Rust crates; add the new one to both and to the README's capability matrix.
+  `src/features.mjs` and next to their handlers in the Rust crates; add the new one to both and to the capability matrix in `docs/reference/rust.md`.
 - The receiving side of a feature is built before the sending side is turned on, and a peer that did not state the feature is never
   sent it, **even when it is probably fine**: a peer that predates the feature can only be assumed to reject or ignore it.
 - "Silently ignores" is as dangerous as "rejects", and harder to see. If a released peer would ignore a restriction, a requirement or
@@ -90,7 +90,7 @@ The same rule applies to any option, config value or CLI flag that narrows what 
 ### 5. Defaults deny; relays and peers are not trusted
 
 Everything from the network is untrusted and bounded, and a default that allows something is a security decision that needs a CHANGELOG
-entry and a README line in the Security model section (what it does NOT protect against). A new default that is more permissive than the
+entry and a line in the Security model section (`docs/reference/security.md`) (what it does NOT protect against). A new default that is more permissive than the
 last release is breaking in the sense of rule "versions" above even when no deployment would notice.
 
 ### 6. A change is not done until it is tested against the released peer
@@ -273,7 +273,7 @@ nothing more and send nothing more; deliver what you already sent, in order, the
 `Hello.features` (the Rust client always, the JS client unless `gatewayLosslessClose: false`), a host in `ServerHello.features` (a gateway on
 `wsh-server` and the Node servers, unless `lossless_close = false` / `losslessClose: false`); behind a relay, the host in `ReverseAccept.features`
 and the operator in `ReverseConnect.features`. A side sends `released` **only to a peer that stated it** (and only when it holds an answering
-socket that half-closed and vanished, see the README), so a Rust decoder with `deny_unknown_fields` is never given anything new: the feature is a
+socket that half-closed and vanished, see `docs/reference/gateway.md`), so a Rust decoder with `deny_unknown_fields` is never given anything new: the feature is a
 string in a list that already exists and the reason is the existing optional text of `GatewayClose`.
 
 | Host | Client / operator | What happens |
