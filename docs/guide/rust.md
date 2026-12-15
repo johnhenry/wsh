@@ -12,7 +12,11 @@ The binaries are not part of the npm package. Each
 `wsh-cli-<target>.tar.gz` (the binary is `wsh`) and
 `wsh-server-<target>.tar.gz` for `x86_64-unknown-linux-gnu`,
 `aarch64-apple-darwin`, `x86_64-apple-darwin` and `i686-unknown-linux-musl`,
-with a `SHA256SUMS` file. Or build them: `cargo build --release --workspace`.
+with a `SHA256SUMS` file. The crates are not on crates.io (the crates.io `wsh`
+is an unrelated project), so install from a release, or from source with
+`cargo install --git https://github.com/johnhenry/wsh --tag rust-vX.Y.Z --locked wsh-cli`
+(and `wsh-server`). The download-and-verify steps are in
+[Install](../reference/rust.md#install).
 
 ## Running commands
 
@@ -37,9 +41,11 @@ failures), `tools`, `mcp` (a stdio MCP bridge, as
 [remote objects](hosts.md#remote-objects) client), `reverse` and `agent`
 (a reverse host, with startup-unit install), `reverse-connect` (an operator
 through a relay) and `pipe-relay` (a pipe relay on loopback). `wsh --help` and
-`wsh <subcommand> --help` list every flag; the
-[Rust reference](../reference/rust.md) has the build, the release binaries and
-the capability matrix.
+`wsh <subcommand> --help` list every flag, and the
+[command-line reference](../reference/rust-cli.md) has them all in one page. The
+[`wsh-server` config reference](../reference/wsh-server-config.md) lists every key
+of the server's config file. The [Rust reference](../reference/rust.md) has the
+build, the release binaries and the capability matrix.
 
 **Identity.** Keys live in `~/.wsh/keys` (`wsh keygen NAME`). The client pins
 host keys in `~/.wsh/known_hosts`, pins only a key the host proved, and a
