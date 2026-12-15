@@ -1,6 +1,6 @@
 # wsh examples
 
-Small, self-contained, runnable demonstrations of wsh behavior. Every example runs headless under plain Node (>= 26, as `package.json` `engines` says) with no network, no server, and no dependencies — protocol peers are simulated in-process, exchanging the same wire bytes a real transport would carry.
+Small, self-contained, runnable demonstrations of wsh behavior. Every example runs headless under plain Node (>= 26, as `package.json` `engines` says) and contacts no other machine. Most simulate the protocol peers in-process, exchanging the same wire bytes a real transport would carry. Three use an optional peer package that `npm install` provides in a clone: examples 10 and 12 start a real server on loopback (`ws`), and example 13 uses the Wisp frame codec (`@mercuryworkshop/wisp-js`).
 
 Run one with `npm run example:01` (etc.), or all of them with `npm run examples` (every `examples/[0-9]*.mjs`, which CI runs).
 
@@ -17,7 +17,9 @@ Run one with `npm run example:01` (etc.), or all of them with `npm run examples`
 | [`09-sealed-session-through-a-hostile-pipe-relay.mjs`](./09-sealed-session-through-a-hostile-pipe-relay.mjs) | Two parties meet through the in-process pipe relay: it records everything and never sees the command or output, a relay that flips one bit kills the session, and a substituted host fails the pinned host key. |
 | [`10-gateway-and-address-guard.mjs`](./10-gateway-and-address-guard.mjs) | `@johnhenry/wsh/address-guard`: a name resolved once, every answer classified (loopback, private, link-local, metadata refused), and a gateway that dials a local stand-in only once a rule names it. |
 | [`11-session-over-a-duplex.mjs`](./11-session-over-a-duplex.mjs) | `@johnhenry/wsh/duplex`: a sealed, host-key-bound wsh session over a plain `MessageChannel` with a 512-byte message limit; a client that names no host key, or the wrong one, is refused. |
+| [`12-node-server-on-loopback.mjs`](./12-node-server-on-loopback.mjs) | `@johnhenry/wsh/server` on 127.0.0.1 and the stock client over a real socket: a pinned host key (a wrong pin is refused before anything is signed), an unlisted key and a key limited to `exec` both refused, files confined to one directory, and a session detached and resumed from a new connection. |
+| [`13-relay-policy-and-wisp-core.mjs`](./13-relay-policy-and-wisp-core.mjs) | `@johnhenry/wsh/relay-policy` and the Wisp core in `@johnhenry/wsh/wisp`: a policy parsed (a misspelt field is an error), then enforced by a guard and a session over a function-call carrier and a fake network, so a public name is dialled and a private address, a mail port and an unlisted port are refused; then the kill switch. |
 
 ## Not covered here
 
-These examples simulate the peers in-process. None of them starts the Node server (`@johnhenry/wsh/server`), a relay or a reverse host over a real socket, or the Wisp relay, and none applies a relay policy file. The README sections on the Node server, the relay and `@johnhenry/wsh/relay-policy` describe those; the Rust `wsh` and `wsh-server` binaries are exercised by `npm run test:rust`, not by these files.
+Examples 10 and 12 are the only ones that listen on a socket, and only on loopback; the rest simulate the peers in-process. None of them runs a relay or a reverse host over a real socket, the WebTransport listener, the Wisp relay as a server on a port (`wsh-wisp`), or the Rust `wsh` and `wsh-server` binaries; those are exercised by `npm test` and `npm run test:rust`. The guides in [`docs/guide/`](../docs/guide/README.md) describe them.

@@ -92,8 +92,9 @@ await session.close();
 await client.disconnect();                                    // `client.close()` is the same call
 ```
 
-Next: [one-shot commands](docs/reference/client.md#one-shot-command-execution), [running your own host](docs/reference/server.md#node-server), and the
-[runnable examples](examples/README.md).
+That dials a host that already exists. To run a host and a client in one file, on one machine, start with
+[Getting started](docs/guide/getting-started.md). Then: [one-shot commands](docs/reference/client.md#one-shot-command-execution),
+[running your own host](docs/guide/server.md), and the [runnable examples](examples/README.md).
 
 ## What is in the package
 
@@ -134,7 +135,20 @@ The Rust commands are built from [`crates/`](crates) and released as binaries un
 
 ## Documentation
 
-| Page | What is in it |
+**Guides** ([`docs/guide/`](docs/guide/README.md)) take a job from start to a working result; the **reference** pages below are the dense, complete
+material.
+
+| Guide | What is in it |
+| --- | --- |
+| [Getting started](docs/guide/getting-started.md) | a host and a client in one file, then over a real socket on loopback; keys and authorization |
+| [The handshake by hand](docs/guide/handshake-by-hand.md) | the login and one command, frame by frame |
+| [Client guide](docs/guide/sessions-and-keys.md) | terminal sessions, one-shot commands, detach and resume, pinning a host key, sealing a connection, keys, files, RPC channels |
+| [Node server](docs/guide/server.md) | `createWshServer`: keys and capabilities, exec and pty, files, passwords, sessions, MCP tools, WebTransport, relays |
+| [Hosts, relays and remote objects](docs/guide/hosts.md) | the in-memory host, a page as a host, the pipe relay, remote objects, a session over a duplex, `wsh-mcp` |
+| [Gateway, forwarding and Wisp](docs/guide/gateway.md) | TCP, UDP, DNS and Unix sockets through a host, the address guard, a Wisp relay on your own computer |
+| [Rust CLI and server](docs/guide/rust.md) | `wsh` and `wsh-server`: commands, forwarding, sharing, and where Rust and JS differ |
+
+| Reference | What is in it |
 | --- | --- |
 | [Client guide](docs/reference/client.md) | one-shot commands, stdin, why a connection closed, attach and resume, certificate pinning, cancelling |
 | [Node server](docs/reference/server.md) | `createWshServer`: authorized keys and capabilities, TLS, sessions, host key, channel binding, passwords, files, targets |
@@ -145,6 +159,7 @@ The Rust commands are built from [`crates/`](crates) and released as binaries un
 | [MCP](docs/reference/mcp.md) | MCP tools through the control channel, and `wsh-mcp` |
 | [RPC channels](docs/reference/rpc.md) | typed JSON-RPC channels (`client.openRpc`) |
 | [Browser](docs/reference/browser.md) | entry points, bundle sizes, browser support, browser tests |
+| [API index](docs/api/README.md) | every export of every entry point, one page each, generated from the source |
 | [API and protocol](docs/reference/api.md) | features, **[glossary](docs/reference/api.md#glossary)**, QMux, exports at a glance |
 | [Rust implementation](docs/reference/rust.md) | the crates, `wsh` and `wsh-server`, capability matrix, build |
 | [Security model](docs/reference/security.md) | what wsh protects, and what it does not |
@@ -167,8 +182,8 @@ state, with no machine at the centre. They are separate packages with separate v
 - Remote objects and MCP tools reach a page over a mesh channel through `@johnhenry/wsh/duplex`.
 - A pod id and a wsh fingerprint are the same hash, converted by `@johnhenry/wsh/identity`; the mesh never grants machine rights.
 
-The boundary page is [`spec/wsh-and-browsermesh.md`](spec/wsh-and-browsermesh.md); the longer account is in
-[wsh and browsermesh](docs/reference/browsermesh.md), and the shared terms are in the [glossary](docs/reference/api.md#glossary).
+The boundary page is [`spec/wsh-and-browsermesh.md`](spec/wsh-and-browsermesh.md), and the shared terms are in the
+[glossary](docs/reference/api.md#glossary).
 
 ## Related projects
 

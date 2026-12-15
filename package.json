@@ -160,7 +160,9 @@
     "example:08": "node examples/08-page-host-webmcp-via-wsh-mcp.mjs",
     "example:09": "node examples/09-sealed-session-through-a-hostile-pipe-relay.mjs",
     "example:10": "node examples/10-gateway-and-address-guard.mjs",
-    "example:11": "node examples/11-session-over-a-duplex.mjs"
+    "example:11": "node examples/11-session-over-a-duplex.mjs",
+    "example:12": "node examples/12-node-server-on-loopback.mjs",
+    "example:13": "node examples/13-relay-policy-and-wisp-core.mjs"
   },
   "keywords": [
     "wsh",
