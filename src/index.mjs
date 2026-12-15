@@ -66,7 +66,7 @@ export { WebSocketTransport, WS_FRAME_TYPE } from './transport-ws.mjs';
 // -- the wire multiplexing layer WebSocketTransport speaks. Exposed so an
 // alternate server implementation (not just the Rust wsh-server, which
 // vendors its own port) can speak the same framing without reimplementing
-// it -- see clawser's tools/wsh-server.mjs for exactly this use case.
+// it.
 export { QMuxConnection, DEFAULTS as QMUX_DEFAULTS } from './qmux-connection.mjs';
 export {
   ERROR_CODE as QMUX_ERROR_CODE, STREAM_INITIATOR as QMUX_STREAM_INITIATOR,

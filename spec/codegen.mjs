@@ -8,7 +8,7 @@
  *   - JS   → <repo>/src/messages.gen.mjs                    (always; in-repo)
  *   - MD   → <repo>/spec/wsh-v1.md                           (always; in-repo)
  *   - Rust → <repo>/crates/wsh-core/src/messages.gen.rs      (always; in-repo)
- *            The Rust workspace was moved into this repo from clawser
+ *            The Rust workspace was moved into this repo from a private repository
  *            (see issue #52); the crate now lives under crates/ alongside
  *            this repo's JS source, so the Rust emit target defaults there.
  *            Override with $WSH_RUST_OUT (an explicit file path) if you

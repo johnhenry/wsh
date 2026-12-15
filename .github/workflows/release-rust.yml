@@ -3,8 +3,8 @@ name: Release Rust binaries
 # Builds prebuilt wsh-server/wsh-cli binaries for the Rust workspace under
 # crates/ (see issue #52) and attaches them to a GitHub Release.
 #
-# Consumers (notably erisera-code/clawser, which pins a tag and downloads
-# these by exact name for its demo-linux guest image) rely on the asset
+# Consumers (a downstream project pins a tag and downloads these by exact
+# name for a guest image) rely on the asset
 # names produced here being stable:
 #   wsh-server-<target>.tar.gz
 #   wsh-cli-<target>.tar.gz
@@ -12,7 +12,7 @@ name: Release Rust binaries
 # binary `wsh-server`; wsh-cli's binary is named `wsh`), plus one
 # SHA256SUMS file covering every archive in the release.
 #
-# Do not rename these without coordinating with clawser's consumer side.
+# Do not rename these without coordinating with downstream consumers.
 
 on:
   push:
@@ -92,8 +92,8 @@ jobs:
 
       # Cross-compiling i686-unknown-linux-musl from a plain ubuntu-latest
       # runner needs a musl toolchain the runner doesn't have; this reuses
-      # the exact Docker-based approach clawser used successfully for the
-      # same target (tools/guest-image/Dockerfile.i686-musl-build) rather
+      # the Docker-based approach a downstream consumer used successfully for the
+      # same target (.github/docker/Dockerfile.i686-musl-build) rather
       # than reaching for `cross` or hand-rolling musl-tools setup.
       - name: Cross-compile via messense/rust-musl-cross:i686-musl
         run: |

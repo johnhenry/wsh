@@ -38,14 +38,13 @@ pub enum ShellBackend {
     VirtualShell,
     VmConsole,
     ExecOnly,
-    /// A v86 guest's own `wsh-server` exposing a real PTY (clawser#38
-    /// Phases 1/2's loopback-exec + WISP reverse-connect proof),
+    /// A v86 guest's own `wsh-server` exposing a real PTY (phases 1 and 2's loopback-exec + WISP reverse-connect proof),
     /// distinct from `VmConsole` (a browser-mediated console
     /// emulation with no real guest-side `wsh-server`). Reachable only
     /// via the spawning browser tab's WISP reverse-connect bridge, not
     /// independently — see `wsh-core::guest_linkage`-shaped tooling
-    /// (browser-side `clawser-guest-linkage.mjs`) for "hosted by"
-    /// provenance (clawser#38 Phase 4).
+    /// (browser-side tooling) for "hosted by"
+    /// provenance (phase 4).
     GuestNativePty,
 }
 

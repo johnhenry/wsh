@@ -110,11 +110,11 @@ pub struct WshSession {
     /// Server-advertised capabilities for this session.
     capabilities: Vec<String>,
     /// The server-assigned session_id this channel belongs to, from
-    /// `OpenOk` (clawser #48). `None` for channel kinds without
+    /// `OpenOk`. `None` for channel kinds without
     /// Attach/Resume-able sessions (e.g. file channels).
     session_id: Option<String>,
-    /// The session-scoped HMAC token minted by the server at Open time
-    /// (clawser #48), also from `OpenOk`. Pass it to `resume_session` (or
+    /// The session-scoped HMAC token minted by the server at Open time.
+    /// Also from `OpenOk`. Pass it to `resume_session` (or
     /// optionally to `attach_session`) from a later connection to reclaim
     /// this exact session. `None` alongside `session_id`.
     resume_token: Option<Vec<u8>>,
@@ -127,12 +127,11 @@ pub struct WshSession {
     /// Sender for control messages (resize, signal, close) — sent to the client's
     /// control dispatch loop.
     control_tx: tokio::sync::mpsc::Sender<ControlAction>,
-    /// End-to-end encryption state (wsh #19 / clawser E2E PR 2), set by
+    /// End-to-end encryption state (wsh #19), set by
     /// `enable_e2e`. `None` means E2E is not active and `write()`/
     /// `handle_control` use plaintext `SessionData` as before.
     e2e: Mutex<Option<E2eState>>,
-    /// Stream-mode E2E chunk reassembly buffer (wsh #22 / clawser E2E PR
-    /// 3): reassembles the raw stdout byte stream into complete sealed
+    /// Stream-mode E2E chunk reassembly buffer (wsh #22): reassembles the raw stdout byte stream into complete sealed
     /// chunks. `Some` only while E2E is enabled on a stream-mode session;
     /// reset to a fresh accumulator on every `enable_e2e` call.
     stream_accumulator: Mutex<Option<ChunkAccumulator>>,
@@ -219,7 +218,7 @@ pub enum ControlAction {
         channel_id: u32,
         data: Vec<u8>,
     },
-    /// A sealed `EncryptedFrame` (wsh #19 / clawser E2E PR 2), sent instead
+    /// A sealed `EncryptedFrame` (wsh #19), sent instead
     /// of `Data` once `WshSession::enable_e2e` has been called. `nonce`
     /// and `ciphertext` are already-sealed bytes from
     /// `crate::e2e_frame::seal_frame`.
@@ -331,8 +330,7 @@ impl WshSession {
         }
     }
 
-    /// Attach the server-provided session_id/token from `OpenOk` (clawser
-    /// #48). Builder-style; call once right after construction, before the
+    /// Attach the server-provided session_id/token from `OpenOk`. Builder-style; call once right after construction, before the
     /// session is wrapped in `Arc` (the fields never change afterward).
     /// `None`/`None` for channel kinds without an Attach/Resume-able
     /// session (e.g. file channels), matching `OpenOk`'s own optionality.
@@ -407,14 +405,14 @@ impl WshSession {
     }
 
     /// The server-assigned session_id this channel belongs to, if any
-    /// (clawser #48; `None` for channel kinds with no Attach/Resume-able
+    /// (`None` for channel kinds with no Attach/Resume-able
     /// session, e.g. file channels).
     pub fn session_id(&self) -> Option<&str> {
         self.session_id.as_deref()
     }
 
-    /// The session-scoped resume token minted at Open time, if any
-    /// (clawser #48). Pass it to `WshClient::resume_session` from a later
+    /// The session-scoped resume token minted at Open time, if any.
+    /// Pass it to `WshClient::resume_session` from a later
     /// connection to reclaim this exact session, proving you're the same
     /// credentialed opener rather than merely an authorized principal.
     pub fn resume_token(&self) -> Option<&[u8]> {

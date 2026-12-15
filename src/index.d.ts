@@ -1718,16 +1718,15 @@ export class WshSession {
   readonly capabilities: string[];
 
   /**
-   * The server-assigned session_id this channel belongs to, from OPEN_OK
-   * (clawser #48). `undefined` for channel kinds with no Attach/Resume-able
+   * The server-assigned session_id this channel belongs to, from OPEN_OK.
+   * `undefined` for channel kinds with no Attach/Resume-able
    * session (e.g. file channels). Pass to `WshClient.attachSession`/
    * `resumeSession` from another connection.
    */
   readonly sessionId: string | undefined;
 
   /**
-   * The session-scoped resume token minted at Open time, if any (clawser
-   * #48). Pass to `WshClient.resumeSession` from a later connection to
+   * The session-scoped resume token minted at Open time, if any. Pass to `WshClient.resumeSession` from a later connection to
    * reclaim this exact session.
    */
   readonly resumeToken: Uint8Array | undefined;
@@ -2061,7 +2060,7 @@ export type WshAttachResponse = WshMessage & { readonly session?: WshSession };
 export interface WshAttachSessionOptions {
   readOnly?: boolean;
   /**
-   * Session-scoped token (clawser #48; optional). Omit for the common
+   * Session-scoped token (optional). Omit for the common
    * case of attaching via ownership or a `grantSessionAccess` grant --
    * the server accepts EITHER a valid token OR the caller already
    * owning/being ACL-granted access. Pass one (e.g. from

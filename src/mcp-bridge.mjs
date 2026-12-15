@@ -224,7 +224,7 @@ export class WshMcpBridge {
    * Get cached tool specs (after discover() has been called).
    *
    * Returns tool specifications in a format compatible with the BrowserTool
-   * interface used by the Clawser agent, making it easy to register remote
+   * interface used by a browser agent, making it easy to register remote
    * tools alongside local ones.
    *
    * @returns {Array<{ name: string, description: string, parameters: object }>}

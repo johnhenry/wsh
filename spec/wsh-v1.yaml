@@ -1972,7 +1972,7 @@ messages:
   # lives entirely inside the byte stream a session's data plane already
   # carries, so it introduces no new message type here (see
   # src/stream-frame.mjs for the framing/reassembly implementation).
-  # The Rust client (clawser's wsh-client crate) does have KeyExchange/
+  # The Rust client (the wsh-client crate) does have KeyExchange/
   # initiate_e2e support, but does not yet construct or consume
   # EncryptedFrame or stream-mode chunk framing -- that AEAD sealing is
   # tracked as a separate follow-up in that repo (wsh #22's PR 2/PR 3).

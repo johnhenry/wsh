@@ -108,7 +108,7 @@ describe('the spec reader actually read the spec', () => {
   });
 
   it('distinguishes required from optional and defaulted fields', () => {
-    // Attach.token is optional (clawser #48) and Attach.mode is defaulted;
+    // Attach.token is optional and Attach.mode is defaulted;
     // neither may show up as required.
     assert.ok(!spec.byName.Attach.required.includes('token'));
     assert.ok(!spec.byName.Attach.required.includes('mode'));

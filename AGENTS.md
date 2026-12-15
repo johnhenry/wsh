@@ -72,7 +72,7 @@ before pushing a change that touches `crates/`.
 - **Release binary target names are a stable external contract.** The
   `x86_64-unknown-linux-gnu` / `aarch64-apple-darwin` /
   `x86_64-apple-darwin` / `i686-unknown-linux-musl` archive names under a
-  `rust-vX.Y.Z` release are pinned and downloaded by `clawser`. Don't
+  `rust-vX.Y.Z` release are pinned and downloaded by downstream consumers. Don't
   rename them without coordinating downstream.
 
 ## Definition of done

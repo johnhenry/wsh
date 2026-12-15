@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.67.1 (Rust unchanged at `rust-v0.32.0`)
+
+### Documentation
+
+- The README no longer links a repository that is not public; the Rust section opens with what the crates are, and the downstream
+  contract on release archive names is stated without naming a consumer.
+- `CHANNEL_KIND` is documented with all eight kinds (`rpc` was missing).
+- Install states the Node floor (Node.js 26 or later, as `engines.node` says) in one place and names the five optional peer
+  dependencies by entry point; the browser-compatibility section no longer gives a different Node version.
+- The README no longer states the Rust workspace version in prose (it drifted from the published page whenever a Rust-only
+  release shipped); see the latest `rust-v*` release.
+- Comments and changelog entries that named a private project or repository are reworded. No behavior change.
+
 ## Rust `rust-v0.32.0` (npm unchanged at 0.67.0)
 
 ### `wsh -R [bind:]PORT`: a reverse dynamic forward, SOCKS5 answered on this machine (#355; Rust CLI)
@@ -2127,7 +2140,7 @@ lines of the `[gateway]` block above.
 
 ## 0.35.0
 
-- **`createMemoryHost({ rpc, sessions })`: typed RPC channels and detach/resume without Node (viaframe#592).** Both used
+- **`createMemoryHost({ rpc, sessions })`: typed RPC channels and detach/resume without Node.** Both used
   to be `null` in the memory host ("need Node"), so a browser frame could not host either.
   - `rpc: { [protocol]: (channel, ctx) => void }` registers handlers on the stock `RpcChannel`; `rpcMaxMessageBytes`
     (default 1 MiB) and `rpcMaxInflight` (default 64) as for `createWshServer`. Handler functions only: the `wsh-host`
@@ -2806,18 +2819,18 @@ existing frames and `features` strings (see README, Node Server).
   Ed25519 floor instead of omitting Safari.
 
 
-- **Adopt the Rust wsh workspace (`crates/`) from clawser (#52).** The
+- **Adopt the Rust wsh workspace (`crates/`) from a private repository (#52).** The
   native Rust implementation of the wsh protocol (`wsh-core`, `wsh-client`,
   `wsh-cli`, `wsh-server`; ~28k lines) moved here from
-  erisera-code/clawser's `crates/`, imported with history via `git subtree`.
-  It was previously deleted from clawser by accident (2026-03-14) and
+  that repository's `crates/`, imported with history via `git subtree`.
+  It was previously deleted from there by accident (2026-03-14) and
   restored there (2026-07-05) before this move; it now lives next to the
   JS client whose wire spec (`spec/wsh-v1.yaml`) it implements, rather than
   dragging a Rust toolchain and CI job into an unrelated browser-app repo.
   `spec/codegen.mjs` now writes `crates/wsh-core/src/messages.gen.rs`
   directly (`npm run codegen`, checked via `npm run codegen:check`). The
   Rust-server cross-implementation test (`test/rust/wsh-rust-server.test.mjs`,
-  formerly clawser's `tools/test/wsh-rust-server.test.mjs`) moved with it,
+  originally a downstream project's) moved with it,
   now driving this repo's own JS client instead of the npm package; it runs
   via `npm run test:rust`, kept out of the default `npm test` glob so
   JS-only contributors need no Rust toolchain. CI gained a `rust` job
@@ -2902,7 +2915,7 @@ that root commit contains and from the issue it names.
   synchronous block can have the FIN win. `_pumpDataStream()` treated
   `done: true` as sufficient grounds to close, so `onClose` resolved while
   `EXIT` was still in flight and `onExit` never fired. Reproduced reliably
-  against clawser's reference server for fast-exiting commands.
+  against a reference server for fast-exiting commands.
 
   `CLOSE` is now the authoritative close signal. On data-EOF the session
   starts a bounded `DATA_EOF_CLOSE_GRACE_MS` (300ms) timer instead of closing;
@@ -2952,8 +2965,7 @@ that root commit contains and from the issue it names.
 
 ## 0.14.0 (2026-08-28)
 
-- **Fix: `attachSession()`/`resumeSession()` were both unreachable** (clawser
-  #48). Two independent bugs, found together while wiring a real two-party
+- **Fix: `attachSession()`/`resumeSession()` were both unreachable** (#48). Two independent bugs, found together while wiring a real two-party
   Attach test against the Rust `wsh-server`:
   - `attachSession()` sent this connection's own AUTH-level token (from
     AUTH_OK, bound to *this connection's* auth session_id) as if it were a
@@ -3054,7 +3066,7 @@ that root commit contains and from the issue it names.
   QMux stream 0 rather than a bare `[type][stream_id]`-prefixed frame.
   Also adopts **RESET_STREAM_AT** (draft-ietf-quic-reliable-stream-
   reset-09) for reliable-prefix stream cancellation. wsh has exactly
-  one consumer (clawser) and both its client and server move together,
+  one consumer and both its client and server move together,
   so this is a breaking wire change shipped in place rather than a
   parallel protocol version — no dual-version negotiation exists or is
   planned. `WS_FRAME_TYPE` is kept exported from `transport-ws.mjs` as
@@ -3064,7 +3076,7 @@ that root commit contains and from the issue it names.
   `QMUX_STREAM_INITIATOR`, `firstBidiStreamId`, `nextBidiStreamId`,
   `isClientInitiated`, `isBidirectional` — previously QMux's wire
   primitives were internal-only, forcing any non-`WebSocketTransport`
-  server (e.g. clawser's Node `tools/wsh-server.mjs`, a from-scratch
+  server (e.g. a downstream Node server, a from-scratch
   reimplementation of the protocol server side) to either depend on
   unexported internals or reimplement the whole mux by hand.
 
@@ -3082,8 +3094,8 @@ that root commit contains and from the issue it names.
 - **Spec accuracy fixes, no functional change**: the `EncryptedFrame`
   message's description said ChaCha20-Poly1305, but the only real
   implementation (`WshClient.initiateE2E()`) derives an AES-256-GCM key
-  — the spec now says AES-256-GCM, matching the code and clawser's own
-  prior design docs, and chosen because it's natively supported by
+  — the spec now says AES-256-GCM, matching the code and the earlier
+  design docs, and chosen because it's natively supported by
   `SubtleCrypto` in every shipping browser (ChaCha20-Poly1305 isn't, and
   this library has zero runtime dependencies by design). The `e2e` and
   `scaling` (`NodeAnnounce`/`NodeRedirect`) message families, and

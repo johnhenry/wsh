@@ -46,6 +46,17 @@ wsh is a pure-JS client library (with an optional Node server at `@johnhenry/wsh
 npm install @johnhenry/wsh
 ```
 
+Use the scoped name: the unscoped `wsh` package on npm is a different project. The library needs a browser or **Node.js 26 or
+later** (`engines.node`). It has no runtime dependencies; five optional peer dependencies are loaded only by the entry points that
+use them:
+
+| Peer dependency | Needed by |
+|-----------------|-----------|
+| `ws` | `@johnhenry/wsh/server` (the WebSocket listener) and the Node side of `@johnhenry/wsh/pipe-relay` |
+| `@fails-components/webtransport` and `@fails-components/webtransport-transport-http3-quiche` | WebTransport in `@johnhenry/wsh/server` (optional; WebSocket works without them) |
+| `@modelcontextprotocol/sdk` | MCP clients you pass to the `mcp` option of `@johnhenry/wsh/server` or wrap with the MCP transport over `openRpc('mcp')` (your code creates the `Client`) |
+| `@mercuryworkshop/wisp-js` | the Wisp client codec in `@johnhenry/wsh/wisp` |
+
 Or via CDN:
 
 ```html
@@ -2943,7 +2954,7 @@ so options the platform gains later need no change here.
 | Export | Description |
 |--------|-------------|
 | `MSG` | 110 message type constants (hex opcodes) |
-| `CHANNEL_KIND` | Channel types: `pty`, `exec`, `meta`, `file`, `tcp`, `udp`, `job` |
+| `CHANNEL_KIND` | Channel types: `pty`, `exec`, `meta`, `file`, `tcp`, `udp`, `job`, `rpc` |
 | `AUTH_METHOD` | Auth methods: `pubkey`, `password` |
 | `cborEncode` / `cborDecode` / `cborDecodePrefix` / `CborError` | CBOR codec (maps, arrays, strings, ints, bytes, bools, null, floats). The decoder is strict: one canonical item, lengths within the buffer, no tags, indefinite lengths or duplicate keys (see COMPATIBILITY.md rule 7) |
 | `frameEncode` / `FrameDecoder` | 4-byte big-endian length-prefixed framing |
@@ -2959,14 +2970,11 @@ The `spec/` directory contains the protocol definition:
 
 ## Rust implementation
 
-`crates/` is a native Rust implementation of the wsh protocol, moved into
-this repo from erisera-code/clawser on 2026-09-06 (with history, via `git
-subtree`) so it lives next to the JS client whose wire spec it implements
-instead of dragging its own toolchain and CI job into an unrelated
-browser-app repo. It was previously deleted from clawser by accident
-(2026-03-14) and restored (2026-07-05) before this move.
+`crates/` is a native Rust implementation of the wsh protocol, living next to the JS client whose wire spec
+(`spec/wsh-v1.yaml`) it implements. It provides a client library, a command-line client and a server, and ships prebuilt
+binaries (see [Release binaries](#release-binaries)).
 
-Four crates, workspace-versioned (currently `0.32.0`):
+Four crates, workspace-versioned (see the latest `rust-v*` release for the current version):
 
 | Crate | Kind | Description |
 |-------|------|--------------|
@@ -3236,7 +3244,7 @@ manually with a tag input) builds and publishes prebuilt `wsh-server` and
 - `x86_64-unknown-linux-gnu`
 - `aarch64-apple-darwin`
 - `x86_64-apple-darwin`
-- `i686-unknown-linux-musl` (the target clawser's demo-linux guest image needs)
+- `i686-unknown-linux-musl` (a statically linked 32-bit build, for guest images that emulate 32-bit x86)
 
 Each target produces two archives, each containing a single binary at the
 archive root:
@@ -3247,10 +3255,10 @@ wsh-cli-<target>.tar.gz      # binary: wsh
 ```
 
 plus one `SHA256SUMS` file covering every archive in the release. These
-names are a stable contract other repos (clawser) pin and download by --
+names are a stable contract that downstream consumers pin and download by --
 do not change them without coordinating downstream.
 
-`wsh --version` and `wsh-server --version` print the workspace version the binary was built from (`wsh 0.32.0`), which is the
+`wsh --version` and `wsh-server --version` print the workspace version the binary was built from (`wsh X.Y.Z`), which is the
 number in the `rust-vX.Y.Z` tag. Binaries of `rust-v0.9.0` to `rust-v0.10.0` printed a fixed `0.1.0`, so against one of those the
 version cannot be read from the binary (look for a flag in `wsh --help` instead).
 
@@ -3711,14 +3719,14 @@ What this does **not** protect against:
 
 ## Browser Compatibility
 
-Requires a browser (or Node.js 24+) with `TextEncoder`/`TextDecoder`,
+Requires a browser, or Node.js 26 or later, with `TextEncoder`/`TextDecoder`,
 `ReadableStream`/`WritableStream`, `WebSocket` (universal), and:
 
 ### WebCrypto Ed25519 -- the real floor
 
 This is what actually gates the library, because pubkey auth is not
 optional to the protocol. Roughly: **Safari 17+, Chrome/Edge 137+,
-Firefox 130+, Node 20+**.
+Firefox 130+, Node 26+**.
 
 There is deliberately **no pure-JS fallback**. A JS Ed25519 needs the
 private scalar as ordinary bytes, which would give up the property
@@ -3811,8 +3819,8 @@ The bundle-size report is described under [Browser entry points](#browser-entry-
 - **The Rust crates** in [`crates/`](crates) (`wsh-core`, `wsh-client`, `wsh-cli`, `wsh-server`) are a native
   implementation of the same wire protocol, versioned separately (`rust-v*` tags) and generated from the same
   `spec/wsh-v1.yaml`; see [Rust implementation](#rust-implementation) for what each side can do.
-- **[clawser](https://github.com/erisera-code/clawser)** downloads the Rust release binaries by their archive names and is
-  where the Rust workspace came from.
+- **Downstream consumers** download the Rust release binaries by their archive names, which is why those names are a stable contract
+  (see [Release binaries](#release-binaries)).
 
 ## wsh and browsermesh
 

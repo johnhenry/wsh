@@ -3316,7 +3316,7 @@ impl WshServer {
                     }
                 }
 
-                // Authorization (clawser #48): EITHER a valid session token
+                // Authorization: EITHER a valid session token
                 // OR check_session_access (owner or SessionGrant-ACL'd) is
                 // sufficient -- neither is required on its own.
                 //
@@ -3330,7 +3330,7 @@ impl WshServer {
                 // token (only the opener receives it, via OpenOk), so
                 // requiring it here would leave ACL grants just as
                 // unreachable as this whole message type was before this
-                // fix -- the exact gap clawser #48 is about closing.
+                // fix -- the exact gap this check closes.
                 //
                 // Why accept the token as an alternative, rather than
                 // dropping it entirely? It still means something: proof of
@@ -3440,7 +3440,7 @@ impl WshServer {
             }
             (MsgType::Resume, Payload::Resume(p)) => {
                 // Unlike Attach, Resume's token is required and
-                // unconditionally verified (clawser #48) -- Resume is
+                // unconditionally verified -- Resume is
                 // specifically "the connection that was handed this exact
                 // token, at Open time, is coming back", so demanding proof
                 // of that precise credential is the entire point. A
@@ -3584,7 +3584,7 @@ impl WshServer {
 
                                 // wsh #22 PR 3 of 3's decision (recorded on the
                                 // issue) is to switch `exec` channels to
-                                // `data_mode: Stream` in *both* of clawser's wsh
+                                // `data_mode: Stream` in *both* of the wsh
                                 // servers. This server intentionally still declares
                                 // `Virtual` for every kind, including `exec` --
                                 // tried the literal flip first and reverted it after
@@ -3636,7 +3636,7 @@ impl WshServer {
 
                                 // Mint the session-scoped HMAC token here, at the
                                 // only point a PTY/exec session_id actually comes
-                                // into existence (clawser #48: previously no code
+                                // into existence (previously no code
                                 // path ever minted one, so Attach/Resume's
                                 // verify_token check could never succeed for any
                                 // caller). Returned only to the opener via OpenOk

@@ -78,7 +78,7 @@ pub async fn run_attach(
     // No token: this is a fresh connection re-attaching by session_id
     // alone, relying on check_session_access (ownership -- `wsh attach`
     // reconnects as the same authenticated user who opened the session)
-    // rather than a token this process never held (clawser #48).
+    // rather than a token this process never held.
     client
         .attach_session(session, false, None)
         .await
