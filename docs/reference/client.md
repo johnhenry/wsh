@@ -2,7 +2,7 @@
 
 Using `WshClient`: one-shot commands, stdin, why a connection closed, attach and resume, certificate pinning, a page-held signer, and cancelling transfers and tool calls.
 
-Part of the wsh reference. Back to the [README](../../README.md).
+Part of the wsh reference. Back to the [README](../../README.md). Exports: [`@johnhenry/wsh`](../api/index.md).
 
 ## Why a connection closed (`onClose(info)`, `client.closeInfo`)
 

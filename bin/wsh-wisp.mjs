@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // wsh-wisp (wsh #362): a Wisp relay on this computer's loopback, for web pages you name. Built on the Wisp core (#363) and
-// the relay policy format (#364). See src/wisp.mjs, spec/wisp-relay.md and the README.
+// the relay policy format (#364). See src/wisp.mjs, spec/wisp-relay.md and docs/reference/relay.md#a-wisp-relay-on-your-own-computer-wsh-wisp-362.
 
 import { parseArgs } from 'node:util';
 import { createRequire } from 'node:module';

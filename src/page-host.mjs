@@ -19,7 +19,7 @@
  * paths its allow-lists name on the roots it names (`rpc:wsh-objects` is the capability for that channel). Nothing is exposed by default,
  * and passing `window` is not exposing it. There is no exec, no file access, no gateway. The session must be SEALED (the pipe
  * relay then sees ciphertext only), a visible indicator with a Stop control is in the page while anyone is connected, and a
- * consequential tool waits for the person at the page to allow it. What this cannot make safe is in the README's Security model.
+ * consequential tool waits for the person at the page to allow it. What this cannot make safe is in the Security model (docs/reference/security.md#security-model).
  *
  * Browser-safe, and it reads nothing but the `window` it is given: no `globalThis`, no `document`, no `navigator`
  * (`test/page-host.test.mjs` greps this file for them).

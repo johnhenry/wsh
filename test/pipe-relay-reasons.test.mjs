@@ -1,6 +1,6 @@
 // test/pipe-relay-reasons.test.mjs -- #240: when the relay closes one half for a limit, the partner is closed with the same code and the
 // same reason text, so the far side can tell a limit from the other person leaving ('peer closed'). The texts are a stable list
-// (`PIPE_CLOSE_REASONS`), documented in the README.
+// (`PIPE_CLOSE_REASONS`), documented in docs/reference/relay.md#a-pipe-relay-johnhenrywshpipe-relay-118.
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';

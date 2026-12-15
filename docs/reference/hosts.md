@@ -2,7 +2,7 @@
 
 The in-memory host (`@johnhenry/wsh/memory`), a page as a host (`@johnhenry/wsh/page`), and a wsh session over a duplex (`@johnhenry/wsh/duplex`).
 
-Part of the wsh reference. Back to the [README](../../README.md).
+Part of the wsh reference. Back to the [README](../../README.md). Exports: [`@johnhenry/wsh/memory`](../api/memory.md), [`@johnhenry/wsh/page`](../api/page.md), [`@johnhenry/wsh/duplex`](../api/duplex.md), [`@johnhenry/wsh/host`](../api/host.md).
 
 ## In-memory host (`@johnhenry/wsh/memory`)
 

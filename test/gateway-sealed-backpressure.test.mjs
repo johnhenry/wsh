@@ -2,7 +2,7 @@
 // `readable` / `writable` pair is flow controlled end to end by the gateway credit window, in both directions. A fast
 // producer is held back by `writer.ready` / the write promise (not by dropping), memory on the producer's side stays
 // bounded, and every byte arrives in order. (An embedder that buffers behind its own `onData`-style callback without
-// awaiting `writer.ready` defeats this; the README says how to use it.)
+// awaiting `writer.ready` defeats this; docs/reference/gateway.md#unix-domain-sockets-streamlocal-and-named-endpoints says how to use it.)
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createMemoryHost } from '@johnhenry/wsh/memory';

@@ -29,6 +29,11 @@ cargo fmt --all -- --check
   against the checked-in copies -- run it after any `spec/wsh-v1.yaml`
   change, and run `npm run codegen` to actually update the checked-in files
   before committing.
+- `docs/api/*` and the wire table in `docs/reference/api.md` are generated from the source
+  (`scripts/api-index.mjs`; `npm test` runs `test/api-index.test.mjs`). After adding, renaming or
+  removing an export, or changing its doc comment, run `npm run docs:api`. A new export needs a doc
+  comment: the baseline of undocumented names (`scripts/api-index-baseline.json`) only shrinks. Never
+  hand-edit `docs/api/*` or the block between the `wire-table` markers.
 - `npm run test:rust` (`test/rust/*.test.mjs`) spawns the real
   `wsh-server` binary and drives it with this repo's own JS client. It is
   **not** part of `npm test` so JS-only contributors never need a Rust

@@ -8,7 +8,7 @@
  * v2 is newline-delimited JSON: a header line, then one event per line), the header carries
  * wsh's own `sessionId`, `width`/`height` follow the latest resize rather than the start size,
  * and the lifecycle events `open` / `exit` have no asciicast code. `asciinema play` therefore
- * cannot read it as-is. The README ("Session recording") shows the short conversion to a real
+ * cannot read it as-is. docs/reference/api.md#features ("Session recording") shows the short conversion to a real
  * `.cast` file (header line + the `o`/`i`/`r` events); `fromJSON()` reads this document shape.
  */
 
@@ -82,7 +82,7 @@ export class SessionRecorder {
    *
    * Event types from asciicast:
    *   "o" = output, "i" = input, "r" = resize ("COLSxROWS")
-   * Not in asciicast, so dropped by the conversion in the README: "open", "exit" (session lifecycle).
+   * Not in asciicast, so dropped by the conversion in docs/reference/api.md#features: "open", "exit" (session lifecycle).
    *
    * @returns {object}
    */

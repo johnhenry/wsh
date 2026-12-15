@@ -2724,7 +2724,7 @@ export class WshClient {
   /**
    * Remove a remote file or directory (`FileOp` op `"remove"`). Refused
    * today by every `wsh-server` release ("not yet implemented" -- see
-   * README's file-op parity table); wired here so clients built against
+   * the capability matrix in docs/reference/rust.md#capability-matrix-js-sdk-vs-rust-cliclient); wired here so clients built against
    * this SDK don't need to wait on the server to type-check against it.
    */
   fileRemove(path: string, timeout?: number): Promise<WshFileOperationResult>;
@@ -3213,7 +3213,7 @@ export class SessionRecorder {
   record(type: SessionRecordingEventType | string, data: unknown): void;
 
   /**
-   * Export the recording as a JSON-serializable object (asciicast-v2-shaped; see the README for converting it to a `.cast` file).
+   * Export the recording as a JSON-serializable object (asciicast-v2-shaped; see docs/reference/api.md#features for converting it to a `.cast` file).
    */
   toJSON(): SessionRecordingJSON;
 

@@ -2,7 +2,7 @@
 
 Browser entry points and the connection factory, bundle sizes, browser compatibility, and the browser tests.
 
-Part of the wsh reference. Back to the [README](../../README.md).
+Part of the wsh reference. Back to the [README](../../README.md). Exports: [`@johnhenry/wsh`](../api/index.md), [`@johnhenry/wsh/testing`](../api/testing.md).
 
 ## Browser entry points, the connection factory and bundle size
 

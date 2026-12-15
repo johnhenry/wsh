@@ -594,7 +594,7 @@ export class WshSession {
    * Stream-mode sessions only (the `stdin` data stream ends, which every
    * `@johnhenry/wsh/server` host treats as EOF). A virtual-mode session has
    * no separate stdin stream and no EOF message, so this throws there
-   * (the Rust `wsh-server` is such a host, see the README).
+   * (the Rust `wsh-server` is such a host, see docs/reference/rust.md#capability-matrix-js-sdk-vs-rust-cliclient).
    *
    * @returns {Promise<void>}
    */

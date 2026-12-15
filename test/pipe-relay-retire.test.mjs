@@ -1,5 +1,5 @@
 // test/pipe-relay-retire.test.mjs -- #240: `retirePaired` makes a rendezvous id single-use. Off (the default), an id can be used again
-// once its pipe paired, which a page host that redials relies on (README, createPageHost `reconnect`); on, the id is remembered in a
+// once its pipe paired, which a page host that redials relies on (docs/reference/hosts.md#a-page-as-a-host-johnhenrywshpage-190, createPageHost `reconnect`); on, the id is remembered in a
 // bounded set and a later arrival is refused.
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';

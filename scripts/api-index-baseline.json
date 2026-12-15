@@ -1,0 +1,46 @@
+{
+  "_comment": "Exports with no doc comment. Shrink-only: add a doc comment above the declaration, then run `npm run docs:api` to prune the entry. See scripts/api-index.mjs.",
+  "undocumented": {
+    "@johnhenry/wsh": [
+      "WshClient",
+      "isRelayForwardable",
+      "isRelayGatewayForwardable"
+    ],
+    "@johnhenry/wsh/gateway": [
+      "normalizeReverse",
+      "normalizeUdp",
+      "parseSocks"
+    ],
+    "@johnhenry/wsh/objects-types": [
+      "OBJECTS_TYPES_LIMITS",
+      "TYPE_TEXT_LIMITS"
+    ],
+    "@johnhenry/wsh/pipe-relay": [
+      "createPipeRelay"
+    ],
+    "@johnhenry/wsh/server": [
+      "createWshServer"
+    ],
+    "@johnhenry/wsh/testing": [
+      "CONFORMANCE_KEY",
+      "FRAME_TYPE",
+      "QMUX_ERROR_CODE",
+      "encodeConnectionClose",
+      "encodeDataBlocked",
+      "encodeDatagram",
+      "encodeMaxData",
+      "encodeMaxStreamData",
+      "encodeMaxStreams",
+      "encodePadding",
+      "encodeResetStream",
+      "encodeResetStreamAt",
+      "encodeStopSending",
+      "encodeStreamDataBlocked",
+      "encodeStreamsBlocked"
+    ],
+    "@johnhenry/wsh/wisp": [
+      "createWispRelay",
+      "createWispServer"
+    ]
+  }
+}
