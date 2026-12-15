@@ -84,7 +84,11 @@ A change is done when all of the following hold, not just when tests pass:
   for JS/Rust asymmetries, or [Security model](README.md#security-model) for
   trust-boundary caveats), not only in an issue comment.
 - `CHANGELOG.md` has an entry citing the issue/PR, in the style the rest of
-  the file already uses.
+  the file already uses. Style: each release heading carries its date
+  (`## 0.67.1 (2026-12-15)`, taken from the release tag) and the Rust tag it
+  shipped with, if any. An entry says what changed for a user, what it
+  replaces and what it deliberately does not do; it does not list tests,
+  test file names, review rounds or design approvals (those belong in the PR).
 - If `spec/wsh-v1.yaml` changed, `npm run codegen` was run and all three
   generated outputs are committed.
 

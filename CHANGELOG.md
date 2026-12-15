@@ -1,6 +1,17 @@
 # Changelog
 
-## 0.67.1 (Rust unchanged at `rust-v0.32.0`)
+## 0.67.2 (2026-12-15; Rust unchanged at `rust-v0.32.0`)
+
+### Documentation
+
+- `package.json` keywords now include `mcp`, `relay`, `gateway`, `webmcp` and `e2e`, and the description names file transfer, the TCP
+  gateway and MCP tools besides command execution, so the package is found by what it does.
+- `spec/wsh-and-browsermesh.md` is rewritten as a description of the boundary rather than a log: it types no browsermesh package version
+  (the peer ranges are in browsermesh's own page, which it links), has a row for `browsermesh-realm`, and says what is not verified.
+- Release headings in this file now carry their dates, and the entries from 0.60.0 on no longer list their tests or review steps.
+- `examples/README.md` and example 04 describe a recording as asciicast-v2-shaped JSON, not a playable asciicast file, as the README does.
+
+## 0.67.1 (2026-12-15; Rust unchanged at `rust-v0.32.0`)
 
 ### Documentation
 
@@ -13,7 +24,7 @@
   release shipped); see the latest `rust-v*` release.
 - Comments and changelog entries that named a private project or repository are reworded. No behavior change.
 
-## Rust `rust-v0.32.0` (npm unchanged at 0.67.0)
+## Rust `rust-v0.32.0` (2026-12-13; npm unchanged at 0.67.0)
 
 ### `wsh -R [bind:]PORT`: a reverse dynamic forward, SOCKS5 answered on this machine (#355; Rust CLI)
 
@@ -26,21 +37,19 @@
 - No wire change. `-R 9000` alone used to be refused as malformed; it is now this forward. `--dynamic-allow` without a
   dynamic `-R` is refused (exit 2).
 
-## 0.67.0 (Rust unchanged at `rust-v0.31.0`)
+## 0.67.0 (2026-12-12; Rust unchanged at `rust-v0.31.0`)
 
 ### `@johnhenry/wsh/relay-policy`: the relay policy format, version 1, and its reader (#364)
 
 - `spec/relay-policy.md`, `spec/relay-policy.schema.json` and `spec/relay-policy.vectors.json`: one JSON document for a relay's
   policy (who, to which hosts and ports, with which caps), versioned, with its defaults written down; a document that is missing
-  or invalid means refuse everything, and unknown fields are refused. Approved as designed.
+  or invalid means refuse everything, and unknown fields are refused.
 - `@johnhenry/wsh/relay-policy` (new entry point, browser-safe except the two loaders): `parseRelayPolicy` implements the schema
   exactly (`version` required, unknown fields refused at every level, the patterns and limits, then the rules beyond the schema)
   and gives the effective policy or an error naming the field; `parseStreamRules` and `combineStreamRules` for an embedded
   `$defs/streamRules` block; `portAllowed`, `originAllowed`, `keyAllowed`, `destinationAllowed`, `registryAllowed`,
   `describeRelayPolicy`; `loadRelayPolicy(file)` and `openRelayPolicy(file).reload()`, where a missing, empty, non-JSON or
   invalid file refuses everything (a failed reload does not keep the old policy).
-- Tests: every vector, the loader (missing file, bad JSON, an unreadable path, reload), and the code against the spec test's own
-  schema checker on a few thousand mutated documents.
 
 ### The Wisp core: one guard and one session for any carrier (#363; npm)
 
@@ -54,19 +63,17 @@
   it), CONTINUE only as the destination takes the data, a byte limit on what waits, and destination reads paused while the
   carrier's buffer is above its high-water mark. Transports: `websocketTransport`, `dataChannelTransport` (paced by
   `bufferedAmount`) and `framedStreamTransport` (a 4-byte big-endian length before each frame, over web streams or a Node
-  socket). Design: `spec/wisp-core.md` (approved).
+  socket). Design: `spec/wisp-core.md`.
 - **A conformance kit in `@johnhenry/wsh/testing`: `runRelayGuardConformance`,** with an in-memory network
   (`createFakeNetwork`) and a Wisp test client, so any relay on the core can show it applies a policy the same way.
-  `test/wisp-core.test.mjs` runs it over a WebSocket, a data channel, web streams and a TCP socket (150 cases).
+  It runs over a WebSocket, a data channel, web streams and a TCP socket.
 - **`wsh-wisp` now runs on the core and reads the full relay policy format** (`version: 1` required; ranges; `destinations`;
   `addresses: ["public"]`). Behaviour changes against the first `wsh-wisp` below: caps take the format's defaults and meaning
   (`perClient` counts streams of one origin from one address, refused with `0x49`, no longer connections refused with HTTP
   429; `perHost` is per client; `idleTimeout` is in seconds); a name with any non-public answer is refused instead of dialled
   at a public one; a refused connection tries the next answer; `createWispRelay` gains `replacePolicy`, `sweep`,
   `authorizeDestination`, `bufferFrames` and `clock`; `counters()` gains `guard`; `wispLogLevel` is accepted and ignored.
-- Tests: `test/wisp-core.test.mjs`, `test/wisp-guard.test.mjs`, `test/wisp-session.test.mjs` (wisp-js's own client, v2 and v1,
-  4 MiB each way over a real loopback WebSocket; random and truncated frames); the first relay's tests kept, adapted where
-  the behaviour changed. Not in this change: browsermesh egress on the core, a Rust core, a real browser `RTCDataChannel`.
+- Not in this change: browsermesh egress on the core, a Rust core, a real browser `RTCDataChannel`.
 
 ### `wsh-wisp`: a loopback-only Wisp relay on the person's own computer, off unless started (#362; npm)
 
@@ -87,10 +94,8 @@
 - **Kill switch and counters.** `kill()` (`wsh-wisp`: Ctrl-C, SIGTERM, SIGHUP) cuts every connection and destination socket
   at once; `counters()` (`wsh-wisp`: SIGUSR2 and on exit) gives open connections and streams, bytes and refusals by reason.
 - Not in this change: the Rust relay (`wsh wisp`), admission by peer or key, Wisp v2 authentication.
-- Tests: `test/wisp-relay.test.mjs`, `test/wisp-policy.test.mjs`, `test/wisp-cli.test.mjs` (a resolver stub and a dial seam,
-  nothing reaches the internet); types in `test/types/wisp.ts`.
 
-## 0.66.0 / Rust `rust-v0.31.0`
+## 0.66.0 / Rust `rust-v0.31.0` (2026-12-11)
 
 ### `wsh reverse-connect` forwards: `-L`, `-R` and `-N` through a relay bridge (#350; npm and Rust)
 
@@ -113,7 +118,7 @@
   `end(reason)` reaches the operator (`wsh` prints `the host stopped listening on port P: REASON`). The Rust host does not end listeners
   on its own, so it has nothing to report.
 
-## 0.65.0 / Rust `rust-v0.30.0`
+## 0.65.0 / Rust `rust-v0.30.0` (2026-12-11)
 
 ### An embedder that serves `wsh -R` over its own network: end one listener, no `allow` for listen-only, `who`, and a deliberate end (#346, #347, #348, #349; npm and Rust)
 
@@ -147,11 +152,9 @@
 - **Not in this change:** `wsh reverse-connect` with `-L` / `-R` / `-N` (#350, design in the issue).
 - Golden CBOR vectors: `ListenClose/full` now carries `reason`; the released sides were not re-recorded, so the vector names the field
   (`added_since_release`) and the released bytes are compared with `released_shape`, the current message without it (`scripts/cbor-vectors.mjs`,
-  `test/cbor-vectors.test.mjs`, `cbor_canon` / `cbor_strict` tests).
-- Tests: `test/reverse-listener-gaps.test.mjs` (with the held-connection cases, plain and sealed); Rust unit tests in `wsh-client` (`gateway/tests.rs`) and `wsh-cli` (`forward.rs`); end to end
-  with the built CLI through `wsh pipe-relay` to a sealed memory host, and against the released `rust-v0.29.0` CLI (see COMPATIBILITY.md).
+  the shared CBOR vectors).
 
-## Rust `rust-v0.29.0` (npm unchanged at 0.64.0)
+## Rust `rust-v0.29.0` (2026-12-09; npm unchanged at 0.64.0)
 
 ### Rust CLI: `wsh pipe-relay`, a pipe relay on loopback (#343; Rust CLI)
 
@@ -161,11 +164,8 @@
 - Same wire protocol, defaults and close texts as `createPipeRelay`; a malformed id or role is HTTP 404, as with its `listen()`.
 - Loopback only (anything else is refused at start, exit 2). A request carrying an `Origin` header is refused with HTTP 403
   unless `--origin` names it; command-line clients send none.
-- Tests: Rust unit tests in `pipe_relay.rs`; `test/rust/wsh-cli-pipe-relay.test.mjs` (the JS host and the built `wsh`, plain
-  and `--sealed` to a host that requires sealing with the command checked absent from the wire; the paired signal; origins;
-  binding; and the refusals and close texts checked against both the Rust and the JS relay).
 
-## 0.64.0 / Rust `rust-v0.28.0`
+## 0.64.0 / Rust `rust-v0.28.0` (2026-11-27)
 
 ### Rust: an `f64` field accepts an integer item, so a JS peer's `cpu: 1` is no longer refused (#335; Rust)
 
@@ -175,8 +175,6 @@
 - **Now.** Those three fields read a float of any width or an integer item (`crate::f64_field`, emitted by `spec/codegen.mjs` for every `f64` field, so
   a future one gets it too). Nothing else is loosened: a float in an integer field, and a text, boolean, array or byte string in an `f64` field, are
   still refused. No wire change and no JS change; released peers interoperate as before (a Rust peer's floats are read as they were).
-- **Tests.** `test/rust/f64-integral.test.mjs` encodes every `f64` field in the spec with the JS encoder and decodes it with the Rust typed decode
-  (`crates/wsh-core/examples/decode_envelope.rs`); the Rust unit tests are in `f64_field.rs` and `codec.rs`.
 
 ### CBOR decode options: checked in JS, and the Rust `FrameDecoder` takes options and a container cap (#336; npm and Rust)
 
@@ -192,13 +190,8 @@
   caveat about the signed peer record's `seq` and a proposal: COMPATIBILITY.md rule 4.
 - Item 4 of the issue (`unsafeIntegers: 'round'` is still the default in the window) is as documented.
 
-## 0.63.0 / Rust `rust-v0.27.0`
+## 0.63.0 / Rust `rust-v0.27.0` (2026-11-27)
 
-### Test only: `test/rust/wsh-reverse-forward-full-close.test.mjs`, the JS reverse forward case no longer races a kernel reset (#328, #291)
-
-- The test's service answered 3 MiB and closed without reading the request; the kernel resets such a socket when the request arrives and the reset
-  discards the unread tail of the answer (128000 of 3145728 bytes). It now reads the request first, as the other cases of the file and the
-  Node-host test do. No library or wire change.
 
 ### Rust reverse host: a same-operator re-attach with no proof no longer replaces a proven bridge's request (#327; Rust CLI)
 
@@ -216,7 +209,7 @@
   is authenticated, so this was a decoder-strictness defect, not a break of confidentiality or integrity). The same decoder also ignored bytes after
   the value, read non-shortest integers and lengths, tags, duplicate map keys and invalid UTF-8, and the Rust decoder (ciborium) did all of
   that too. Before the change, a bit flip at every offset of a sealed frame ran the command at the session-id length byte (3 of 3 bit positions);
-  now no offset runs anything (`test/cbor-sealed-sweep.test.mjs`).
+  now no offset runs anything.
 - **Now** (`cborDecode` / `cbor_decode`; the rules, with their codes, are in COMPATIBILITY.md rule 7). A declared length past the end of the buffer,
   checked before anything is allocated (an array that declares 2^32 elements fails at once); bytes after the top-level item; an integer or length not
   in its shortest form; an indefinite-length string, array or nested map; a break; reserved additional info; a tag; a simple value other than
@@ -237,17 +230,11 @@
   tag and returned its inner value, any simple value (as its number) and a stray break (as `undefined`); those are errors now.
 - **A released peer.** A released JS or Rust peer reading what this release sends: unchanged (the JS encoder is untouched; the Rust encoder writes a
   definite map, which every released decoder reads). This release reading a released peer: everything the released encoders wrote is accepted
-  (`test/cbor-vectors.test.mjs`, and the `test/rust` suite against the released `rust-v0.9.0` and `rust-v0.26.2` binaries; see the PR). The one thing
+  (checked against the shared vectors and against the released `rust-v0.9.0` and `rust-v0.26.2` binaries). The one thing
   a released JS encoder (0.0.0 to 0.45.0) wrote that is refused is integral doubles at or above 2^64, for example 2^64 and 1e300 (both encoded as `1b00..00` by 0.0.0 to 0.45.0 encoders: a zero in the wrong form, an encoder bug fixed in 0.47.0); no message carries one.
 - **Malformed frames on a control stream.** A frame that does not decode is reported as an error and dropped; the length prefix keeps the stream in
   step, and the good frames before and after it are delivered (`FrameDecoder.feed` used to lose the messages decoded earlier in the same chunk; it now throws with them in `error.decoded`, and `feedAll` returns everything). The JS WebTransport client used to leave its read loop, and the connection half-open, on such an error; it now reports it and keeps reading, as the WebSocket transports do (COMPATIBILITY.md rule 7 lists what each implementation does). `cborDecodePrefix` throws a `RangeError` for an offset that is not an integer within `0..length`, and reads the legacy indefinite map at offset 0 only (#326, below). On a sealed session the next frame then fails the strict counter and ends the session (unchanged; #314 makes a frame that is not this
   session's end it at once). A transport that wants a malformed frame to end the connection can do it from the `CborError`.
-- Tests: `test/cbor-strict.test.mjs` and `codec::tests`/`cbor_strict::tests` (one shared table, `spec/cbor-strict-cases.json`, plus per-rule
-  tests), `test/cbor-vectors.test.mjs` (every encoder's output for every message type is accepted), `test/cbor-fuzz.test.mjs` and the Rust fuzz
-  (fixed seed: no crash but `CborError`, no hang, bounded allocation, accepted means canonical), `test/rust/cbor-differential.test.mjs` (JS and Rust agree
-  on accept/reject and the rule, 20000 mutations), `test/cbor-sealed-sweep.test.mjs` (every byte offset of a sealed `EncryptedFrame`, three bit positions).
-  Two existing tests that pinned the lenient decoder (`test/cbor.test.mjs` indefinite strings, `rpc_codec::tests::indefinite_strings_and_maps_decode`) now
-  pin the refusal.
 
 ### CBOR is written canonically by both encoders, and the decoders can require it; the legacy exceptions have a sunset (#325, #326; npm and Rust)
 
@@ -257,7 +244,6 @@
 - **A container-count cap, on in every mode.** An item may hold at most 1,000,000 arrays and maps (`CBOR_MAX_CONTAINERS`, `cbor_strict::MAX_CONTAINERS`, `maxContainers`): a 4 MiB frame of empty arrays was 4 million containers (about 160 MiB of heap, 2.4 s); it is now `too-many-containers` at the millionth. A real message is far below it. The arrays are built by pushing, not preallocated.
 - **Not changed, and why (COMPATIBILITY.md rule 7).** JS float/integer conflation: `f93c00` and `01` still read as the same JS number (a JS number has no split, message fields are plain numbers, a wrapper would break them); the Rust typed decoder keeps the split, and refuses an integer in one of the three `f64` fields (`cpu`, `confidence`, `load`), as it did before.
 - **Sunset (#326).** The legacy exceptions (the indefinite-length top-level map, non-canonical order and width, rounding of large integers) are removed in steps: the default becomes strict in the first minor of each side published after rust-v0.26.x and npm 0.62.x have both left the supported window (the latest release and the one before it; with the next minors being the first canonical releases, that is after rust-v0.28.0 and npm 0.64.0), the options stay for one more minor, then go. The table is in COMPATIBILITY.md. `cborDecodePrefix` / `item_end` now read the legacy map at offset 0 only; after another item or at another offset it is `indefinite-length`.
-- Tests: `test/cbor-canonical.test.mjs` and `cbor_canon::tests` / `cbor_strict::tests` (key order, every float width, all 63490 non-NaN half values, NaN and -0, BigInt, the cap, offset 0); one shared table (`canonical_cases` in `spec/cbor-strict-cases.json`); `spec/cbor-vectors.json` now has `js` and `rust` (canonical) and `js_released` and `rust_released` (what npm 0.62.x and rust-v0.26.2 wrote); `test/rust/cbor-differential.test.mjs` (same verdict in the window and in strict mode on 20000 mutations each, and the same canonical bytes on 3000 random values and 20000 mutations). `test/cbor-fuzz.test.mjs`, `cbor-sealed-sweep.test.mjs`, `cbor-hardening.test.mjs` and `cbor-review-317.test.mjs` now run strict, or pin the new bytes.
 
 ### The lossless close is guaranteed on SEALED bridges only; unsealed stays best-effort, and an unexpected `released` ends the connection promptly (#318; npm and Rust)
 
@@ -267,7 +253,6 @@
 - **Unsealed bridge or no proof.** Behaviour as in 0.62.x / rust-v0.26.x (the relay's list is taken, `-ack` sent, the origin watched and released), nothing is signed, and the operator reports `lossless === false` (`releasable` says it may still send one). A `released` the operator receives ends the connection promptly, after what was sent is delivered, instead of being held to the idle bound (the #318 symptom).
 - **API.** `GATEWAY_LOSSLESS_SIGNED_FEATURE`, `createOperatorProof(..., features)` (throws `TypeError` for a statement it does not know), `verifyOperatorProof(...).signedFeatures`, `connectReverse({ gatewayLosslessSigned })` (set by `createReverseHost` and `wsh reverse`), `duplex.releasable`; Rust `operator_proof::{create_proof_with, proof_transcript_with, GATEWAY_LOSSLESS_SIGNED_FEATURE}` and `ProvenOperator::signed_features`.
 - **Compatibility.** A 0.62.x operator signs nothing, so a sealed new host does not act on its statement (the bridge works); a new operator does not sign for a 0.62.x host (its record lacks the capability) and states it as before. Nothing fails; the table is in COMPATIBILITY.md.
-- Tests: `test/gateway-lossless-close-signed.test.mjs` (sealed guarantee, relay adds/strips, ack ignored, unsealed best-effort A1 and forged `released`, unverified record, no-proof, JS v2 hex vector, `createOperatorProof` TypeError); `test/rust/wsh-reverse-host-half-close.test.mjs`; Rust unit tests in `operator_proof.rs`.
 
 ### The page's tool server answers MCP 2026-07-28 itself: `server/discover`, per-request `_meta`, `subscriptions/listen`; `tools/list` is in order of name (#302; npm only)
 
@@ -280,42 +265,31 @@
 - **Also.** `closeSessions(reason)` no longer sends its `notifications/message` notice to a caller that has only spoken 2026-07-28 (the revision forbids log messages it did not ask for); a caller that has spoken an earlier revision, or nothing, is sent it as before. Error codes: none of wsh's is in the spec-reserved `-32020`..`-32099`; the one in it that is emitted is the spec's `-32022`.
 - **browsermesh-mcp.** `@johnhenry/browsermesh-mcp` 0.3.0 adds this surface from outside (`src/modern.mjs`: its `server/discover` and `subscriptions/listen` are registered on the channel after the handler's and so answer, its `incoming` answers an unknown version and a fifth stream before the seam sees them, its `outgoing` decorates results with `{ resultType, ...result }` and `ttlMs` only when absent). On this wsh that wrapper keeps working unchanged and handles nothing twice: native support is simply unused for those three, and the rest it decorates is idempotent. When its wsh floor reaches this release the wrapper can drop `modern.mjs`'s discover, listen, version check, decoration and sort. It is not changed here.
 - **Not built** (an owner decision): any capability beyond tools; a server-initiated graceful end of a `subscriptions/listen` stream (the empty response the spec suggests; the channel closes instead); `logLevel`; `ttlMs` above 0.
-- Tests: `test/mcp-modern.test.mjs` (both eras over `serveMcpOverDuplex`, raw JSON-RPC and the MCP SDK 2.x `Client` (devDependency `@modelcontextprotocol/client`) in legacy, `auto` and pinned modes; a loud `_meta` that changes nothing; the stream's order, filter, bound and cancel; reserved codes; the call pattern of browsermesh-mcp 0.3.0's wrapper around the handler). Two existing assertions changed: the default limits (`maxSubscriptions`) and the order of `tools/list` in `test/mcp-duplex.test.mjs`. Docs: README ("Over any duplex").
-
-### Test flakes of #291: `free-port` no longer asserts a port the OS chose for UDP is free for TCP (tests only; no code, wire or default change)
-
-- **Cause.** `test/free-port.test.mjs` took the port the OS handed out for a UDP socket, closed it, and asserted that `portIsFree()` called that same number free for TCP too. The OS picks the UDP number looking at UDP alone, and the same number is often in use for TCP on a busy machine (an outgoing connection's local port is in the same range, and parallel test files open many): about 1 run in 6 failed with 9000 connections held open. The helper was right; the test asked it about a port nobody had checked.
-- **Now.** The test finds, by binding both itself, a port nothing holds (up to 50 tries) and only then asks the helper; the `freePort()` check is repeated a few times, as the helper's own comment says another process may take the port in the moment after. 7 of 40 runs failed before under that load, 0 of 40 after.
-- **Not in this change.** `reverse-forward-full-close` and `gateway-sealed-backpressure`, the other two of #291, were fixed by #312 (0.62.2).
-
 
 ### The memory host states its own key fingerprint: `host.hostFingerprint` (#292; npm, additive)
 
 - **What was missing.** A client pins a host with `expectHostKey`, but a memory host (`createMemoryHost`) had no accessor for its key's fingerprint, so examples generated the host key pair and computed the fingerprint themselves.
 - **Now.** `host.hostFingerprint` is a `Promise<string | null>`: the host key's fingerprint (64 hex digits), also for `hostKey: true` (the host makes its own key), `null` for a host with no key; it never rejects. `await host.connect({ ..., expectHostKey: await host.hostFingerprint })` pins it. Examples 09 and 11 use it. (`resolveHostKey` from `@johnhenry/wsh/host` still gives the same for a key you hold.)
 - **README and types.** The remote-objects section shows `call(win.app.cart.add, x)` (the first argument is the method's reference; `call(win.app.cart, 'add', x)` is refused) and says how to test a refusal: `assert.rejects(async () => win.app.cart.add(x))`, since a reference is `PromiseLike`, not a `Promise`. The `call` doc comment in `objects.d.ts` says the same.
-- Test: `test/memory-host-fingerprint.test.mjs`. No wire, spec or default change.
 
 ### The half-close watch and grant expiry are traced for unhandled rejections; an `onGone` that rejects no longer ends the process (#319; npm)
 
 - **What was checked.** #308 fixed the gateway client leaving an unhandled rejection when a connection closed mid-send. Two paths were not traced separately: the half-close watch (`src/half-close-watch.mjs`) and grant expiry (`endAll`: `end(reason)` then `destroy()` over every connection, listeners stopped, connects in flight told to stop). Both were read line by line (every promise, `await`, `.then`/`.catch`/`finally`, timer and event handler that can run after the socket or transport is gone). Nothing in the expiry path was found to leak: every send goes through `reply()` (which swallows a rejected or throwing send), the channel wraps `sendClose`/`onClose` and the application's `onRemoteClose`, the session's `closeListener` calls are caught, the `tail.finally` chains hang off promises that cannot reject, and the connection's expiry timer returns when the connection is closed.
 - **One bug, in the watch.** `watchHalfClosed` caught an `onGone` that threw, but not one that returned a rejected promise (an `async` callback: `forward`'s `onError` can be one). That rejection had no handler, which ends a process run with `--unhandled-rejections=strict` (and Node's default). The returned promise is now given a handler. Nothing else changes; the watch still calls `onGone` at most once and never after the socket closed.
-- Tests: `test/half-close-watch-unhandled.test.mjs` (fake sockets with mocked interval timers: the socket closes while the probe write is held then the write fails, the timer fires after the socket is destroyed and before `close`, the write or `setKeepAlive` throws, `onGone` throws or rejects, a probe that is skipped; real unix and TCP sockets with the peer killed; `pipe` with a write held behind a reset peer) and `test/gateway-expiry-unhandled.test.mjs` (`endAll` over 60 endpoint connections with readers, held writes and an authorize in flight; over a gateway session with 60 connections, ten connects in flight that settle late, fail late or never settle, and ten listeners whose `close` throws or rejects; with real sockets still sending behind a held send; the server's expiry timer firing after the client disconnected; each with a transport whose send rejects, throws, or is held and settled after the expiry). Both watch `unhandledRejection` and `uncaughtException` over several macrotasks. The Rust crates (`peer_watch`, the session's `end_all`/`end_after`/`watch_half_closed`, the client's `pipe` watch) were read for panics on these paths: none found (see the pull request).
 
-### `wsh-server --port 0` binds first and prints the port it got; the Rust-binary tests no longer pick a port ahead of the bind (#320; Rust, tests)
+### `wsh-server --port 0` binds first and prints the port it got (#320; Rust)
 
 - **What.** `wsh-server --port 0` (or `[server] port = 0`) asks the operating system for a port, binds TCP (WebSocket) to it, binds UDP (WebTransport) to the same number (a number UDP holds is skipped, up to 32 tries), and only then prints `listening on 0.0.0.0:<port>` on stdout. The existing `wsh-server ready` log line states the real port instead of 0. A server given a fixed port is unchanged: same order of binds, same output, no new line. Port 0 used to start a server nobody could find.
-- **Why.** `test/rust` picked a port with `freePort()` and passed it with `--port N`; between the pick and the server's own bind the number could be taken (a `Connection reset by peer` seen once in a full run: `wsh-cli.test.mjs` "stdin reaches the command...").
-- **Tests.** Every test that starts a `wsh-server` starts it with `--port 0` and reads the port from that line (`test/rust/helpers/listening.mjs`), which is also the readiness signal, in place of the `WebSocket TLS listener started` log line and fixed sleeps. `test/rust/wsh-rust-server-port-zero.test.mjs` pins the line, the shared TCP/UDP number and the unchanged fixed-port output. Tests that assert on a child's output now wait for `close`, not `exit` (`'exit'` can fire before the last of stdout/stderr is read): `objects-types-cli`, `mcp-stdio`, `wsh-mcp`, `wsh-rust-server-forwarding`, `wsh-rust-server-reverse`, `wsh-rust-server-udp-bounds`. Left as they were: the reverse-tunnel policy tests in `wsh-rust-server-reverse.test.mjs`, which pick ports for the server to listen on for a client (not the server's own port).
+- **Why.** A caller that picks a free port first and passes it with `--port N` can lose it to another process between the pick and the bind; port 0 removes the gap.
 
-## 0.62.2 / Rust `rust-v0.26.2`
+## 0.62.2 / Rust `rust-v0.26.2` (2026-11-27)
 
 ### An answering socket that finished its answer and then fails releases its connection, it does not discard it (#311; npm and Rust)
 
 - **What was wrong.** Where both ends stated `gateway-lossless-close`, an answering socket (an origin the host dialled, the local service of a reverse forward) that had sent its whole answer and its end of file was released by the half-close probe when its peer vanished. A failed write to the same socket (the caller's request body still arriving into an origin that has been reset) closes it too, and the probe is skipped while a write is queued, so that could come first; it ended the connection as a discard. After an end of file that is a second close of `discarded`, which makes the receiver drop what it has received and not yet read: all of a 100 kB answer in the reproduction.
 - **Now.** A watched answering socket (feature negotiated, answering watch on, probe on) whose end of file was read ends its connection with `released` however a later failure is noticed (the probe, a failed write, a reset), so what the peer has received is delivered. A failure BEFORE the end of file, a reset included, is not a complete answer and stays an error end (`discarded`): `released` would make an answer cut by an origin crash read as a clean end to the caller. So are all unwatched connections and every connection where the feature was not negotiated. Same rule in the Node host and the client's `pipe` (`src/server/gateway-session.mjs`, `src/forward-node.mjs`), in the Rust session (`crates/wsh-core/src/gateway/session.rs`: the `wsh-server` and the CLI reverse host) and in the Rust client's `pump_answering` (`crates/wsh-client/src/gateway.rs`: `wsh -R`).
-- **Also.** A gateway duplex has read-only `queuedBytes` and `peakQueuedBytes`: the bytes received from the peer and not yet read, and the most held at once, which the credit window bounds. `test/gateway-sealed-backpressure.test.mjs` asserts the bound on that count instead of on live heap after a forced collection (which depended on the collector and failed now and then). `test/rust/wsh-reverse-forward-full-close.test.mjs` and `test/reverse-forward-full-close.test.mjs`: the service now reads the caller's request before it answers and closes; one that closes with the request unread is reset by the kernel when the request arrives, and a reset throws away what the reader has not read yet (a plain Node client and server lose bytes the same way, with no wsh code involved), which made the Rust test fail now and then whatever the gateway does. The README's half-close section says so.
-- No wire, spec or default change. New tests: the order of the probe and a failed write, and that a reset before the end of file is not a clean end, on the Node host and in `pipe` (`test/gateway-lossless-close.test.mjs`), in the Rust session (`gateway::session::tests::lossless`) and in the Rust client (`gateway::tests`).
+- **Also.** A gateway duplex has read-only `queuedBytes` and `peakQueuedBytes`: the bytes received from the peer and not yet read, and the most held at once, which the credit window bounds.
+- No wire, spec or default change.
 
 ### SECURITY (hardening): an `EncryptedFrame` that is not this session's now closes a sealed session, instead of being dropped as if it were plain (#292; npm and Rust)
 
@@ -323,18 +297,16 @@
 - **What it was not.** Not a downgrade and nothing was processed: the dropped message was never opened, run or answered, and no unsealed message of any type is accepted on a sealed session (only the keepalive, and the key exchange before the key exists). Pinned by `test/sealed-tamper-classification.test.mjs`.
 - **Now.** A message of type `EncryptedFrame` that is not a frame of this session (another session id or channel) ends the connection exactly as a frame that does not open does: JS client (`onError`, then `onClose`), JS host (`onRefused` reason `seal-failed`) and the Rust `SealGate` (client and `wsh-server`). A plain message of any other type is still dropped and counted, the session carries on (an injected plain message is still no way to close a session, and none is ever acted on). Sealed bridges (`reverseConnect({ sealed: true })`) are unchanged: a frame of another bridge is dropped there, because several bridges share one connection.
 - **Not changed.** A relay can still drop frames or cut the connection (a denial of service the README states); a dropped frame is noticed by the next one.
-- Tests: `test/sealed-tamper-classification.test.mjs` (the last byte toward the host and toward the client, nothing processed, plain Open/Shutdown/Error injected and not heard, a dropped frame closes at the next, a bit flipped at every kind of offset never runs an unsent command), and `an_encrypted_frame_that_is_not_this_sessions_ends_the_session` in `crates/wsh-client/src/seal_gate.rs`. No wire or default change; the receiver rule is now specified (`spec/wsh-v1.yaml` `EncryptedFrame`, `spec/duplex-binding.md`) and enforced. A tampered type field or an undecodable frame is still dropped and only noticed at the next frame (strict counter).
 
-## 0.62.1 / Rust `rust-v0.26.1`
+## 0.62.1 / Rust `rust-v0.26.1` (2026-11-27)
 
 ### A connection closed while a gateway call is being sent no longer leaves an unhandled rejection (#308; npm)
 
 - **What was wrong.** `openEndpoint`, `openTcp`, `openUnix`, `openUdp`, `listenTcp` and `listenUnix` created the promise that settles when the host answers before they awaited the send of the request. If the transport closed while that send was still in flight, or the caller's signal fired, or the timeout ran, the promise was rejected before anything was waiting on it: an unhandled `GatewayError: transport closed` that ends a Node process with status 1. It was there since the gateway's first release of these calls and showed up under load, when a link was closed while a dial was still opening.
 - **Now.** The rejection reaches the caller of the call, as before (with the close, abort or timeout error, or the send's own error if the send failed); nothing is raised that nobody can see. The other fire-and-forget promises on the gateway close paths (channel close and credit sends, the pipe's tail, the QMux write queue) were checked and already handle their errors.
-- **Test guard.** `npm test` runs every test file with `--unhandled-rejections=strict`, so an unhandled rejection anywhere in a file fails it. New test: `test/gateway-close-unhandled.test.mjs` (each call, closed, signalled and timed out while its request is held).
 - No wire, spec or default change.
 
-## 0.62.0 / Rust `rust-v0.26.0`
+## 0.62.0 / Rust `rust-v0.26.0` (2026-11-27)
 
 ### The answering side of a gateway connection is watched, losslessly: `gateway-lossless-close` and the close reason `released` (#286, #283; npm and Rust)
 
@@ -342,14 +314,13 @@ The owner's decision of 2026-11-26 on #286: build it, negotiated. This is option
 
 - **What was wrong.** The watch of 0.59.0 (#282) covers the side that CONNECTED and reads (the program behind a `-L`, the caller of a host's reverse listener) but not the side that ANSWERS (an origin the host dialled, the local service of a reverse forward). The second `GatewayClose` `discarded` makes the receiver drop what it has received and not yet read, and an answering server that sent its whole answer, half-closed and closed completely (HTTP/1.0, `Connection: close`) looks exactly like one that half-closed and was killed, so watching it would have cut the tail of the answer. One that really died held its connection until the other end closed, the idle bound or the session's end.
 - **The close.** `GatewayClose` with the reason **`released`**: "I will read nothing more and send nothing more; deliver what you already sent, in order, then finish". Sent as the second close of a connection whose first close was already sent, or as the first close. The receiver keeps what it has received and delivers it in order (the control stream is ordered, so all of it has arrived), fails its own writes, sends nothing back, and finishes once its application has taken the last of it; an application that never reads falls to the idle bound, as any half-closed connection does. It drops nothing, which is what `discarded` does.
-- **Changed after review.** (1) After a `released`, a byte the receiving side's socket sends (a request body still uploading after the answer was complete) is dropped on its own and no longer destroys a socket whose tail is still being written (Node forwards and host). (2) Behind a relay the negotiation is two-sided: the host lists `gateway-lossless-close-ack` in `ReverseAccept.features` only when the operator's statement reached it, and the operator relies on the feature only with that answer; a relay that drops the statement leaves both sides on the earlier behaviour (a relay that adds one makes the host believe it; the operator then ignores `released`, nothing is lost). (3) A second `released` after a first-close `discarded` stays a discard (Node), and ends a Rust client's exchange at once. (4) A half-closed answering socket on another machine gets a longer TCP keep-alive (`halfCloseProbeRemoteMs`, `[gateway] half_close_probe_remote_secs`, default 30 s) so a short network partition does not release a live origin. (5) The Rust watch's descriptor: the wait no longer duplicates the descriptor a second time, the cost of one per watched connection is documented, and a watch that cannot be had is logged once. (6) `--no-lossless-close` on the Rust CLI reverse host (also written by `agent install`). (7) The converted tests now prove both halves in one connection (every byte, and release).
+- **Also changed.** (1) After a `released`, a byte the receiving side's socket sends (a request body still uploading after the answer was complete) is dropped on its own and no longer destroys a socket whose tail is still being written (Node forwards and host). (2) Behind a relay the negotiation is two-sided: the host lists `gateway-lossless-close-ack` in `ReverseAccept.features` only when the operator's statement reached it, and the operator relies on the feature only with that answer; a relay that drops the statement leaves both sides on the earlier behaviour (a relay that adds one makes the host believe it; the operator then ignores `released`, nothing is lost). (3) A second `released` after a first-close `discarded` stays a discard (Node), and ends a Rust client's exchange at once. (4) A half-closed answering socket on another machine gets a longer TCP keep-alive (`halfCloseProbeRemoteMs`, `[gateway] half_close_probe_remote_secs`, default 30 s) so a short network partition does not release a live origin. (5) The Rust watch's descriptor: the wait no longer duplicates the descriptor a second time, the cost of one per watched connection is documented, and a watch that cannot be had is logged once. (6) `--no-lossless-close` on the Rust CLI reverse host (also written by `agent install`). (7) The converted tests now prove both halves in one connection (every byte, and release).
 - **Negotiated by the feature `gateway-lossless-close`**, stated by a client in `Hello.features`, by a host in `ServerHello.features`, and behind a relay by the host in `ReverseAccept.features` and the operator in `ReverseConnect.features` (only when the relay lists `relay-gateway` and the host's record lists `gateway`; the JS relay passes just that string to such a host, the Rust relay already passed `ReverseConnect.features` on). Nothing is sent to a peer that did not state it, so nothing unknown reaches a Rust `deny_unknown_fields` decoder. With either end lacking it: exactly the earlier behaviour.
 - **What it enables.** With both ends stating it, the answering side is watched once it has half-closed (a zero-length write probe in Node, write-closed readiness in Rust, TCP keep-alive while half-closed: the detection and the per-kind speed of #282, a TCP peer that exited with nothing unread after about a minute): a vanished origin or service releases the connection and frees its slot within the probe bound (unix) instead of the idle bound, and a server that closed completely after its whole answer loses no byte, however slowly the other end reads. Node host (`createWshServer`, `createMemoryHost`, the reverse hosts), the Node client's reverse forwards (`forwardUnix({ reverse: true })`), `wsh-server`, the Rust CLI's reverse host and its `-R` (`GatewayStream::pump_answering`). **A connection of an injected network (`gateway.network`, 0.61.0) is never probed (no kernel to ask): unchanged, it ends when the network closes the stream.**
 - **Options.** Default on when negotiated, in the style of `halfCloseProbeMs` / `half_close_probe_secs`: `gateway: { halfCloseProbeAnswers: false }` (Node host, also the reverse hosts' and memory host's gateway), `forwardUnix({ reverse: true, halfCloseProbeAnswers: false })`, `[gateway] half_close_probe_answers = false` on `wsh-server`, `--no-half-close-probe-answers` on the `wsh` CLI (its reverse host and `-R`; `agent install` writes it into the unit). `halfCloseProbeMs: 0` / `half_close_probe_secs = 0` still turn every probe off. A side that does not want to state the feature: `gateway: { losslessClose: false }`, `connect(url, { gatewayLosslessClose: false })`, `[gateway] lossless_close = false`, `ConnectConfig.lossless_close` (these also simulate an older peer in the tests).
 - **Defaults changed.** An answering socket that is half-closed and then goes away is now noticed and its connection released, where it used to be held until the idle bound (when both ends are this version; against an older end nothing changes). Nothing else.
 - **Wire.** One feature string (`gateway-lossless-close`) and one reason text (`released`) on the existing `GatewayClose`; `ReverseConnect.features` now also carries the string, only to a host whose record lists `gateway`. A released peer sees `released` never (it is not sent to it); if one ever did, it is a half-close as a first close and ignored as a second. `spec/wsh-v1.yaml` (the `GatewayClose` text), `COMPATIBILITY.md` (a table of every old/new pairing), the README (half-close section, Security model, capability matrix).
 - **Not built.** Probing a connection of an injected network; a lossless close for UDP flows (a flow has no half-close); the Rust CLI as an operator (it has none); any use of `released` by a caller-side peer (a caller that vanished is `discarded`, which is right: nobody reads what is still sent to it). A TCP peer frozen rather than gone is not noticed, as in #282.
-- Tests (first, each rule broken once and its test failed): `test/gateway-lossless-close.test.mjs` (the channel: a second or first `released` close delivers the queue in order and answers nothing, a slow reader gets the whole tail, `discarded` still drops, not negotiated is an ordinary close, the idle bound; the host and client against real unix and TCP sockets: 3 MiB from an origin that closed completely arrives whole and the connection is then released by itself, a killed unix origin is released within the probe bound, a TCP origin reset with data unread is, each pairing with a side that did not state it or with the option off is unchanged, a reverse forward's local service watched, released and not watched), the two #283 tests of `test/half-close-probe.test.mjs` that pinned "origins are not watched" (now "watched, and every byte arrives"), `test/relay-gateway.test.mjs` (through the JS relay), `test/gateway-network.test.mjs` (an injected network is never probed), the `lossless` tests of `crates/wsh-core/src/gateway/session/tests.rs`, `crates/wsh-client/src/gateway/tests.rs` and `crates/wsh-server/src/config.rs`, and `test/rust/wsh-half-close-probe.test.mjs`, `wsh-reverse-forward-full-close.test.mjs`, `wsh-reverse-host-half-close.test.mjs` and `wsh-relay-gateway.test.mjs` (the Rust server, the Rust `-R`, the Rust reverse host behind both relays and the JS host behind the Rust relay). Mutations tried and failed their tests: a destroy instead of a release when a watched origin is gone (the tail of 3 MiB is lost), the watch armed without the negotiation, the option not honoured, the reverse forward's service released as a discard, the operator not stating the feature through the relay, the receiver not treating `released` as a release.
 
 ### The Rust CLI reverse host grants its gateway per operator (#296; Rust)
 
@@ -357,7 +328,6 @@ The owner's decision of 2026-11-26 on #286: build it, negotiated. This is option
 - **The syntax.** `--relay-gateway-allow FINGERPRINT=RULE` (repeatable; at least 8 hex digits of the operator's fingerprint, one `--allow-operator` can let in) is that operator's rule only and is added to what is unscoped. **A rule without `FINGERPRINT=` keeps meaning every allowed operator's: a command line that has none is unchanged.** `--relay-gateway-udp-for FINGERPRINT`, `--relay-gateway-dns-for FINGERPRINT` and `--relay-gateway-listen-for FINGERPRINT` (repeatable) scope the three switches the same way. An operator that no rule reaches (none scoped to it, none unscoped) gets no gateway: its requests are refused with `GatewayFail` code 4, "this reverse host has no gateway rule for this operator", and nothing is dialled. Each operator's own gateway is built from the rules and switches that reach its fingerprint (a scope is a prefix, so a longer scope adds to a shorter one). A scope that is not a fingerprint, that no `--allow-operator` covers, a rule with nothing after the `=`, and a switch no rule reaches are errors at start. `agent install` writes the new forms into the unit (the round-trip test reads them back). The host still states `relay-gateway` for every operator (the relay keeps the statement per peer connection).
 - **Wire.** Nothing: command-line flags and a refusal sentence in the existing `GatewayFail`. No default changes.
 - **Not built.** A config-file table (the CLI's relay-gateway policy has none); a per-operator `--relay-gateway-max-connections` (it bounds each operator's own gateway); the `gateway:tcp:HOST:PORT` capability notation (the destination rules of `--relay-gateway-allow` are used). With `--relay-gateway-trust-relay` a scope is matched against what the relay says, as `--allow-operator` is; `--require-operator-proof` makes it the proven fingerprint.
-- Tests: `reverse_gateway` unit tests (unscoped unchanged, scoped adds, another operator's rules not reachable, no rule gets nothing, scoped switches, prefix scopes), `common` unit tests (the syntax and every refusal), the `agent` unit-file round trip, and `test/rust/wsh-relay-gateway-per-operator.test.mjs` (the real `wsh` host behind the Rust relay with three operators: A reaches what its rules name and not B's, an unscoped rule is everyone's, a scoped switch is one operator's, the refusals at start). Each rule was broken once and its test failed: the scope ignored (everyone gets every scoped rule), and an operator with no rule getting a gateway anyway.
 
 ### A grant that expires ends the gateway connections it holds open; a Rust relay tells the operators of a peer that left (#297; npm and Rust)
 
@@ -367,9 +337,8 @@ The owner's decision of 2026-11-26 on #286: build it, negotiated. This is option
 - **Wire.** Nothing is added: no message, field or feature string. A released peer sees an ordinary half-close from the host and ignores the second close (its own bounds free the connection); a released JS client that gets the relay's `Shutdown` disconnects, a released Rust client logs it. `COMPATIBILITY.md` has the table.
 - **Defaults changed.** A host now cuts the gateway connections of a grant at its expiry; before, they outlived it. That is the behaviour the issue asked for (a grant with no `expires` is unaffected). The Rust relay now closes the operators of a gateway-carrying peer that leaves.
 - **Not built.** Cutting what is not a gateway connection (running commands, hosted sessions, file transfers: `connectionTtlMs` ends a whole connection); telling a client its listener is gone (there is no message for it: the listener stops accepting and the client learns when it next uses it); closing the operators of a peer that carried no gateway on the Rust relay.
-- Tests: `test/gateway-expiry.test.mjs` (server key option, `authorize()` grant with a reverse listener, one timer for twenty connections, a key with no expiry untouched, the memory host's endpoint, a reverse host's `accept()` grant behind a relay), `crates/wsh-core/src/gateway/session/tests.rs` (`expiry`), `test/rust/wsh-gateway-expiry.test.mjs` (the real `wsh-server`), `test/rust/wsh-relay-peer-left.test.mjs` and the `bridges` unit tests. Each rule was broken once and its test failed: a timer armed per connection, the second `discarded` close left out, the listeners not stopped, a connect that finishes behind the expiry left open, the `end_after` call not made, and the peer-left rule applied to every peer.
 
-## 0.61.0 / Rust `rust-v0.25.0`
+## 0.61.0 / Rust `rust-v0.25.0` (2026-11-26)
 
 ### A host that runs in a browser page can offer the gateway over a network its embedder supplies (#299; npm only)
 
@@ -377,14 +346,13 @@ The owner's decision of 2026-11-26 on #286: build it, negotiated. This is option
 - **One session, not two.** The Node gateway's session (`src/server/gateway.mjs`) moved to `src/server/gateway-session.mjs`, which imports nothing from Node (the SOCKS5 client, the unix-socket code and the machine's sockets are loaded by name, only when used); `gateway.mjs` re-exports it unchanged. A connection of an injected network is attached to it as a socket-shaped adapter over its web streams (`src/server/stream-socket.mjs`), so the pumping, credit, half-close, settle, connection caps, the per-client byte budget, the UDP buckets and the reverse-tunnel policy are the same code for both. The Node default (the machine's network) takes the path it always took.
 - **What the policy sees.** wsh applies it before the network is called and to the address that is dialled: the name must match `allow`; the network's `resolve` is asked once and **its answers (IP addresses only) are what is classified** and what `connectTcp` / `openUdp` receive (the name is never passed on: no second lookup); an IP literal is checked as given and not resolved; a name the network cannot resolve is refused (a network without `resolve`: "this network cannot resolve names"). The network may have address space of its own: wsh refuses every non-public address (loopback, private, link-local, ...) until the embedder names it in `allowPrivate` or an IP-literal `allow` entry (`"*"` does not), so there is no implicit allowance. UDP, DNS and listening need the embedder's switch (`udp`, `dns: true`, `reverse`) AND the network's method; either missing is a refusal with a sentence that says which. `allow` is required with a network. `socks`, `unix` and `tcp: false` cannot be combined with one. When wsh is done with a connection (the caller closed it or went away, the host closed, a connect timed out) the network's streams are closed or aborted and the `signal` it was given is aborted.
 - **Wire.** Nothing: no message, field or feature string. A released peer sees a host that states `gateway` and `gateway-credit` (and `gateway-endpoints` with endpoints) and answers the existing messages; see `COMPATIBILITY.md`.
-- **Defaults changed: none.** The Node server's gateway is as it was (its tests are untouched and pass). On an injected network `udp`, `dns` and `reverse` are off until given (on the machine's network UDP and DNS stay on with the gateway). **One addition on the machine's gateway:** `gateway: { udp: false }` used to throw ("must be an options object") and now turns UDP off (refused with "UDP is not enabled on this gateway"; `gateway-datagram` is not stated), and `gateway: { dns: false }`, which was ignored, now turns `ResolveDns` off. A value that used to throw, or to do nothing, now turns the thing off. A reverse host that did not turn UDP on no longer states `gateway-datagram`.
-- **Hardened after review.** A request to the injected network is bounded by `connectTimeoutMs` (lookup, connect, `listenTcp`, and the listener handle's `close()`), so a network that never settles cannot hold the client's serial message loop or a listener slot; a connection or a listener that arrives after that is released; a session that ends (even with messages still queued) aborts what the network is still working on; one overall deadline covers the lookup and all candidates; at most 64 addresses are taken from one answer (dialled, or reported in a `DnsResult`), and only plain IP literals count (no zone id, trailing dot or space); what a network reports about an inbound peer is an IP literal and a port or nothing, and a reported listen port outside 1-65535 fails the listen; a connection delivered after `ListenClose` is released, never announced; a stream the network errors is noticed while waiting to be accepted; the bytes handed to a network's writable are a copy (measured: 12 MiB in 64 KiB slices cost about 1 ms); a malformed duplex is cancelled and aborted as far as it goes. UDP over real datagrams works over an injected network (it was documented as not built): a sink that does not keep up drops datagrams, counted, never queued without bound. `gateway` is stated when the network can serve any of TCP, UDP, DNS or listening (a released client checks it for all four) and `gateway-datagram` only when it has `openUdp` with UDP on. A gateway option that is a typo, or a wrongly typed `dns`/`udp`/`reverse`, is a `TypeError` on every host that takes a network. `@johnhenry/wsh/gateway`'s `normalizeGateway` refuses a configuration with no network where there is no Node, with a sentence. The literal dynamic imports of the unix-socket and SOCKS5 code are back in the Node entry (`server/gateway.mjs`, handed to the session), so a bundled Node server still has them while the browser entries do not.
+- **Defaults changed: none.** The Node server's gateway is as it was. On an injected network `udp`, `dns` and `reverse` are off until given (on the machine's network UDP and DNS stay on with the gateway). **One addition on the machine's gateway:** `gateway: { udp: false }` used to throw ("must be an options object") and now turns UDP off (refused with "UDP is not enabled on this gateway"; `gateway-datagram` is not stated), and `gateway: { dns: false }`, which was ignored, now turns `ResolveDns` off. A value that used to throw, or to do nothing, now turns the thing off. A reverse host that did not turn UDP on no longer states `gateway-datagram`.
+- **Hardened.** A request to the injected network is bounded by `connectTimeoutMs` (lookup, connect, `listenTcp`, and the listener handle's `close()`), so a network that never settles cannot hold the client's serial message loop or a listener slot; a connection or a listener that arrives after that is released; a session that ends (even with messages still queued) aborts what the network is still working on; one overall deadline covers the lookup and all candidates; at most 64 addresses are taken from one answer (dialled, or reported in a `DnsResult`), and only plain IP literals count (no zone id, trailing dot or space); what a network reports about an inbound peer is an IP literal and a port or nothing, and a reported listen port outside 1-65535 fails the listen; a connection delivered after `ListenClose` is released, never announced; a stream the network errors is noticed while waiting to be accepted; the bytes handed to a network's writable are a copy (measured: 12 MiB in 64 KiB slices cost about 1 ms); a malformed duplex is cancelled and aborted as far as it goes. UDP over real datagrams works over an injected network (it was documented as not built): a sink that does not keep up drops datagrams, counted, never queued without bound. `gateway` is stated when the network can serve any of TCP, UDP, DNS or listening (a released client checks it for all four) and `gateway-datagram` only when it has `openUdp` with UDP on. A gateway option that is a typo, or a wrongly typed `dns`/`udp`/`reverse`, is a `TypeError` on every host that takes a network. `@johnhenry/wsh/gateway`'s `normalizeGateway` refuses a configuration with no network where there is no Node, with a sentence. The literal dynamic imports of the unix-socket and SOCKS5 code are back in the Node entry (`server/gateway.mjs`, handed to the session), so a bundled Node server still has them while the browser entries do not.
 - **Loaded on demand, so a host without a gateway does not pay for it.** `createMemoryHost` and the browser-safe `createReverseHost` fetch the gateway session (with the address guard, the UDP and reverse-tunnel policies and the stream adapter, about 13 kB gzipped) by a dynamic `import()` only when given a `gateway`; a bundler splits it into a chunk of its own. The shape of the option (a `network` with a method, an `allow` array, no `socks`/`unix`/`tcp`, and for a reverse host the trust choice) is checked at creation and throws at once; the values are validated when the module has loaded and fail loudly: the new `host.ready` rejects, `accept()` and each connection are refused with the reason (the in-memory socket is closed) and `onLog` is told; a reverse host's `start()` rejects before it dials. `createConnectionFactory({ gateway, createGatewaySession })` with `@johnhenry/wsh/gateway` stays the static route. To make this possible the feature lists and the endpoint-name checks moved out of `gateway-core.mjs` into `gateway-features.mjs` (unchanged, re-exported).
 - **Bundle size.** The entry sizes are now the eager part (the entry chunk and the chunks it imports statically); `scripts/bundle-size.mjs` bundles with code splitting and prints the lazy chunk beside it. Eager gzip against `0.60.0` (KiB as the script prints): `./memory` 75.4 to 77.0, `./reverse` 71.3 to 73.0, `./testing` 78.8 to 80.5, `./page` 108.7 to 110.5 (about 1.7 kB for the shape check, the feature module and the gateway message builders that the lazy chunk shares with the entry); lazy chunk 13.0 (14.6 for `./reverse`); `./gateway` is 17.8 whole. The budget was rewritten with `--update`.
 - **Not built.** A Node-side adapter that exposes the machine's own network as a `network` object (the machine's stays the built-in default); unix sockets over a network; probing a connection of an injected network for a half-closed peer that vanished (the network closes the stream). **wsh cannot vouch for what an injected network reaches**: the policy classifies the answers of `resolve` and refuses what it must, it cannot check that they are true (README, Security model).
-- Tests: `test/gateway-network.test.mjs` (a fake network behind `createMemoryHost`, directly and through a pipe relay; byte-exact exchange with half-close both ways, 12 MiB under credit, a reader that reads nothing and a sink that takes nothing both hold the other side back, every policy refusal and that the network was not called, the network is asked once and given the address, DNS, UDP, listening, caps, cleanup when the caller goes away, capabilities, a Node server and a browser-safe reverse host over the same network) and `test/browser/gateway-network.spec.mjs` (the same in Chromium, bundled for the browser); the existing gateway tests are untouched. Each rule was broken once and its test failed: the dial using the name instead of the address, the policy treating the network's private range as public, UDP and DNS on without the switch, the signal not aborted on teardown, and the adapter ignoring pause (credit).
 
-## 0.60.0 / Rust `rust-v0.24.0`
+## 0.60.0 / Rust `rust-v0.24.0` (2026-11-26)
 
 ### An operator behind a relay can use a reverse host's gateway, when the host's owner turned it on: `relay-gateway` (#289, #285; npm and Rust)
 
@@ -403,9 +371,8 @@ The owner's decision of 2026-11-26 on #286: build it, negotiated. This is option
 - **Breaking: nothing.** (Details that are not: the gateway code of `wsh-server` moved to `wsh-core` (`wsh_core::gateway`), unchanged, so the CLI's reverse host serves the very same one; `crates/wsh-cli`'s own gateway handlers from #287 (`reverse_gateway.rs`) are gone, replaced by it, and what they did, without a policy and unreachable, is now policy-bound and reachable only as above; `RelayHub` gained `carryGateway` and the Rust config `[relay] carry_gateway`, both default on, which only matters to a host that states the feature.)
 - **Not built.** `OpenUnix`, `OpenEndpoint`, `ListenUnix` through a relay; a Rust operator (`wsh reverse-connect` forwarding, a `wsh-client` `open_tcp` over a bridge); a per-operator grant on the Rust CLI host (#296); ending open gateway connections when a grant expires or a Rust relay's peer leaves (#297); `OpenUdp` over datagrams through a relay (UDP rides the reliable stream there); the relay itself limiting what it carries per operator.
 - Also noticed, not changed here: a grant's `expires` is checked at each request, so a gateway connection already open when it passes is not cut; a Rust relay that loses its peer leaves the peer's operators connected (their gateway connections wait for their own bounds); the `gateway` capability in a peer's registered record means "may offer a gateway", not that one is on (the features of the accept say that); `wsh-core`'s address-class unit test reads `spec/address-class.vectors.json` from outside the crate (`include_str!`), which a crate-only package would not contain.
-- Tests: `test/relay-gateway.test.mjs` (JS relay and JS host: off by default, the features, TCP / DNS / UDP / listen end to end, grants, policy, switches, bounds, several operators, an operator that sends only where it is carried, a relay that carries only what its host stated, credit and a slow reader, half-close both ways and a large answer, sealed), `test/rust/wsh-reverse-host-half-close.test.mjs` (the pin test of #287, now asserting both halves: absent without the flag, present with it, behind both relays), `test/rust/wsh-relay-gateway.test.mjs` (the JS host behind the Rust relay, sealed bridges both ways, relays that do not carry it, flags refused at start), and the unit tests of `bridges`, `reverse_gateway` and `common`.
 
-## 0.59.1 / Rust `rust-v0.23.1`
+## 0.59.1 / Rust `rust-v0.23.1` (2026-11-26)
 
 ### A caller that half-closed first gets the whole answer even when the service closed completely at once; the CLI's reverse host holds a gateway connection by the half-close rule (#285; npm and Rust)
 
@@ -425,7 +392,7 @@ The owner's decision of 2026-11-26 on #286: build it, negotiated. This is option
 - **`examples/README.md`** says Node >= 26, matching `engines`.
 - **`spec/wsh-and-browsermesh.md`** is refreshed from wsh 0.52.0 to 0.59.0 and the browsermesh versions on npm today (objects 0.1.5, mcp 0.2.4, transport 0.12.3, netway 0.4.0, apps 0.28.0), with rows for egress 0.3.2 (uses `@johnhenry/wsh/address-guard`), ingress 0.6.0 and meshctl 0.1.0, read from the published packages and their READMEs, not run.
 
-## 0.59.0 / Rust `rust-v0.23.0`
+## 0.59.0 / Rust `rust-v0.23.0` (2026-11-26)
 
 ### A local peer that half-closed and then went away is noticed by itself (#282; npm and Rust)
 
@@ -439,7 +406,7 @@ The owner's decision of 2026-11-26 on #286: build it, negotiated. This is option
 - Also noticed, not changed here: a reverse forward whose local service sends a large answer and closes completely at once, while the caller had already half-closed, loses the tail of the answer to the client's own teardown of that connection (older than this change; `PROBE=0` shows the same).
 - Tests: `test/half-close-probe.test.mjs` (child processes through a unix forward, a TCP forward, a named endpoint and a host's reverse listener, SIGKILLed by pid with the far side silent; a live half-closed peer that keeps reading is not cut; an origin or a service that finished and closed is not discarded; no timer remains), `test/rust/wsh-half-close-probe.test.mjs` (the Rust `wsh -L` and `wsh-server`), the Rust `wsh-core` `peer_watch`, `wsh-client` `gateway` and `wsh-server` `gateway::session` tests.
 
-## 0.58.1 / Rust `rust-v0.22.1`
+## 0.58.1 / Rust `rust-v0.22.1` (2026-11-26)
 
 ### A side that already half-closed and then loses its reader tells the peer (#279; npm and Rust)
 
@@ -450,7 +417,7 @@ The owner's decision of 2026-11-26 on #286: build it, negotiated. This is option
 - **Behaviour change in the details.** The second discard drops data received and not yet read (as a reset does), also on an endpoint that never reads, which used to keep a connection open that had nothing more to say. The CLI's reverse host (`wsh` acting as a host) still ends a connection at the first `GatewayClose` (it has no half-close); the second one finds nothing and is ignored. Also noticed, not changed here.
 - Tests: `test/gateway-half-close-abort.test.mjs` (the channel; endpoints on a memory host and a Node server; TCP origins; a local program killed after its half-close through `forwardEndpoint` / `forwardUnix`; a reverse forward; `test/gateway-half-close-abort-child.mjs` is the local program), the Rust `wsh-client` `gateway` tests and `wsh-server` `gateway::session` tests.
 
-## 0.58.0
+## 0.58.0 (2026-11-26)
 
 ### The half-close idle bound on every host, and backpressure through a sealed session pinned by a test (#275; npm, JS only)
 
@@ -461,7 +428,7 @@ The owner's decision of 2026-11-26 on #286: build it, negotiated. This is option
 - No wire change, no default changed, nothing negotiated; `wsh-server` is unchanged (it keeps its single `half_close_idle_secs`, no per-endpoint form).
 - Tests: `test/gateway-half-close-option.test.mjs`, `test/gateway-sealed-backpressure.test.mjs`.
 
-## 0.57.0 / Rust `rust-v0.22.0`
+## 0.57.0 / Rust `rust-v0.22.0` (2026-11-26)
 
 ### A half-closed gateway connection stays open: what the far side sends after a half-close is no longer lost (#271; npm and Rust)
 
@@ -474,7 +441,7 @@ The owner's decision of 2026-11-26 on #286: build it, negotiated. This is option
 - **What an older peer does.** Nothing changes on the wire beyond that reason text. A new client against an older host still loses what the origin sends later than a second after the half-close (the older host's timer; the new client ends cleanly when the host's `GatewayClose` arrives). A new host with an older client keeps the origin open for as long as the rule allows (the older JS client's own five-second timer may end its side first; the older Rust client stops reading local input 200 ms after the host's close).
 - Tests: `test/gateway-half-close.test.mjs` (the channel on a mocked clock; the host against TCP and unix origins: an answer 6 s and 2.5 s late, 20 MiB with a late reader, both sides closing, the origin closing first, idle, trickling; an older host and an older client at the message level), `test/forward-half-close.test.mjs` (`forwardUnix` unix and TCP, `forwardEndpoint`, reverse forward, `listenTcp`), the Rust `gateway::session` and `wsh-client` `gateway` tests.
 
-## 0.56.1 / Rust `rust-v0.21.3`
+## 0.56.1 / Rust `rust-v0.21.3` (2026-11-26)
 
 ### A local forward and a host's unix listener remove only the socket they made (#267; npm, Node) and a flaky Rust test (#268)
 
@@ -484,7 +451,7 @@ The owner's decision of 2026-11-26 on #286: build it, negotiated. This is option
 - **Nothing changes on the wire.** No message, field or feature string.
 - Tests: `test/unix-listen.test.mjs` (the helper: foreign file and live socket survive, own files all gone, long paths, mode, 40 at once), additions to `test/forward-endpoint.test.mjs` and `test/gateway-unix.test.mjs`, and the Rust `unix_sockets` tests.
 
-## 0.56.0
+## 0.56.0 (2026-11-26)
 
 ### `client.forwardEndpoint()`: forward a local unix socket or TCP port to a named endpoint of the host (#264; npm, Node only)
 
@@ -494,7 +461,7 @@ The owner's decision of 2026-11-26 on #286: build it, negotiated. This is option
 - **Nothing changes on the wire.** No message, field or feature string; the Rust `wsh-server` and `wsh-cli` are unchanged. A released peer sees ordinary `OpenEndpoint` messages.
 - Tests: `test/forward-endpoint.test.mjs` (a real in-process memory host and client: bytes both ways, 20 MiB and 12 MiB transfers, a stalled reader each way, half-close each way, a missing, refused and once-refused endpoint, 48 concurrent connections, the connection bound, `close()` during traffic, a client that closes first, existing, stale and live socket paths, the file mode, a TCP local side) and `test/types/memory.ts`.
 
-## Rust `rust-v0.21.2`
+## Rust `rust-v0.21.2` (2026-11-25)
 
 ### The Rust `wsh-server` gateway accepts only the destination addresses the Node gateway accepts (a tightening; Rust, #260)
 
@@ -503,7 +470,7 @@ The owner's decision of 2026-11-26 on #286: build it, negotiated. This is option
 - **Operator rules behave as before.** An address-range or literal-address rule (`"192.0.2.0/24"`, `"10.1.0.0/16:5432"`, `"127.0.0.1:8080"`) permits whatever class that address has, a host name rule or `"*"` never reaches a non-public address, and a literal rule is matched only when a client asks for that address (a rule naming `127.0.0.1` does not reach `2002:7f00:1::`). To keep a destination in one of the classes above working, list its range. For the classes the Node host's `allowPrivate` never opens (`metadata`, `unspecified`, `multicast`, `reserved`, `documentation`, `benchmarking`, `teredo`) this is the same as the Node host: only an explicit address or range rule permits them; the Rust server has no `allowPrivate` switch, so private space also needs a rule that names it, as before.
 - **Shared vectors.** `spec/address-class.vectors.json` lists addresses with their class and whether they are public (every class in IPv4 and IPv6, every wrapped form, the first and last address of each range and the addresses just outside). `test/address-guard-export.test.mjs` and `crates/wsh-server/src/gateway/address_class.rs` both run it, and `test/rust/wsh-rust-server-address-classes.test.mjs` drives a real `wsh-server` gateway. Nothing changes on the wire or for the Node package.
 
-## 0.55.0
+## 0.55.0 (2026-11-25)
 
 ### The gateway's destination-address guard is a public entry point: `@johnhenry/wsh/address-guard` (a minor: a new export; Node)
 
@@ -513,7 +480,7 @@ The owner's decision of 2026-11-26 on #286: build it, negotiated. This is option
 - **Nothing changes on the wire.** No message, field or feature string. The Rust `wsh-server` is unchanged by this release (its address rule differs in a few classes; see the pull request).
 - Tests: `test/address-guard-export.test.mjs` (a table of every class in IPv4 and IPv6 including the embedded forms, the policy, a resolver that answers a public address and then a private one, a name with mixed answers, the checked TCP and UDP dials, the dropped stranger's reply, and a real gateway) and `test/types/address-guard.ts`.
 
-## 0.54.2 / Rust `rust-v0.21.1`
+## 0.54.2 / Rust `rust-v0.21.1` (2026-11-25)
 
 ### The refusal at a deadline can no longer keep the connection open (#256; JS hosts and the Rust `wsh-server`)
 
@@ -523,7 +490,7 @@ The owner's decision of 2026-11-26 on #286: build it, negotiated. This is option
 - **Checked, not the same defect:** the pipe relay closes both halves of a pipe with synchronous `close()` calls inside `try`, one after the other, and sends with a synchronous `send()`: a blocked or failing half cannot hold back the close of the other.
 - Tests: `test/final-message-close.test.mjs` (mocked clock; a QMux peer with no credit, a message transport whose write never settles, each refusal, and a peer that reads) and `test/rust/wsh-final-message-close.test.mjs` (the Rust server against a peer that grants no credit, and a peer that reads).
 
-## 0.54.1
+## 0.54.1 (2026-11-25)
 
 ### Fix for 0.54.0: the login deadline no longer runs while a page host waits for its operator (#253; JS only, a patch)
 
@@ -539,7 +506,7 @@ The owner's decision of 2026-11-26 on #286: build it, negotiated. This is option
 - **One port helper.** `wsh-server` binds the port it is given twice (TCP for the WebSocket listener, UDP for WebTransport), and a port that was only checked for TCP could be held for UDP by another socket on the machine. `test/helpers/free-port.mjs` (TCP and UDP) is now the only port helper under `test/rust/`: the 17 TCP-only copies, the login-deadline test's own TCP-and-UDP check, a counter that started at 19400 in `wsh-rust-server.test.mjs` and a random number in `wsh-rust-server-identity.test.mjs` are gone. A small window remains between the check and the server's own bind (the time it takes to start a process). `wsh-server` cannot be told to take any free port and report it: `--port 0` would give TCP and UDP each a number of its own, and the start-up log prints the number it was given, so the tests do not use port 0 for the server.
 - **No fixed waits before a "nothing happened" check in the sealing tests.** `wsh-session-seal-server`, `wsh-session-seal` and `wsh-sealed-bridge` slept for 300 to 1500 ms and then checked that something had not happened. Each now waits for the event that shows it was handled: the server's or host's log line, the client's `onDrop` callback, a close, or a message sent after the injected one (it is answered only after the injected one was read). Each was broken once in the product code to see its test fail. The ones that still wait on a time (a request on a bridge that is closed, or that must be sealed and is not) have no log line or answer to wait for and keep the request's own 1.5 to 2 s timeout.
 
-## 0.54.0 / Rust `rust-v0.21.0`
+## 0.54.0 / Rust `rust-v0.21.0` (2026-11-25)
 
 ### Tests: no colliding temp folders in the `wsh-server` config tests, and a port the server can bind in the sealing tests (#248; tests only, nothing shipped changes)
 
@@ -557,7 +524,7 @@ The owner's decision of 2026-11-26 on #286: build it, negotiated. This is option
 - Not done: this bounds one connection's time to log in, not how many connections a peer holds open at once.
 - Tests: `test/login-deadline.test.mjs` (a mocked clock, no real wait; one real-socket test waits for a close event), `test/rust/wsh-login-deadline.test.mjs` (the Rust server against a JS socket, waiting for the close event), config tests in `crates/wsh-server/src/config.rs`.
 
-## 0.53.0 / Rust `rust-v0.20.0`
+## 0.53.0 / Rust `rust-v0.20.0` (2026-11-24)
 
 ### Docs: how wsh and browsermesh fit together (`spec/wsh-and-browsermesh.md`)
 
@@ -589,7 +556,7 @@ The owner's decision of 2026-11-26 on #286: build it, negotiated. This is option
 - **A limit closes the partner with its reason.** Idle, lifetime, byte limit, message size, text frame, slow receiver and shutdown already closed both halves with the same code and text; an oversize message on `listen()` (caught by the WebSocket server first) told the partner `peer closed`, which read as the other person leaving. It now closes the partner with 1009 `message too large`. `peer closed` now means only that the partner's socket closed (a partner that closes with 1009 of its own is still `peer closed`). The texts are a stable list: `PIPE_CLOSE_REASONS` (exported, typed, tabulated in the README); close codes unchanged.
 - **Compatibility.** Nothing new on the wire; every option is optional. A released client or host (JS 0.45.0 and later, Rust `rust-v0.16.0`) sees ordinary close frames, with a more accurate reason in the one case above. A relay without these options keeps its behaviour exactly.
 
-## 0.52.0 / Rust `rust-v0.19.0`
+## 0.52.0 / Rust `rust-v0.19.0` (2026-11-24)
 
 ### Rust client reads every GatewayFail code (Rust)
 
@@ -649,7 +616,7 @@ The Rust client of the `wsh-objects` protocol (`wsh_client::objects`, `wsh objec
 
 `test/rust/wsh-mcp.test.mjs` "more than 200 messages held while reconnecting" failed once on CI with `11 !== 10`. The cause was in the test, not the bridge: its `initialize()` helper writes `notifications/initialized` and returns at once, and the test then closed the host. The bridge reads the client's input independently of its connection, so when it read that notification after noticing the loss, the notification was held, took one of the 200 places, and 11 requests (not 10) were refused. The bound counts every message held, requests and notifications alike; that is unchanged. The test now makes one request round trip before closing the host (an answered request proves every line written before it was already read and forwarded), and a second test pins the counting (one held notification, 199 requests held, 11 refused). No wire or product change; nothing changes for a user of `wsh mcp`.
 
-## 0.51.0 / Rust `rust-v0.18.0`
+## 0.51.0 / Rust `rust-v0.18.0` (2026-11-24)
 
 Three JS features of #219 (events through a handle, typed remotes, an MCP face for allow-listed object paths) and the Rust `wsh-objects` client, in one release. The Rust client is the values, events and handles part of the protocol: **callbacks are not built in the Rust client, and events through a handle are a JS feature of this release that the Rust client does not have** (it neither writes the `handle` parameter of `subscribe` nor uses `types`; it ignores the `handle-events` and `types` strings a host states). Nothing else in the Rust crates changed besides the workspace version.
 
@@ -692,7 +659,7 @@ Three JS features of #219 (events through a handle, typed remotes, an MCP face f
 - `wsh-core`: `CborSequenceDecoder::feed_values`, `encode_cbor` and `to_json` expose the rpc codec's CBOR values (a byte string stays a byte string); `WshClient::open_rpc_values` and `RpcChannel::send_values` / `recv_values` use them. `feed`, `open_rpc` and the existing channels behave as before (a byte string is still refused there).
 - Tests: unit tests of values, paths, error mapping, events, handles and escaping; `test/rust/wsh-objects.test.mjs` runs the real binary against a page host through a recording relay (allowed and refused paths, the always-refused names, a `get`-only key refused `call`, an event burst with drops, a handle used across calls and released, a host without `events` / `handles`).
 
-## 0.50.0
+## 0.50.0 (2026-11-24)
 
 npm only (since `rust-v0.17.1` the only change under `crates/` is the unit test of the capability vectors added in 0.49.0, no binary changes, no `rust-v` tag; the note below in `spec/wsh-v1.yaml` is a comment that generates no code change). **Wire: nothing new.**
 
@@ -715,7 +682,7 @@ A released JS peer (0.49.0 or 0.48.0) and a released Rust peer are ordinary peer
 - Bounded: messages are cut to `maxMessageBytes` (default 64 KiB) and a larger incoming one ends the link; what waits for `send`, or for a listener, is bounded by `maxBufferedBytes` (4 MiB); a `send` that throws ends the link.
 - Tested over an in-memory duplex with a hostile middle that reads, changes, drops and repeats messages: it reads nothing after login, an altered message delivers nothing altered and runs nothing, a repeated one does not run twice, a middle that answers as the host is refused by a client that named the key, and a plain client over the duplex is served nothing.
 
-## 0.49.0
+## 0.49.0 (2026-11-24)
 
 npm only (the Rust crates changed only in a unit test of the capability vectors; no binary changes, no `rust-v` tag). **Wire: nothing new.** No message, field or feature string was added; a 0.48.0 peer and a released Rust peer (`rust-v0.17.1`) interoperate unchanged. Everything below is exports, one specification with its vectors, and seams in the object and MCP layers (#220, the wsh side of making wsh and browsermesh a pair; wsh still has no dependency on browsermesh).
 
@@ -760,7 +727,7 @@ The README's "Family" section is now "wsh and browsermesh": the pair (wsh is the
 
 **A released peer:** nothing here is on the wire, so a 0.48.0 or earlier JS peer and a released Rust peer are unaffected. An adapter that uses `createDuplexPeer({ who, permit })`, an identity object in `attach`, or `serveMcpOverDuplex` needs 0.49.0 of this package: an older `createDuplexPeer` ignores `who` and `permit` (it would serve with no identity and no capability check), so an adapter must require `>=0.49.0` rather than rely on them being honoured.
 
-## 0.48.0
+## 0.48.0 (2026-11-24)
 
 npm only (no Rust crate changed since `rust-v0.17.1`). **Compatibility:** handles and callbacks need a 0.48.0 host AND client. A 0.47.0 client does not recognise a handle (it sees an unnamed value); a 0.47.0 host does not accept callbacks (it ignores the field and would run the call with `null` in place of the function),
 and a 0.48.0 client therefore refuses to send a function to a host that has not said it supports callbacks (a named error, `reason: 'unsupported'`; the host states `features` with its roots, additive and ignored by older clients). A pre-0.48 client against a 0.48.0 host that has opted in to handles gets an unnamed value for a handle.
@@ -791,7 +758,7 @@ instead of a named non-value, and `use(handle)` makes a reference that stands on
 - **Not built:** callbacks as arguments, events through a handle.
 - **Wire: nothing new beyond the `wsh-objects` channel:** a result `{ h, kind, type?, preview? }`, requests that start from `{ handle }` instead of `{ root }`, and the method `release`. **A released peer (0.47.0):** a 0.47.0 host never returns a handle; a 0.47.0 client against a host that does would not recognise `h` (it sees an unnamed value), so use this release on the client when a host opts in.
 
-## 0.47.0
+## 0.47.0 (2026-11-24)
 
 npm only (no Rust crate changed since `rust-v0.17.1`). New API: `@johnhenry/wsh/objects` events, and `objects:ROOT[:OP]` key capabilities. **A key line with an `objects:` capability is refused by older JS hosts (0.46.x and before) and by `wsh-server`** (unknown capability: the key does not log in): use this release on the host before adding one.
 
@@ -822,7 +789,7 @@ A key's capability list can now limit it to named roots and operations of a `wsh
 - **A released peer.** No wire change. A released JS host (0.46.x) does not know the grammar and refuses a key line with an `objects:` capability (unknown capability: the key does not log in), and so does `wsh-server`: it fails closed. Use this release on the host.
 - **Rust:** the Rust CLI's `wsh --sealed --via <relay> mcp` already reaches a page host's `mcp` channel; a test now says so (`test/rust/wsh-mcp-page-host.test.mjs`). No Rust change was needed. There is still no Rust `wsh-objects` client and no Rust host.
 
-## 0.46.1 / Rust `rust-v0.17.1`
+## 0.46.1 / Rust `rust-v0.17.1` (2026-11-24)
 
 ### Fixes only: no new option, feature string or wire message, and no default changed. A released peer needs nothing.
 
@@ -854,7 +821,7 @@ after the messages that arrived before it (`SerialQueue` gained `busy` and `idle
 `npm test` runs `scripts/run-tests.mjs`: the same `node --test` per file as before, with each file announced when it starts and ends, a per-test timeout (2 minutes) that fails the test by name, and a per-file limit (5 minutes) that kills the file and fails the run naming it.
 The CI and publish gates also run it under `timeout 1200`; the CodeQL and dependency-review jobs got `timeout-minutes`. (`npm test -- test/x.test.mjs` runs one file.)
 
-## 0.46.0 / Rust `rust-v0.17.0`
+## 0.46.0 / Rust `rust-v0.17.0` (2026-11-24)
 
 ### Breaking defaults (read these before upgrading; the entries below say who is affected and what to do)
 
@@ -1086,7 +1053,7 @@ The post-login loop of a WebTransport connection waited for the next length-pref
 
 `Cargo.lock` moves `rustls` from 0.23.41 to 0.23.46 (with `rustls-webpki` 0.103.17, `aws-lc-rs` 1.19.0 and `aws-lc-sys` 0.47.0 that it brings), the patched version of four open dependency alerts. No source or wire change; the Rust binaries of the next `rust-v` release carry it.
 
-## 0.45.0 / Rust `rust-v0.16.0`
+## 0.45.0 / Rust `rust-v0.16.0` (2026-11-23)
 
 ### Rust `wsh-server`: UDP flows as WebTransport datagrams, `gateway-datagram` (#124, #145, the last open item of the parity epic; Rust only)
 
@@ -1189,7 +1156,7 @@ types now have a name for it; the generated JS and Rust files and `spec/wsh-v1.m
   as `test/mcp-stdio.test.mjs` (no channel, `--channel`, refused login, pinned and unpinned host key, reconnect, give-up, the held bound, cancellation, signals,
   the size limit, `--via`), plus `wsh-server`; unit tests in `wsh-core` (`rpc_codec`, `announce_stream`), `wsh-client` (`rpc`) and `wsh-cli` (`mcp`).
 
-## 0.44.1
+## 0.44.1 (2026-11-23)
 
 ### The README states the gzipped size of each browser entry point, and CI fails when it is stale (#128, the part that was left; tooling and docs only)
 
@@ -1230,7 +1197,7 @@ that must be sealed is still dropped; nothing is sent differently, so no wire ch
 Regression test: a hostile hop that makes the order certain (it delivers the operator's first frame ahead of its ciphertext) fails on 20 of 20
 runs before the fix and passes 20 of 20 after.
 
-## 0.44.0 / Rust `rust-v0.15.0`
+## 0.44.0 / Rust `rust-v0.15.0` (2026-11-23)
 
 ### `wsh-mcp`: a stdio bridge so MCP clients can reach an MCP server behind a wsh host (#127, partial; JS only)
 
@@ -1331,7 +1298,7 @@ changes. **No wire change**: refusals use the answers each entry already has.
 - Not covered (README, Security model): what a granted capability can reach; connections, commands and streams already open when a key
   expires; operations on a session the key already owns; password logins; a key file is read at start.
 
-## 0.43.0 / Rust `rust-v0.14.0`
+## 0.43.0 / Rust `rust-v0.14.0` (2026-11-23)
 
 ### Execution targets: `Open.target`, target discovery, `wsh --target` (#121; JS and Rust change)
 
@@ -1426,7 +1393,7 @@ No wire change, no default changed, no behaviour change in the shipped code; the
   ignored (the option is `timeoutMs`), so those refusals waited the 10 s default. Fixed, and `test/test-hygiene.test.mjs` fails on the same mistake
   in any gateway open/listen call under `test/`.
 
-## 0.42.0 / Rust `rust-v0.13.0`
+## 0.42.0 / Rust `rust-v0.13.0` (2026-11-23)
 
 ### Rust `wsh-server`: seal a whole session end to end, `[server] seal_session` (#155 stage c, part 2; Rust change)
 
@@ -1489,7 +1456,7 @@ stage b's.
   feature, a pinned-key mismatch, `true` refused before any `Auth` is sent); each new rule was broken once and its test seen to fail.
   `test/session-seal.test.mjs` now opts the client out (`sealSession: false`) where it tests the host's refusal of a plain client.
 
-## 0.41.0 / Rust `rust-v0.12.0`
+## 0.41.0 / Rust `rust-v0.12.0` (2026-11-23)
 
 ### Shares carry each folder's root path: `ShareOffer.paths`, `fs.root`, `--share-hide-path` (#164) (npm change)
 
@@ -1564,7 +1531,7 @@ Rust workspace and tests only (no `src/` change, no wire change); lands in the n
 - Tests: `test/rust/wsh-sealed-bridge.test.mjs` (60 short-lived commands in a row, fails under load without the fix);
   `crates/wsh-cli/src/commands/forward.rs` (a thread making directories while another binds sockets).
 
-## 0.40.0 / Rust `rust-v0.11.0`
+## 0.40.0 / Rust `rust-v0.11.0` (2026-11-23)
 
 ### Operator-side shared folders: `wsh --share`, and `onShare` on the JS host (#159) (npm change)
 
@@ -1602,7 +1569,7 @@ landed in #158; this finishes the rest of #156.
   non-zero within seconds and removes its sockets; stdout and stderr of five commands over four failure paths, with and without
   `--verbose`, grepped for the id).
 
-## 0.39.0 / Rust `rust-v0.10.0`
+## 0.39.0 / Rust `rust-v0.10.0` (2026-11-23)
 
 ### Rust: the sealed bridge (#145, step 5)
 
@@ -1638,7 +1605,7 @@ Rust workspace and tests only (no `src/` change); negotiated by existing feature
 - **#156:** `wsh -N -L ...` now exits (non-zero, "the connection to the host was lost", sockets removed) when the host drops the connection
   (the WebSocket transport never told the dispatch loop the socket had closed); a pipe relay's rendezvous id is shortened in error lines.
 
-## 0.38.1
+## 0.38.1 (2026-11-23)
 
 ### JS: `operator-proof` is offered only to a peer that advertises it (npm change)
 
@@ -1664,7 +1631,7 @@ No product change; neither the npm package nor the Rust binaries change.
 - Every file under `test/rust/` imports `test/rust/helpers/guard.mjs`: its child processes are tracked and killed when the file ends, on exit or on a signal, and `npm run test:rust` passes `--test-timeout=180000`, so a hung test fails in seconds naming itself.
 - The CI `browser` and `rust` jobs have `timeout-minutes` (25 and 40).
 
-## Rust `rust-v0.9.0`
+## Rust `rust-v0.9.0` (2026-11-23)
 
 ### Rust: host identity, channel binding and operator proof (#145, part 3: steps 1-4)
 
@@ -1695,7 +1662,7 @@ strings (`host-key-nonce:`, `host-key:`, `host-key-sig:`, `channel-binding:host`
   operator now also needs the same `from_fingerprint`. **Not done: the sealed bridge (`e2e-sealed`) and signed `KeyExchange`
   halves**, so proof says who connected, not that later plain messages came from them.
 
-## Rust `rust-v0.8.0`
+## Rust `rust-v0.8.0` (2026-11-23)
 
 ### Rust: identity parity, part 1 (#145)
 
@@ -1780,7 +1747,7 @@ two behaviour changes marked below.**
   both ways, stalled reader, refusals). Browser suite: an in-page host's endpoint reached by the freshly built `wsh -L`
   (`WSH_CLI_BIN`); the 50 ms pause for #135 is removed.
 
-## 0.38.0
+## 0.38.0 (2026-11-23)
 
 ### npm package: TCP reverse tunnels and UDP over WebTransport datagrams (#98, #124)
 - **TCP reverse tunnels on the Node host (#98).** `ListenRequest { listener_id, port, bind_addr }` was answered with a
@@ -1826,7 +1793,7 @@ two behaviour changes marked below.**
   - **Bundle size:** `.` +5.0 kB minified / +1.4 kB gzip (client reverse and UDP API, datagram flow, transport hooks);
     `./host` +0.2 kB / +0.1 kB gzip; budgets in `scripts/bundle-budget.json` updated by exactly that.
 
-## 0.37.0 / Rust `rust-v0.7.0`
+## 0.37.0 / Rust `rust-v0.7.0` (2026-11-23)
 
 ### npm package: gateway forwarding (#120, #123, #98, #124)
 - **Security fix and behaviour change: the Node gateway checks the resolved address.** The `gateway` option of
@@ -2084,7 +2051,7 @@ lines of the `[gateway]` block above.
   login, the `sha256:` refusal. Unit tests cover the OpenOk race, the policy (every restricted range, IPv4-mapped and
   NAT64 spellings, rebinding shape), listener bind, password hashing and the config defaults.
 
-## 0.36.0
+## 0.36.0 (2026-11-23)
 
 - **A host that lives in a page, with the public API only (#131: #114, #115, #132, #133, #116, #128, #130).** An embedder
   ran `createMemoryHost().accept(new WebSocket(...))` in Chromium with the released Rust `wsh` CLI as operator. It worked
@@ -2138,7 +2105,7 @@ lines of the `[gateway]` block above.
 - **Tests:** `test/memory-host-backends.test.mjs` (injected pty / fs / host key; `dataStreams`; no `Buffer` global;
   the exported factory; a still-connecting socket), `test/browser-bundle.test.mjs`, and `test/browser/*.spec.mjs`.
 
-## 0.35.0
+## 0.35.0 (2026-11-18)
 
 - **`createMemoryHost({ rpc, sessions })`: typed RPC channels and detach/resume without Node.** Both used
   to be `null` in the memory host ("need Node"), so a browser frame could not host either.
@@ -2157,7 +2124,7 @@ lines of the `[gateway]` block above.
   resume replaying only the missed output and the exit; detach/resume; unknown, expired, bad-token, other-principal and
   ahead-of-session resumes refused; the ring bound and the `maxDetached` bound; option validation; exec-free).
 
-## 0.34.2 / Rust `rust-v0.6.0`
+## 0.34.2 / Rust `rust-v0.6.0` (2026-10-24)
 
 - **Rust `wsh-server` implements `McpCancel` and advertises `mcp-cancel` (#110).** A `McpCall` that carries a `call_id`
   now runs as its own task instead of inline in the message loop, so a slow tool no longer holds up the connection and a
@@ -2177,12 +2144,12 @@ lines of the `[gateway]` block above.
   reply; a concurrent call survives; unknown and finished ids; a call in flight does not block others; no-`call_id` and
   never-cancelling clients).
 
-## 0.34.1
+## 0.34.1 (2026-10-23)
 
 - **`WshMcpBridge.call(tool, args, { signal })` (#108).** Same contract as `client.callTool`: an already-aborted signal
   sends nothing; aborting rejects with an `AbortError` and, against a host advertising `mcp-cancel`, sends `McpCancel`.
 
-## 0.34.0
+## 0.34.0 (2026-10-23)
 
 - **`AbortSignal` for `upload`, `download` and `callTool` (#108).** `upload(blob, path, { signal })`,
   `download(path, { signal })` and `callTool(name, args, { timeout, signal })` (a number is still a timeout) reject with
@@ -2202,7 +2169,7 @@ lines of the `[gateway]` block above.
   so a caller that only holds the id from `listSessions()` can `write()` / `closeStdin()` / `close()` it.
   `listSessions()` entries now also carry `sessionId`.
 
-## 0.33.0 / Rust `rust-v0.5.0`
+## 0.33.0 / Rust `rust-v0.5.0` (2026-10-23)
 
 - **Exec on plain pipes with a stdin EOF, for the Rust `wsh-server` (#105).** The Rust server runs exec on a PTY, which
   echoes and rewrites input and cannot signal end of input, so `exec({ stdin })` and `closeStdin()` failed there. It now
@@ -2225,7 +2192,7 @@ lines of the `[gateway]` block above.
   EOF) and a Rust-suite block (`cat`, `wc -c`, empty and 8 MiB stdin, binary round trip, stdout/stderr apart, exit code,
   `sh -s`, explicit `closeStdin()`, PTY unchanged).
 
-## 0.32.0
+## 0.32.0 (2026-10-22)
 
 - **`WshClient.exec(url, cmd, { stdin })` and `WshSession.closeStdin()` (#104).** `stdin` is a string, `Uint8Array`,
   `ReadableStream` or (async) iterable; it is written in bounded chunks and stdin is then closed (EOF), so `cat`,
@@ -3032,7 +2999,7 @@ that root commit contains and from the issue it names.
   `EncryptedFrame` encryption (unchanged from before this release --
   see the spec's e2e section note).
 
-## 0.12.0
+## 0.12.0 (2026-08-27)
 
 - **Breaking: signed peer records for reverse-mode registration** (libp2p
   RFC 0002/0003 pattern) — closes an impersonation surface where a relay
@@ -3051,7 +3018,7 @@ that root commit contains and from the issue it names.
   non-wire `verified: boolean` field. New exports:
   `buildPeerRecordTranscript`, `signPeerRecord`, `verifyPeerRecord`.
 
-## 0.11.0
+## 0.11.0 (2026-08-27)
 
 - **Breaking: replaced the hand-rolled 5-byte WebSocket mux with QMux**
   (draft-ietf-quic-qmux-02) — QUIC-v1 frame encoding (STREAM,

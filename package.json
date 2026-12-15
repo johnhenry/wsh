@@ -1,7 +1,7 @@
 {
   "name": "@johnhenry/wsh",
-  "version": "0.67.1",
-  "description": "Web Shell \u2014 browser-native remote command execution over WebTransport and WebSocket with Ed25519 authentication",
+  "version": "0.67.2",
+  "description": "Web Shell \u2014 browser-native remote command execution, file transfer, TCP gateway and MCP tools over WebTransport and WebSocket with Ed25519 authentication",
   "type": "module",
   "main": "./src/index.mjs",
   "exports": {
@@ -170,7 +170,12 @@
     "cbor",
     "remote-shell",
     "ssh",
-    "pty"
+    "pty",
+    "mcp",
+    "relay",
+    "gateway",
+    "webmcp",
+    "e2e"
   ],
   "license": "MIT",
   "repository": {
