@@ -53,7 +53,7 @@ pub const REVERSE_STREAM_ID_BASE: u32 = 0x8000_0000;
 
 /// Default guest-local port a reverse connection targets when the external
 /// `wsh connect` request (or `/wisp-connect/<fp>` query string) doesn't
-/// specify one — matches `WSH_CONTROL_PORT` in `web/clawser-wisp-transport.mjs`.
+/// specify one — matches the browser client's `WSH_CONTROL_PORT`.
 pub const DEFAULT_REVERSE_PORT: u16 = 9083;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

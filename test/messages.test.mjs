@@ -1489,7 +1489,7 @@ describe('optional field coverage', () => {
     assert.equal(msg.error_message, undefined);
   });
 
-  // ── clawser #48: OpenOk.session_id/token, Attach.token optional ─────
+  // ── OpenOk.session_id/token, Attach.token optional ─────
 
   it('openOk.session_id/token present (pty/exec channels)', () => {
     const token = new Uint8Array(40).fill(5);
@@ -1504,7 +1504,7 @@ describe('optional field coverage', () => {
     assert.equal(msg.token, undefined);
   });
 
-  it('attach.token absent (ACL/ownership-only attach, clawser #48)', () => {
+  it('attach.token absent (ACL/ownership-only attach)', () => {
     const msg = attach({ sessionId: 's1' });
     assert.equal(msg.type, MSG.ATTACH);
     assert.equal(msg.token, undefined);

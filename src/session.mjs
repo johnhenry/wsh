@@ -60,16 +60,16 @@ export class WshSession {
   #capabilities = [];
 
   /**
-   * The server-assigned session_id this channel belongs to, from OPEN_OK
-   * (clawser #48). `undefined` for channel kinds with no Attach/Resume-able
+   * The server-assigned session_id this channel belongs to, from OPEN_OK.
+   * `undefined` for channel kinds with no Attach/Resume-able
    * session (e.g. file channels).
    * @type {string|undefined}
    */
   #sessionId;
 
   /**
-   * The session-scoped HMAC token minted by the server at Open time
-   * (clawser #48), also from OPEN_OK. Pass it to `WshClient.resumeSession`
+   * The session-scoped HMAC token minted by the server at Open time.
+   * Also from OPEN_OK. Pass it to `WshClient.resumeSession`
    * (or optionally `attachSession`) from a later connection to reclaim
    * this exact session. `undefined` alongside `#sessionId`.
    * @type {Uint8Array|undefined}
@@ -249,8 +249,8 @@ export class WshSession {
    * @param {object} [opts]
    * @param {'stream'|'virtual'} [opts.dataMode='stream']
    * @param {string[]} [opts.capabilities=[]]
-   * @param {string} [opts.sessionId] - Server session_id from OPEN_OK (clawser #48; pty/exec only)
-   * @param {Uint8Array} [opts.resumeToken] - Session-scoped resume token from OPEN_OK (clawser #48)
+   * @param {string} [opts.sessionId] - Server session_id from OPEN_OK (pty/exec only)
+   * @param {Uint8Array} [opts.resumeToken] - Session-scoped resume token from OPEN_OK
    */
   constructor(
     transport, channelId, streamIds, kind,
@@ -271,7 +271,7 @@ export class WshSession {
 
   /**
    * The server-assigned session_id this channel belongs to, if any
-   * (clawser #48; `undefined` for channel kinds with no Attach/Resume-able
+   * (`undefined` for channel kinds with no Attach/Resume-able
    * session, e.g. file channels). Pass to `WshClient.attachSession`/
    * `resumeSession` from another connection.
    */
@@ -280,8 +280,7 @@ export class WshSession {
   }
 
   /**
-   * The session-scoped resume token minted at Open time, if any (clawser
-   * #48). Pass it to `WshClient.resumeSession` from a later connection to
+   * The session-scoped resume token minted at Open time, if any. Pass it to `WshClient.resumeSession` from a later connection to
    * reclaim this exact session, proving you're the same credentialed
    * opener rather than merely an authorized principal.
    */

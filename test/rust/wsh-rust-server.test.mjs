@@ -2,15 +2,9 @@
 // the ACTUAL Rust `wsh-server` binary (crates/wsh-server), driven by this
 // repo's own JS client (src/index.mjs, not mocks).
 //
-// Moved here from erisera-code/clawser's tools/test/wsh-rust-server.test.mjs
-// on 2026-09-06 when the Rust workspace itself moved into this repo (#52).
-// It originally mirrored the pattern used by clawser's
-// tools/test/wsh-server.test.mjs for clawser's Node reimplementation of the
-// server (tools/wsh-server.mjs) — that Node-server suite, and the Node
-// server itself, stayed behind in clawser; only the tests that exercise the
-// real Rust binary moved. Historical comments below referencing clawser
-// paths (crates/..., docs/WSH-INTO-CLAWSER.md) describe fixes made before
-// the move and are kept for record.
+// These tests originated in a downstream project's test suite and moved here
+// with the Rust workspace (#52). Historical comments below describe fixes made
+// before the move and are kept for record.
 //
 // Prerequisite: the Rust binary must already be built before running this file:
 //   cargo build --release -p wsh-server
@@ -71,7 +65,7 @@
 //
 // Update (wsh #22 PR 3 of 3): the live-caller decision recorded on wsh #22
 // is to switch `exec` channels to `data_mode: 'stream'` in *both* of
-// clawser's wsh servers (tools/wsh-server.mjs and this Rust server). This
+// the wsh servers (this Rust server and a downstream Node one). This
 // suite is exactly what caught why that flip isn't safe here yet: trying it
 // reintroduced a close cousin of the original bug above. Declaring `Stream`
 // without a real second multiplexed stream behind it doesn't just mean
@@ -105,9 +99,8 @@
 // way below.
 //
 // Getting here took two real, non-obvious fixes on the Rust side, both
-// found by a careful, from-scratch investigation (see
-// docs/WSH-INTO-CLAWSER.md for the full account, including a false-positive
-// detour that initially looked like the interop gap was unfixable):
+// found by a careful, from-scratch investigation (including a
+// false-positive detour that initially looked like the interop gap was unfixable):
 //
 //   1. The WebTransport spec's certificate-hash-pinning algorithm
 //      (`serverCertificateHashes`) requires the pinned certificate's
@@ -1317,7 +1310,7 @@ describe('Rust wsh-server session management', () => {
   });
 });
 
-// ── Attach/Resume (clawser #48) ────────────────────────────────────
+// ── Attach/Resume ────────────────────────────────────
 //
 // Attach/Resume were entirely unreachable before this fix: no code path
 // ever minted a session-scoped HMAC token for a PTY/exec session, so
@@ -1339,7 +1332,7 @@ describe('Rust wsh-server session management', () => {
 // caller (no ownership, no grant, no token) must still be rejected --
 // making Attach reachable must not have made it reachable for everyone.
 
-describe('Rust wsh-server Attach/Resume (clawser #48)', () => {
+describe('Rust wsh-server Attach/Resume', () => {
   it('the session owner attaches from a second connection with no token, relying on ownership alone', async () => {
     const { kp, publicKeySSH } = await makeKeyPair();
     const server = await startServer([publicKeySSH]);
@@ -1350,8 +1343,8 @@ describe('Rust wsh-server Attach/Resume (clawser #48)', () => {
     await owner.connect(server.url, { username: 'alice', keyPair: kp });
     const session = await owner.openSession({ type: 'exec', command: 'sleep 5' });
     const sessionId = session.sessionId;
-    assert.ok(sessionId, 'OpenOk should carry a session_id for an exec channel (clawser #48)');
-    assert.ok(session.resumeToken instanceof Uint8Array, 'OpenOk should carry a resume token for an exec channel (clawser #48)');
+    assert.ok(sessionId, 'OpenOk should carry a session_id for an exec channel');
+    assert.ok(session.resumeToken instanceof Uint8Array, 'OpenOk should carry a resume token for an exec channel');
 
     const second = new WshClient();
     clients.push(second);
@@ -1685,13 +1678,13 @@ describe('Rust wsh-server Resume / Attach seq (wsh #79)', () => {
 // (wsh_core::token::verify_token) that was never actually minted for
 // PTY/exec sessions anywhere server-side, so Attach failed with "invalid
 // token signature" for any caller, not just a different identity. Fixed in
-// clawser#48: Open now mints a session-scoped token (returned via OpenOk,
+// Open now mints a session-scoped token (returned via OpenOk,
 // exposed as WshSession.resumeToken) and Attach's authorization is
 // satisfied by EITHER a valid token OR check_session_access
 // (owner/ACL-granted) -- clientB below attaches purely on the strength of
 // being authenticated as the same username as the session's owner, with no
 // token at all, exercising exactly that ACL/ownership path. The
-// relay-forwarding fix itself was unaffected by clawser#48 and already
+// relay-forwarding fix itself was unaffected by the token change and already
 // covered by the KeyExchangePayload round-trip unit test in crates/wsh-client.
 
 describe('Rust wsh-server E2E key exchange relay (wsh #18)', () => {

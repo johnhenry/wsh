@@ -293,7 +293,7 @@ fn load_tls_config(
 /// respectively — connecting to a self-signed dev cert instead of a
 /// CA-trusted one) requires it, alongside SHA-256 hashes and a non-RSA key
 /// (already satisfied — ECDSA P-256 below). A from-scratch, one-variable-
-/// at-a-time investigation (see docs/WSH-INTO-CLAWSER.md) initially missed
+/// at-a-time investigation initially missed
 /// this and wrongly concluded a rcgen-vs-openssl WebTransport interop
 /// failure was unresolvable: a 365-day cert (well past the 14-day cap) was
 /// tested and correctly failed, but a 13-day cert generated earlier in that

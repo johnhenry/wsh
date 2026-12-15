@@ -206,7 +206,7 @@ describe('WshClient session management', { skip: !hasEd25519 && 'Ed25519 not ava
     assert.equal(sent.reason, 'no longer needed');
   });
 
-  // ── clawser #48: OpenOk.session_id/token, attachSession/resumeSession ──
+  // ── OpenOk.session_id/token, attachSession/resumeSession ──
   //
   // Regression coverage for the actual bug: attachSession() used to send
   // this connection's own AUTH-level token (bound to a different

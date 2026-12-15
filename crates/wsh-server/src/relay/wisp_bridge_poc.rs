@@ -9,7 +9,7 @@
 //!
 //! [WISP](https://github.com/MercuryWorkshop/wisp-protocol) frames used by
 //! v86's `wisp://`/`wisps://` net backend (and mirrored client-side in
-//! `web/clawser-wisp.mjs`) look like:
+//! a browser client) look like:
 //!
 //! ```text
 //! [type:u8][stream_id:u32 LE][payload...]
@@ -60,7 +60,7 @@
 //!
 //! - It does not touch v86 itself. The `REVERSE_OPEN` → `fake_tcp_connect`
 //!   wiring described above requires patching (forking) v86's
-//!   `wisp_network.js`, since `web/clawser-v86-guest.mjs` currently loads
+//!   `wisp_network.js`, since the browser guest currently loads
 //!   stock v86 from jsdelivr's CDN unmodified. That's real, separate,
 //!   non-trivial work (build + host a patched v86 bundle) that this spike
 //!   deliberately does not attempt.
@@ -71,7 +71,7 @@
 //!   different wire format from WISP — no WISP framing exists anywhere in
 //!   this Rust codebase yet (confirmed: no `wisp` crate dependency, no WISP
 //!   encode/decode in Rust; the only WISP implementation in this repo is the
-//!   *client*-side JS in `web/clawser-wisp.mjs`/`clawser-wisp-transport.mjs`).
+//!   *client*-side JS in the browser app).
 
 use std::collections::HashSet;
 
@@ -286,7 +286,7 @@ mod tests {
     #[test]
     fn base_opcodes_are_unchanged_from_upstream_wisp() {
         // Sanity check against the frame format documented in
-        // web/clawser-wisp.mjs and v86's wisp_network.js, so this proposal's
+        // the browser client and v86's wisp_network.js, so this proposal's
         // new opcode can never be confused with an existing one.
         assert_eq!(WISP_CONNECT, 0x01);
         assert_eq!(WISP_DATA, 0x02);

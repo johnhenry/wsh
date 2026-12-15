@@ -1,13 +1,10 @@
 # Cross-compiles wsh-server + wsh-cli (binary name: wsh) statically for
-# i686-unknown-linux-musl. This is the target clawser's demo-linux guest
-# image needs (v86 only emulates 32-bit x86 — see erisera-code/clawser
-# issue #38's Phase 1 design); it moved here with the rest of the Rust
-# workspace (issue #52).
+# i686-unknown-linux-musl. This is the target a browser-hosted guest image
+# needs (v86 only emulates 32-bit x86); it lives here with the rest of the
+# Rust workspace (issue #52).
 #
-# Ported as-is from erisera-code/clawser's
-# tools/guest-image/Dockerfile.i686-musl-build, which used this exact
-# image + build to produce a working i686-musl wsh-server/wsh before the
-# move. Used by .github/workflows/release-rust.yml's i686-musl job.
+# Ported as-is from a downstream consumer's guest-image build, which used
+# this exact image + build to produce a working i686-musl wsh-server/wsh. Used by .github/workflows/release-rust.yml's i686-musl job.
 #
 # Usage (from repo root):
 #   docker build -f .github/docker/Dockerfile.i686-musl-build -t wsh-i686-musl-build .

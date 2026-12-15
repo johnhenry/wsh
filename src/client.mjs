@@ -256,8 +256,7 @@ export class WshClient {
   /**
    * @type {string|null} Connection-level token from AUTH_OK, bound to
    * this connection's own auth session_id (from CHALLENGE/SERVER_HELLO) --
-   * NOT a PTY/exec session's token. Renamed from `#resumeToken` (clawser
-   * #48): the old name invited exactly the bug this fix addresses --
+   * NOT a PTY/exec session's token. Renamed from `#resumeToken`: the old name invited exactly the bug this fix addresses --
    * attachSession() used to send this as if it were a valid token for the
    * *target* session_id, which it can never be (it's scoped to a
    * different session_id entirely). Not used for anything else currently;
@@ -1075,7 +1074,7 @@ export class WshClient {
    * (e.g. this same process opened the session earlier, or the owner
    * shared it with you out of band).
    *
-   * Previously (clawser #48) this always sent this connection's own
+   * Previously this always sent this connection's own
    * AUTH-level token, which can never verify against a *different*
    * session_id -- making attachSession() unreachable for everyone,
    * including the session's own owner from a fresh connection. Also fixed
@@ -3460,7 +3459,7 @@ export class WshClient {
         {
           dataMode,
           capabilities,
-          // clawser #48: OpenOk now carries the session_id/token this
+          // OpenOk now carries the session_id/token this
           // channel belongs to (pty/exec only -- undefined for e.g. file
           // channels, which have no Attach/Resume-able session). Exposed
           // via WshSession.sessionId/resumeToken for a later

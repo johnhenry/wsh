@@ -123,5 +123,5 @@ jobs:
     uses: johnhenry/workflows/.github/workflows/workflow-lint.yml@v1
     with:
       # release-rust.yml builds GitHub Release binaries (no npm publish) and stays
-      # tag-triggered on purpose; clawser pins its rust-v* tags.
+      # tag-triggered on purpose; downstream consumers pin its rust-v* tags.
       publish-workflows: ".github/workflows/publish*.yml"

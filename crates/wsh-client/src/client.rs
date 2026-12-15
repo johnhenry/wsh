@@ -1693,7 +1693,7 @@ impl WshClient {
 
     /// Attach to an existing session (read-only or control mode).
     ///
-    /// `token` is optional (clawser #48): the server accepts either a
+    /// `token` is optional: the server accepts either a
     /// valid session-scoped token (from `WshSession::resume_token`, if
     /// this process is the one that opened the session) OR the caller
     /// already owning/being ACL-granted access to `session_id` --
@@ -1704,7 +1704,7 @@ impl WshClient {
     /// this connection's own AUTH-level token (`WshClient::token`), which
     /// is bound to a completely different session_id (the connection's
     /// auth session, not the target PTY/exec session) and so could never
-    /// actually verify -- that was the root cause of clawser #48.
+    /// actually verify -- that was the root cause of the missing-token bug.
     pub async fn attach_session(
         &self,
         session_id: &str,
@@ -3862,7 +3862,7 @@ mod tests {
             session.capabilities(),
             &["resize".to_string(), "signal".to_string()]
         );
-        // clawser #48: OpenOk now carries the session_id/token this channel
+        // OpenOk now carries the session_id/token this channel
         // belongs to (pty/exec only), so a later Attach/Resume from another
         // connection has something real to present.
         assert_eq!(session.session_id(), Some("sess-31"));
@@ -3874,7 +3874,7 @@ mod tests {
     //
     // No integration test goes through the real wsh-server relay here:
     // that relay requires two different connections to share a session_id
-    // via Attach/Resume (fixed in clawser #48 -- see wsh-server's own test
+    // via Attach/Resume (fixed earlier -- see wsh-server's own test
     // suite and tools/test/wsh-rust-server.test.mjs for real two-party
     // coverage through the actual server). These *unit* tests don't spin
     // up a server at all, so instead they build two independent
@@ -4141,7 +4141,7 @@ mod tests {
         // ControlAction -> dispatch-loop-equivalent -> handle_incoming path
         // a real connection uses, and prove WshSession::write/handle_control
         // seal/open real SessionData-equivalent traffic end-to-end --
-        // exercising the exact production code added for clawser's E2E PR 2
+        // exercising the exact production code added for end-to-end encryption
         // (wsh #19), not just e2e_frame's unit-level primitives.
         let session_id = "sess-e2e-frame-roundtrip";
         let mut rig_a = build_test_client(session_id);
@@ -4278,8 +4278,7 @@ mod tests {
 
     #[tokio::test]
     async fn stream_mode_e2e_round_trip_through_real_write_and_read_path() {
-        // Extends the virtual-mode coverage above (wsh #19 / clawser E2E PR
-        // 2) to stream-mode sessions (wsh #22 / clawser E2E PR 2): after a
+        // Extends the virtual-mode coverage above (wsh #19) to stream-mode sessions (wsh #22): after a
         // real initiate_e2e handshake between two in-process clients, wire
         // two stream-backed WshSessions over a real raw byte pipe
         // (tokio::io::duplex, standing in for a WebTransport/WebSocket data
