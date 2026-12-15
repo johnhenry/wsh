@@ -52,6 +52,7 @@ Or via CDN:
 ## Quick Start
 
 ```js
+// runnable-exempt: dials a wss:// host that must already exist; the next page runs a host and a client in one file
 import { WshClient, generateKeyPair } from '@johnhenry/wsh';
 
 // Generate an Ed25519 key pair. Non-extractable (the default): this page's code can sign with the private key

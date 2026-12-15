@@ -1,6 +1,6 @@
 # Relay policy format, version 1
 
-Status: **version 1, approved** ([#364](https://github.com/johnhenry/wsh/issues/364); owner decision on
+Status: **version 1, approved** ([#364](https://github.com/johnhenry/wsh/issues/364); maintainer decision on
 [#365](https://github.com/johnhenry/wsh/pull/365), 2026-12-12). The schema is [`relay-policy.schema.json`](relay-policy.schema.json)
 (JSON Schema 2020-12) and the vectors are [`relay-policy.vectors.json`](relay-policy.vectors.json);
 `test/relay-policy-spec.test.mjs` checks that the three agree. The implementation is `@johnhenry/wsh/relay-policy`
@@ -359,9 +359,9 @@ destinationAllowed(live.policy, 'api.example.com', 443); // `destinations` only;
 - `originAllowed`, `keyAllowed` (either spelling), `portAllowed`, `destinationAllowed`, `registryAllowed`, and
   `describeRelayPolicy(policy)`, the lines a relay prints on start.
 
-## The questions put to the owner, and the answers
+## The questions put to the maintainers, and the answers
 
-The owner approved the draft as designed (#365, 2026-12-12): `allowedPeers` is folded into `allowedKeys`, `destinations` is
+The maintainers approved the draft as designed (#365, 2026-12-12): `allowedPeers` is folded into `allowedKeys`, `destinations` is
 optional, `addresses` is a list, and the draft's answer to every other question below stands.
 
 1. Fold `allowedPeers` into `allowedKeys` (this draft), or keep `allowedPeers` as an alias that accepts the same values?

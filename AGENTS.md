@@ -17,6 +17,7 @@ hand-edit a `*.gen.*` file.
 ```bash
 npm test                # node --test on every test/*.test.mjs, one process per file, each file announced and bounded
                         # (scripts/run-tests.mjs: a file over 5 minutes is killed and named; `npm test -- test/x.test.mjs` runs one) -- JS SDK only
+npm run test:docs       # only the documentation checks, a few seconds: iterate with this (see "Documentation guardrails")
 npm run codegen:check   # spec/wsh-v1.yaml vs the three generated outputs
 cargo build --workspace # if crates/ changed
 cargo test --workspace  # if crates/ changed
@@ -96,6 +97,24 @@ A change is done when all of the following hold, not just when tests pass:
   test file names, review rounds or design approvals (those belong in the PR).
 - If `spec/wsh-v1.yaml` changed, `npm run codegen` was run and all three
   generated outputs are committed.
+- Documentation changes pass `npm run test:docs` (see below), and `npm run docs:api` was run
+  if an export or its doc comment changed.
+
+## Documentation guardrails
+
+`npm test` runs these (`npm run test:docs` runs only them). No lockfile exists: install with
+`npm install --no-save --include=optional`, or the import and runnable checks cannot load the optional peers.
+
+| Check | Fails when |
+| --- | --- |
+| `test/docs-links.test.mjs` | A relative link or `#anchor` in any tracked `*.md` does not resolve. |
+| `test/docs-runnable.test.mjs` | A JS block whose first line is `// runnable` (README, `docs/guide/*`) does not run as written or exit 0 within 30 s. A block that needs a network, a key or a host that already exists starts with `// runnable-exempt: <reason>` instead; the reason is required. |
+| `test/docs-facts.test.mjs` | The `MSG` count or the `CHANNEL_KIND` list in prose is wrong; the README's entry-point or command table differs from `package.json` `exports` and `bin`, or an entry point has no `docs/api/` page; a Node floor in prose differs from `engines.node`; an example lacks its `example:NN` script or row, or a count of examples is wrong; the README names a `rust-v` tag (say "the latest `rust-v*` release") or a page names one newer than `Cargo.toml`; `CHANGELOG.md` has no entry for the `package.json` version; package metadata is missing; a documented `import { x } from '@johnhenry/wsh/...'` names something the entry point does not export; a flag in `--help` of `wsh-mcp`, `wsh-objects-types` or `wsh-wisp` is not in the docs. |
+| `test/api-index.test.mjs` | `docs/api/` or the wire table is stale, or the count of undocumented exports grows (`scripts/api-index.mjs --check`). |
+| `scripts/cli-reference.mjs --check` | `docs/reference/rust-cli.md` differs from the built binaries' `--help`. Needs `cargo build --workspace`; CI's `rust` job runs it, `npm test` does not. |
+| `npm run codegen:check`, `npm run matrix:check` | The generated protocol spec, message tables or message matrix are stale. |
+
+Each text check has fixture tests proving it fails on a seeded error. Do not weaken a check to pass; fix the page.
 
 ## Non-goals
 
