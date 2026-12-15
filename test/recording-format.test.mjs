@@ -72,8 +72,8 @@ describe('SessionRecorder export vs asciicast v2 (#102)', () => {
     assert.deepEqual(imported.entries.map((e) => [e.t, e.type]), [[500, 'output'], [1000, 'resize']]);
   });
 
-  it('README and recording.mjs agree: neither calls the export a playable asciicast file', async () => {
-    const readme = await readFile(new URL('../README.md', import.meta.url), 'utf8');
+  it('the reference docs and recording.mjs agree: neither calls the export a playable asciicast file', async () => {
+    const readme = (await Promise.all(['api', 'rust'].map((f) => readFile(new URL(`../docs/reference/${f}.md`, import.meta.url), 'utf8')))).join('\n');
     const code = await readFile(new URL('../src/recording.mjs', import.meta.url), 'utf8');
     assert.match(readme, /asciicast-v2-shaped|asciicast v2-shaped/i);
     assert.match(readme, /asciinema play/);

@@ -1853,7 +1853,7 @@ two behaviour changes marked below.**
     authorises per call. They are a separate message, not a reserved path, so a name cannot be confused with a file path and
     the file-system policy is not involved. On the memory host the gateway offers endpoints only (no TCP, DNS or sockets).
   - **Not done:** the Rust `wsh-server` and `wsh` CLI (`-L`/`-R` with sockets): the exact work is in the README
-    ([Gateway](README.md#unix-domain-sockets-streamlocal-and-named-endpoints)). UDP (#98, #124) is not in this change.
+    ([Gateway](docs/reference/gateway.md#unix-domain-sockets-streamlocal-and-named-endpoints)). UDP (#98, #124) is not in this change.
   - **Tests:** `test/gateway-unix.test.mjs` (a fake Docker-style HTTP daemon on a real unix socket through `openUnix` and
     `forwardUnix` in every TCP/unix mix, 20 MiB both ways, 24 concurrent connections, the connection cap, every policy
     refusal including symlink escapes, `0600`, unlink on close and on disconnect, the stale-socket rules),
@@ -1928,7 +1928,7 @@ changes is `clientEnv` below, and it is breaking.
   `Open` (command, environment) and `OpenOk` (resume token) crossed the relay in the clear until a per-session
   `initiateE2E`. By default a host still serves operators that do not prove themselves, and a new operator/host pair
   now exchanges the challenge automatically and the host states `e2e-sealed` in `ReverseAccept.features` (a visible
-  extra string). README: [Operator proof and sealed bridges](README.md#operator-proof-and-sealed-bridges-117) has the
+  extra string). README: [Operator proof and sealed bridges](docs/reference/relay.md#operator-proof-and-sealed-bridges-117) has the
   table of what a relay can and cannot do, with and without it. Not in the Rust `wsh-server` / `wsh` (regenerated
   types only; `ReverseConnect.features` is `None` there).
 - **Pipe relay (#118).** `@johnhenry/wsh/pipe-relay`: `createPipeRelay()` pairs one host connection and one operator

@@ -23,7 +23,7 @@ describe('@johnhenry/wsh/testing', () => {
     const dts = await readFile(new URL('../src/testing.d.ts', import.meta.url), 'utf8');
     assert.match(dts, /@experimental/);
     assert.match(dts, /not part of the stable API/i);
-    const readme = await readFile(new URL('../README.md', import.meta.url), 'utf8');
+    const readme = await readFile(new URL('../docs/reference/browser.md', import.meta.url), 'utf8');
     assert.match(readme, /`@johnhenry\/wsh\/testing`[^\n]*not part of the stable API/i);
   });
 

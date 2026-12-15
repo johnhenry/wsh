@@ -66,14 +66,14 @@ describe('browser entry points (#115, #128)', () => {
     assert.deepEqual(overBudget(sizes, await readBudget()), []);
   });
 
-  it('#128: the README states the gzipped size of each browser entry point, as the budget file has it (`npm run size -- --update` rewrites both)', async () => {
+  it('#128: docs/reference/browser.md states the gzipped size of each browser entry point, as the budget file has it (`npm run size -- --update` rewrites both)', async () => {
     const budget = await readBudget();
     const readme = await readFile(README_FILE, 'utf8');
-    assert.equal(readmeBlock(readme), renderReadmeTable(budget), 'the README size table is stale: run `npm run size -- --update`');
-    for (const p of ENTRY_POINTS.filter((x) => x.entry)) assert.ok(readmeBlock(readme).includes(`\`@johnhenry/wsh${p.name === '.' ? '' : p.name.slice(1)}\``), `${p.name} is in the README table`);
+    assert.equal(readmeBlock(readme), renderReadmeTable(budget), 'the size table in docs/reference/browser.md is stale: run `npm run size -- --update`');
+    for (const p of ENTRY_POINTS.filter((x) => x.entry)) assert.ok(readmeBlock(readme).includes(`\`@johnhenry/wsh${p.name === '.' ? '' : p.name.slice(1)}\``), `${p.name} is in the size table`);
   });
 
-  it('the README table is regenerated from the budget, and a stale one is detected', async () => {
+  it('the size table is regenerated from the budget, and a stale one is detected', async () => {
     const budget = await readBudget();
     const table = renderReadmeTable(budget);
     const doc = `before\n${README_START}\n${table}\n${README_END}\nafter\n`;
