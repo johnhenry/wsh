@@ -1,5 +1,17 @@
 # Changelog
 
+## Rust `rust-v0.33.0` (npm unchanged at 0.67.3)
+
+No change to the commands themselves: this release is for how they are built and found.
+
+- Two more prebuilt targets, both static (musl): `x86_64-unknown-linux-musl` (any Linux distribution, Alpine included) and
+  `aarch64-unknown-linux-musl` (Linux on arm64: a 64-bit Raspberry Pi, ARM servers, Linux VMs on Apple silicon), beside the
+  four there were.
+- `scripts/install.sh` installs `wsh` (and `wsh-server` with `WSH_SERVER=1`) from the newest `rust-v*` release, checked
+  against `SHA256SUMS`: `curl -fsSL https://raw.githubusercontent.com/johnhenry/wsh/main/scripts/install.sh | sh`.
+- Each `rust-v*` release says which archive to download and is made the Latest release when it is published (the npm `v*`
+  releases share the page and carry no binaries).
+
 ## 0.67.3 (2026-12-15; Rust unchanged at `rust-v0.32.0`)
 
 ### Documentation
