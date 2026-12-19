@@ -26,6 +26,18 @@ The full list is under [Features](docs/reference/api.md#features).
 
 ## Install
 
+**The `wsh` command** (a native binary, for macOS and Linux; not on npm):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/johnhenry/wsh/main/scripts/install.sh | sh
+```
+
+It installs `wsh` from the newest [`rust-v*` release](https://github.com/johnhenry/wsh/releases?q=rust-v&expanded=true) into `~/.local/bin`
+(`WSH_SERVER=1` adds `wsh-server`). The archives are listed on each `rust-v*` release; the `v*` releases are the npm package and have
+none. Details and other ways: [docs/reference/rust.md](docs/reference/rust.md#install).
+
+**The JavaScript library:**
+
 ```bash
 npm install @johnhenry/wsh
 ```
@@ -132,7 +144,7 @@ Every import below is a subpath of `@johnhenry/wsh`. All of them are browser-saf
 | `wsh-server` (Rust) | the native host | [install](docs/reference/rust.md#install), [commands](docs/reference/rust-cli.md#wsh-server), [config file](docs/reference/wsh-server-config.md) |
 
 The Rust commands are built from [`crates/`](crates) and released as binaries under `rust-v*` tags on the
-[releases page](https://github.com/johnhenry/wsh/releases); they are not on npm.
+[releases page](https://github.com/johnhenry/wsh/releases?q=rust-v&expanded=true) (`scripts/install.sh` fetches the newest); they are not on npm.
 
 ## Documentation
 

@@ -82,8 +82,20 @@ jobs:
           path: dist/*.tar.gz
           if-no-files-found: error
 
-  build-i686-musl:
+  # Static Linux builds (musl): i686 (what a browser-hosted 32-bit guest needs), x86_64 (any distribution, Alpine included) and aarch64
+  # (Raspberry Pi, ARM servers, Linux VMs on Apple silicon). One Dockerfile, the image and target passed in.
+  build-musl:
     needs: determine-tag
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: i686-unknown-linux-musl
+            image: i686-musl
+          - target: x86_64-unknown-linux-musl
+            image: x86_64-musl
+          - target: aarch64-unknown-linux-musl
+            image: aarch64-musl
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -95,12 +107,12 @@ jobs:
       # the Docker-based approach a downstream consumer used successfully for the
       # same target (.github/docker/Dockerfile.i686-musl-build) rather
       # than reaching for `cross` or hand-rolling musl-tools setup.
-      - name: Cross-compile via messense/rust-musl-cross:i686-musl
+      - name: Cross-compile via messense/rust-musl-cross:${{ matrix.image }}
         run: |
           set -euo pipefail
-          docker build -f .github/docker/Dockerfile.i686-musl-build -t wsh-i686-musl-build .
+          docker build -f .github/docker/Dockerfile.i686-musl-build --build-arg IMAGE_TAG=${{ matrix.image }} --build-arg TARGET=${{ matrix.target }} -t wsh-musl-build .
           docker rm -f wsh-extract >/dev/null 2>&1 || true
-          docker create --name wsh-extract wsh-i686-musl-build >/dev/null
+          docker create --name wsh-extract wsh-musl-build >/dev/null
           mkdir -p dist-bin
           docker cp wsh-extract:/out/wsh-server dist-bin/wsh-server
           docker cp wsh-extract:/out/wsh dist-bin/wsh
@@ -110,17 +122,17 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          tar -czf dist/wsh-server-i686-unknown-linux-musl.tar.gz -C dist-bin wsh-server
-          tar -czf dist/wsh-cli-i686-unknown-linux-musl.tar.gz -C dist-bin wsh
+          tar -czf dist/wsh-server-${{ matrix.target }}.tar.gz -C dist-bin wsh-server
+          tar -czf dist/wsh-cli-${{ matrix.target }}.tar.gz -C dist-bin wsh
 
       - uses: actions/upload-artifact@v4
         with:
-          name: dist-i686-unknown-linux-musl
+          name: dist-${{ matrix.target }}
           path: dist/*.tar.gz
           if-no-files-found: error
 
   release:
-    needs: [determine-tag, build-native, build-i686-musl]
+    needs: [determine-tag, build-native, build-musl]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -146,3 +158,22 @@ jobs:
             dist/*.tar.gz
             dist/SHA256SUMS
           generate_release_notes: true
+          # The npm releases (v*) are made by the shared publish workflow and become "Latest" too; this makes the newest
+          # binaries the Latest release when they come out, and the install script below finds them whichever release is Latest.
+          make_latest: true
+          body: |
+            **Prebuilt `wsh` (client) and `wsh-server` binaries.** Pick the archive for your system below, or install the client with:
+
+            ```sh
+            curl -fsSL https://raw.githubusercontent.com/johnhenry/wsh/main/scripts/install.sh | sh
+            ```
+
+            | System | Archive suffix |
+            |---|---|
+            | macOS, Apple silicon | `aarch64-apple-darwin` |
+            | macOS, Intel | `x86_64-apple-darwin` |
+            | Linux x86_64 | `x86_64-unknown-linux-gnu`, or `x86_64-unknown-linux-musl` (static: any distribution) |
+            | Linux arm64 (Raspberry Pi 64-bit, ARM servers) | `aarch64-unknown-linux-musl` (static) |
+            | Linux 32-bit x86 | `i686-unknown-linux-musl` (static) |
+
+            `wsh-cli-<suffix>.tar.gz` holds `wsh`; `wsh-server-<suffix>.tar.gz` holds `wsh-server`. Check them against `SHA256SUMS`. See [docs/reference/rust.md](https://github.com/johnhenry/wsh/blob/main/docs/reference/rust.md#install).

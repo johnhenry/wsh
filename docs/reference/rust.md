@@ -26,8 +26,19 @@ Four crates, workspace-versioned (see the latest `rust-v*` release for the curre
 The crates are not published to crates.io. (The crates.io package named `wsh` is an unrelated project; `cargo install wsh`
 does not install this one.) Two ways to get the binaries:
 
-**Prebuilt binaries** from a [`rust-v*` GitHub release](https://github.com/johnhenry/wsh/releases). Targets:
-`x86_64-unknown-linux-gnu`, `i686-unknown-linux-musl`, `aarch64-apple-darwin` and `x86_64-apple-darwin`. On Linux x86_64:
+**Prebuilt binaries** from a [`rust-v*` GitHub release](https://github.com/johnhenry/wsh/releases?q=rust-v&expanded=true). The `v*`
+releases on the same page are the npm package and carry no binaries, and one of them is usually marked Latest. The quickest way:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/johnhenry/wsh/main/scripts/install.sh | sh                       # wsh, into ~/.local/bin
+curl -fsSL https://raw.githubusercontent.com/johnhenry/wsh/main/scripts/install.sh | WSH_SERVER=1 sh          # wsh and wsh-server
+curl -fsSL https://raw.githubusercontent.com/johnhenry/wsh/main/scripts/install.sh | WSH_VERSION=rust-v0.32.0 sh  # a given release
+```
+
+It finds the newest `rust-v*` release, picks the archive for the system, checks it against `SHA256SUMS` and installs it
+(`WSH_INSTALL_DIR` changes where). Targets: `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`,
+`i686-unknown-linux-musl`, and from the release after rust-v0.32.0 also `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl`
+(static: any distribution; the second is Linux on arm64, such as a 64-bit Raspberry Pi). No Windows build. By hand, on Linux x86_64:
 
 ```sh
 TAG=rust-v0.32.0   # pick the latest rust-v* release
