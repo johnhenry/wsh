@@ -12,16 +12,20 @@
 #   docker cp wsh-extract:/out/wsh-server ./dist/wsh-server
 #   docker cp wsh-extract:/out/wsh ./dist/wsh
 #   docker rm wsh-extract
-FROM messense/rust-musl-cross:i686-musl AS build
+# The same file builds the other static Linux targets: pass --build-arg IMAGE_TAG=x86_64-musl --build-arg TARGET=x86_64-unknown-linux-musl
+# (or aarch64-musl / aarch64-unknown-linux-musl). The defaults are the i686 build above.
+ARG IMAGE_TAG=i686-musl
+FROM docker.io/messense/rust-musl-cross:${IMAGE_TAG} AS build
+ARG TARGET=i686-unknown-linux-musl
 
 WORKDIR /home/rust/src
 
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 
-RUN cargo build --release --target i686-unknown-linux-musl -p wsh-server -p wsh-cli -p wsh-core -p wsh-client
+RUN cargo build --release --target ${TARGET} -p wsh-server -p wsh-cli -p wsh-core -p wsh-client
 
 # Keep the artifacts reachable via `docker cp` even if downstream steps change.
 RUN mkdir -p /out \
-    && cp target/i686-unknown-linux-musl/release/wsh-server /out/wsh-server \
-    && cp target/i686-unknown-linux-musl/release/wsh /out/wsh
+    && cp target/${TARGET}/release/wsh-server /out/wsh-server \
+    && cp target/${TARGET}/release/wsh /out/wsh
