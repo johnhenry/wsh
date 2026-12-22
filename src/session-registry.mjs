@@ -15,6 +15,9 @@
 export const DEFAULT_RING_BYTES = 1024 * 1024;
 export const DEFAULT_DETACH_TTL_MS = 300_000;
 export const DEFAULT_MAX_DETACHED = 16;
+/** Writers whose input count a session remembers; beyond it the longest-gone one is forgotten (its resume then says so). */
+export const MAX_WRITERS = 64;
+const MAX_WRITER_ID = 64;
 import { MAX_ATTACHMENTS } from './server/constants.mjs';
 export { MAX_ATTACHMENTS };
 
@@ -83,6 +86,16 @@ export class ByteRing {
  * @property {(bytes: Uint8Array) => unknown} write - live output
  * @property {(msg: object) => unknown} notify - an ordered control message (e.g. Presence)
  * @property {(code: number) => unknown} exit - the session ended
+ * @property {() => unknown} [replaced] - its writer came back on another connection: leave, and tell the client (Close)
+ * @property {Writer | null} [writer] - set by `takeWriter()`: whom its input is counted for
+ * @property {boolean} [fenced] - its writer moved on: input that still turns up here is dropped
+ */
+
+/**
+ * One source of input to a session (#384), which outlives its connections.
+ * @typedef {object} Writer
+ * @property {number} count - input bytes passed to the process: `input_seq`
+ * @property {Attachment} attachment - where it types now, or did last
  */
 
 export class HostedSession {
@@ -97,6 +110,8 @@ export class HostedSession {
   detachedAt = 0;
   name;
   #timer = null;
+  /** `principal, writer id` -> Writer, the longest unused first. @type {Map<string, Writer>} */
+  #writers = new Map();
 
   constructor(registry, { id, token, owner, kind, command, ringBytes }) {
     this.registry = registry;
@@ -117,6 +132,53 @@ export class HostedSession {
     for (const a of this.attachments) a.write(bytes);
   }
 
+  /**
+   * Input from an attachment, on its way to the process. Every byte is counted for the attachment's writer, whether or not the
+   * process still takes it: the count is a position in what the client sent.
+   */
+  input(att, bytes) {
+    if (this.countInput(att, bytes?.byteLength)) this.handlers.input?.(bytes);
+  }
+
+  /** Count input that is consumed but not passed on (a primer). False if the attachment's writer has moved on. */
+  countInput(att, n) {
+    if (att.fenced) return false;
+    if (att.writer && Number.isSafeInteger(n)) att.writer.count += n;
+    return true;
+  }
+
+  #writerKey(att, id) {
+    return typeof id === 'string' && id.length > 0 && id.length <= MAX_WRITER_ID ? JSON.stringify([att.principal, id]) : null;
+  }
+
+  /**
+   * `att` types for writer `id` from now on (#384). If the session knows the writer, its earlier attachment is fenced off first,
+   * so the returned `inputSeq` is final: nothing that still arrives there reaches the process. The caller ends `previous` (if
+   * it is still attached) once `att` is attached. `inputSeq` is undefined for a writer the session does not know.
+   */
+  takeWriter(att, id) {
+    const key = this.#writerKey(att, id);
+    if (key === null) return {};
+    const known = this.#writers.get(key);
+    const writer = known ?? { count: 0, attachment: att };
+    const previous = known?.attachment;
+    if (previous) previous.fenced = true;
+    writer.attachment = att;
+    att.writer = writer;
+    this.#writers.delete(key);
+    this.#writers.set(key, writer);
+    if (this.#writers.size > MAX_WRITERS) {
+      for (const [k, w] of this.#writers) if (w !== writer && !this.attachments.has(w.attachment)) { this.#writers.delete(k); break; }
+    }
+    return { inputSeq: known?.count, previous: previous && this.attachments.has(previous) ? previous : undefined };
+  }
+
+  /** Whether `att` attaching as writer `id` would take the place of an attachment rather than add one. */
+  replacesAttachment(att, id) {
+    const known = this.#writers.get(this.#writerKey(att, id));
+    return !!known && this.attachments.has(known.attachment);
+  }
+
   attach(att) {
     this.attachments.add(att);
     this.state = 'attached';
@@ -130,8 +192,8 @@ export class HostedSession {
     if (this.attachments.size === 0) this.#markDetached();
   }
 
-  roster() {
-    return [...this.attachments].map((a) => ({ session_id: this.id, mode: a.mode, username: a.username }));
+  roster(except) {
+    return [...this.attachments].filter((a) => a !== except).map((a) => ({ session_id: this.id, mode: a.mode, username: a.username }));
   }
 
   /** Tell every attachment (except `except`) who is attached now. */

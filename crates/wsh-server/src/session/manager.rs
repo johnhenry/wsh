@@ -9,6 +9,7 @@ use super::recording::{RecordingEvent, SessionRecorder};
 use super::ring_buffer::RingBuffer;
 use crate::auth::permissions::KeyPermissions;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::{mpsc, RwLock};
@@ -21,6 +22,13 @@ const DEFAULT_RING_BUFFER_SIZE: usize = 256 * 1024;
 
 /// Replay is sent in chunks of at most this many bytes.
 const REPLAY_CHUNK_BYTES: usize = 16 * 1024;
+
+/// Writers whose input count a session remembers; beyond it the longest
+/// unused one without an attachment is forgotten (its resume then says so).
+const MAX_WRITERS: usize = 64;
+
+/// Longest `writer_id` accepted.
+const MAX_WRITER_ID_CHARS: usize = 64;
 
 /// One connection's attachment to a session.
 ///
@@ -40,6 +48,20 @@ pub struct Attachment {
     pub mode: String,
     pub username: String,
     pub tx: mpsc::UnboundedSender<Envelope>,
+    /// The input count of this attachment's writer (set by the manager, wsh
+    /// #384); `None` for a client that named none.
+    pub input_count: Option<Arc<AtomicU64>>,
+}
+
+/// One source of input to a session (wsh #384). It outlives its connections:
+/// a client that comes back names it, and learns from `count` which of its
+/// input reached the process.
+#[derive(Debug)]
+pub struct InputWriter {
+    username: String,
+    id: String,
+    /// Input bytes passed to the process: `AttachmentInfo.input_seq`.
+    count: Arc<AtomicU64>,
 }
 
 /// What an Attach/Resume found.
@@ -79,6 +101,8 @@ pub struct Session {
     /// fanned out to all of them; the session keeps running, and keeps
     /// filling `ring_buffer`, with none.
     pub attachments: Vec<Attachment>,
+    /// Who has typed into this session, the longest unused first.
+    pub writers: Vec<InputWriter>,
     /// Set once the process has ended while nobody was attached: the record
     /// lingers so a later Attach/Resume still hears the replay and the exit.
     pub exit_code: Option<i32>,
@@ -177,6 +201,7 @@ impl SessionManager {
             created_at: now,
             last_activity: now,
             attachments: Vec::new(),
+            writers: Vec::new(),
             exit_code: None,
             ttl_secs: self.default_ttl,
             idle_timeout_secs: self.default_idle_timeout,
@@ -227,12 +252,18 @@ impl SessionManager {
     /// Register the attachment of the connection that just opened `session_id`.
     ///
     /// Call before the output pump starts so the opener sees the output from
-    /// byte 0.
-    pub async fn add_attachment(&self, session_id: &str, att: Attachment) -> WshResult<()> {
+    /// byte 0. `writer_id` is the client's `Open.writer_id`.
+    pub async fn add_attachment(
+        &self,
+        session_id: &str,
+        mut att: Attachment,
+        writer_id: Option<&str>,
+    ) -> WshResult<()> {
         let mut sessions = self.sessions.write().await;
         let session = sessions
             .get_mut(session_id)
             .ok_or_else(|| WshError::SessionNotFound(session_id.to_string()))?;
+        take_writer(session, &mut att, writer_id);
         session.attachments.push(att);
         session.last_activity = Instant::now();
         Ok(())
@@ -251,11 +282,17 @@ impl SessionManager {
     /// `seq` is the cumulative number of session output bytes (spec
     /// `Resume.last_seq`): a `last_seq` older than the ring still holds, or
     /// newer than the session produced, is refused with a `Gap` naming it.
+    ///
+    /// `writer_id` names the writer the attachment types for (wsh #384). If
+    /// the session knows it, its earlier attachment is removed (and told
+    /// `Close`) in the same critical section that reads its count, so the
+    /// `input_seq` in the Presence is final: see `write_input`.
     pub async fn attach_with_replay(
         &self,
         session_id: &str,
-        att: Attachment,
+        mut att: Attachment,
         from: Option<u64>,
+        writer_id: Option<&str>,
     ) -> Result<u64, AttachError> {
         let mut sessions = self.sessions.write().await;
         let session = sessions.get_mut(session_id).ok_or(AttachError::NotFound)?;
@@ -276,12 +313,14 @@ impl SessionManager {
             Some(last) => last,
         };
 
+        let input_seq = take_writer(session, &mut att, writer_id);
         let mut roster = vec![AttachmentInfo {
             session_id: session_id.to_string(),
             mode: att.mode.clone(),
             username: Some(att.username.clone()),
             channel_id: Some(att.channel_id),
             seq: Some(from),
+            input_seq,
         }];
         roster.extend(session.attachments.iter().map(roster_entry(session_id)));
         let _ = att.tx.send(Envelope {
@@ -319,9 +358,10 @@ impl SessionManager {
         Ok(from)
     }
 
-    /// Whether `conn_id`'s channel may write to the session's input (a
-    /// read-only attachment may not, and neither may a connection that is
-    /// not attached at all).
+    /// Whether `conn_id`'s channel controls the session, and so may signal its
+    /// process (a read-only attachment may not, and neither may a connection
+    /// that is not attached at all). Input goes through `write_input`, which
+    /// checks the same thing itself.
     pub async fn may_write(&self, session_id: &str, conn_id: Option<u64>, channel_id: u32) -> bool {
         let sessions = self.sessions.read().await;
         sessions.get(session_id).is_some_and(|s| {
@@ -329,6 +369,40 @@ impl SessionManager {
                 .iter()
                 .any(|a| a.conn_id == conn_id && a.channel_id == channel_id && a.mode == "control")
         })
+    }
+
+    /// Input from `conn_id`'s channel, passed to the process and counted for
+    /// the attachment's writer. Returns `Ok(false)`, writing nothing, if that
+    /// channel may not write: a read-only attachment, or a connection that is
+    /// not (or no longer) attached.
+    ///
+    /// The check, the count and the write happen under one lock: a Resume
+    /// (which takes it exclusively) sees either all of them or none, so no
+    /// input can slip in after it has read the count. A failed write is
+    /// counted too: the count is a position in what the client sent.
+    pub async fn write_input(
+        &self,
+        session_id: &str,
+        conn_id: Option<u64>,
+        channel_id: u32,
+        data: &[u8],
+    ) -> WshResult<bool> {
+        let sessions = self.sessions.read().await;
+        let Some(session) = sessions.get(session_id) else {
+            return Ok(false);
+        };
+        let Some(att) = session
+            .attachments
+            .iter()
+            .find(|a| a.conn_id == conn_id && a.channel_id == channel_id && a.mode == "control")
+        else {
+            return Ok(false);
+        };
+        if let Some(count) = &att.input_count {
+            count.fetch_add(data.len() as u64, Ordering::Relaxed);
+        }
+        session.io.write_input(data)?;
+        Ok(true)
     }
 
     /// Remove one channel's attachment (the client closed it). The session
@@ -571,7 +645,51 @@ fn roster_entry(session_id: &str) -> impl Fn(&Attachment) -> AttachmentInfo + '_
         username: Some(a.username.clone()),
         channel_id: None,
         seq: None,
+        input_seq: None,
     }
+}
+
+/// `att` types for writer `id` from now on. If the session knows the writer,
+/// the attachment it had is removed and told `Close`, and its count returned.
+fn take_writer(session: &mut Session, att: &mut Attachment, id: Option<&str>) -> Option<u64> {
+    let id = id.filter(|id| (1..=MAX_WRITER_ID_CHARS).contains(&id.chars().count()))?;
+    if att.mode != "control" {
+        return None;
+    }
+    let known = session
+        .writers
+        .iter()
+        .position(|w| w.id == id && w.username == att.username)
+        .map(|i| session.writers.remove(i));
+    let seq = known.as_ref().map(|w| w.count.load(Ordering::Relaxed));
+    let writer = known.unwrap_or_else(|| InputWriter {
+        username: att.username.clone(),
+        id: id.to_string(),
+        count: Arc::default(),
+    });
+    let types_for = |a: &Attachment, count: &Arc<AtomicU64>| {
+        a.input_count
+            .as_ref()
+            .is_some_and(|c| Arc::ptr_eq(c, count))
+    };
+    session.attachments.retain(|a| {
+        let replaced = types_for(a, &writer.count);
+        if replaced {
+            let _ = a.tx.send(close_envelope(a.channel_id));
+        }
+        !replaced
+    });
+    att.input_count = Some(writer.count.clone());
+    session.writers.push(writer);
+    if session.writers.len() > MAX_WRITERS {
+        let idle = session.writers[..MAX_WRITERS]
+            .iter()
+            .position(|w| !session.attachments.iter().any(|a| types_for(a, &w.count)));
+        if let Some(i) = idle {
+            session.writers.remove(i);
+        }
+    }
+    seq
 }
 
 /// Tell every attachment (except the one at `except`) who is attached now.
@@ -653,6 +771,7 @@ mod tests {
                 mode: mode.into(),
                 username: "alice".into(),
                 tx,
+                input_count: None,
             },
             rx,
         )
@@ -683,7 +802,10 @@ mod tests {
         let id = session_with_output(&mgr, b"hello world").await;
 
         let (att, mut rx) = attachment(5, "control");
-        let from = mgr.attach_with_replay(&id, att, Some(6)).await.unwrap();
+        let from = mgr
+            .attach_with_replay(&id, att, Some(6), None)
+            .await
+            .unwrap();
         assert_eq!(from, 6);
         let (own, data, _) = drain(&mut rx);
         let own = own.expect("the caller's Presence entry");
@@ -702,10 +824,14 @@ mod tests {
         let mgr = SessionManager::new(8, 3600, 3600);
         let id = session_with_output(&mgr, b"abc").await;
         let (att, mut rx) = attachment(1, "control");
-        mgr.attach_with_replay(&id, att, Some(0)).await.unwrap();
+        mgr.attach_with_replay(&id, att, Some(0), None)
+            .await
+            .unwrap();
         assert_eq!(drain(&mut rx).1, b"abc");
         let (att, mut rx) = attachment(2, "control");
-        mgr.attach_with_replay(&id, att, Some(3)).await.unwrap();
+        mgr.attach_with_replay(&id, att, Some(3), None)
+            .await
+            .unwrap();
         assert_eq!(drain(&mut rx).1, b"");
     }
 
@@ -714,7 +840,7 @@ mod tests {
         let mgr = SessionManager::new(8, 3600, 3600);
         let id = session_with_output(&mgr, b"abc").await;
         let (att, _rx) = attachment(1, "control");
-        match mgr.attach_with_replay(&id, att, Some(10)).await {
+        match mgr.attach_with_replay(&id, att, Some(10), None).await {
             Err(AttachError::Gap(m)) => assert!(m.contains("ahead of the session"), "{m}"),
             other => panic!("expected a gap, got {other:?}"),
         }
@@ -724,7 +850,7 @@ mod tests {
                 .await
         );
         let (att, _rx) = attachment(2, "control");
-        match mgr.attach_with_replay(&id, att, Some(1)).await {
+        match mgr.attach_with_replay(&id, att, Some(1), None).await {
             Err(AttachError::Gap(m)) => {
                 assert!(m.contains("starts at seq 3"), "{m}");
                 assert!(m.contains("last_seq is 1"), "{m}");
@@ -733,7 +859,10 @@ mod tests {
         }
         // Attach (no last_seq) still gets the retained tail, from its start.
         let (att, mut rx) = attachment(3, "control");
-        assert_eq!(mgr.attach_with_replay(&id, att, None).await.unwrap(), 3);
+        assert_eq!(
+            mgr.attach_with_replay(&id, att, None, None).await.unwrap(),
+            3
+        );
         assert_eq!(drain(&mut rx).1.len(), DEFAULT_RING_BUFFER_SIZE);
     }
 
@@ -742,7 +871,7 @@ mod tests {
         let mgr = SessionManager::new(8, 3600, 3600);
         let (att, _rx) = attachment(1, "control");
         assert!(matches!(
-            mgr.attach_with_replay("nope", att, None).await,
+            mgr.attach_with_replay("nope", att, None, None).await,
             Err(AttachError::NotFound)
         ));
     }
@@ -752,7 +881,7 @@ mod tests {
         let mgr = SessionManager::new(8, 3600, 3600);
         let id = session_with_output(&mgr, b"a").await;
         let (att, rx) = attachment(1, "control");
-        mgr.add_attachment(&id, att).await.unwrap();
+        mgr.add_attachment(&id, att, None).await.unwrap();
         assert_eq!(mgr.list().await[0].attached_count, 1);
         drop(rx); // the connection's forwarder ended
         assert!(mgr.push_output(&id, b"b").await);
@@ -763,7 +892,9 @@ mod tests {
         );
         // ...but the output was retained for a later resume.
         let (att, mut rx) = attachment(2, "control");
-        mgr.attach_with_replay(&id, att, Some(1)).await.unwrap();
+        mgr.attach_with_replay(&id, att, Some(1), None)
+            .await
+            .unwrap();
         assert_eq!(drain(&mut rx).1, b"b");
     }
 
@@ -773,15 +904,84 @@ mod tests {
         let id = session_with_output(&mgr, b"").await;
         let (control, _a) = attachment(1, "control");
         let (viewer, _b) = attachment(2, "readonly");
-        mgr.add_attachment(&id, control).await.unwrap();
-        mgr.add_attachment(&id, viewer).await.unwrap();
-        assert!(mgr.may_write(&id, Some(7), 1).await);
-        assert!(!mgr.may_write(&id, Some(7), 2).await, "read-only");
+        mgr.add_attachment(&id, control, None).await.unwrap();
+        mgr.add_attachment(&id, viewer, None).await.unwrap();
+        let write = |conn, channel| mgr.write_input(&id, Some(conn), channel, b"x");
+        assert!(write(7, 1).await.unwrap());
+        assert!(!write(7, 2).await.unwrap(), "read-only");
+        assert!(!write(8, 1).await.unwrap(), "another connection's channel");
+        assert!(!write(7, 99).await.unwrap(), "no such channel");
+    }
+
+    #[tokio::test]
+    async fn a_returning_writer_learns_its_count_and_its_old_attachment_is_cut_off() {
+        let mgr = SessionManager::new(8, 3600, 3600);
+        let id = session_with_output(&mgr, b"").await;
+        let (first, mut first_rx) = attachment(1, "control");
+        let (other, mut other_rx) = attachment(2, "control");
+        mgr.add_attachment(&id, first, Some("w1")).await.unwrap();
+        mgr.attach_with_replay(&id, other, None, Some("w2"))
+            .await
+            .unwrap();
+        let own = drain(&mut other_rx).0.unwrap();
+        assert_eq!(own.input_seq, None, "a new writer has no count to report");
+        assert!(mgr.write_input(&id, Some(7), 1, b"abc").await.unwrap());
+        assert!(mgr.write_input(&id, Some(7), 2, b"12345").await.unwrap());
+
+        // The old connection still looks alive when its writer comes back.
+        let (back, mut back_rx) = attachment(3, "control");
+        mgr.attach_with_replay(&id, back, Some(0), Some("w1"))
+            .await
+            .unwrap();
+        assert_eq!(drain(&mut back_rx).0.unwrap().input_seq, Some(3));
+        assert_eq!(drain(&mut first_rx).2, vec![MsgType::Close]);
         assert!(
-            !mgr.may_write(&id, Some(8), 1).await,
-            "another connection's channel"
+            !mgr.write_input(&id, Some(7), 1, b"late").await.unwrap(),
+            "late bytes on the old connection are dropped"
         );
-        assert!(!mgr.may_write(&id, Some(7), 99).await, "no such channel");
+        assert!(mgr.write_input(&id, Some(7), 2, b"6").await.unwrap());
+        assert!(mgr.write_input(&id, Some(7), 3, b"d").await.unwrap());
+        assert_eq!(mgr.list().await[0].attached_count, 2);
+
+        for (channel, writer, count) in [(4, "w1", 4), (5, "w2", 6)] {
+            let (att, mut rx) = attachment(channel, "control");
+            mgr.attach_with_replay(&id, att, Some(0), Some(writer))
+                .await
+                .unwrap();
+            assert_eq!(drain(&mut rx).0.unwrap().input_seq, Some(count));
+        }
+    }
+
+    #[tokio::test]
+    async fn writers_are_per_user_bounded_and_optional() {
+        let mgr = SessionManager::new(8, 3600, 3600);
+        let id = session_with_output(&mgr, b"").await;
+        let resume = |user: &'static str, writer: Option<String>, mode: &'static str| {
+            let (mut att, mut rx) = attachment(9, mode);
+            att.username = user.into();
+            let (mgr, id) = (&mgr, &id);
+            async move {
+                mgr.attach_with_replay(id, att, None, writer.as_deref())
+                    .await
+                    .unwrap();
+                mgr.detach_channel(id, Some(7), 9).await.unwrap();
+                drain(&mut rx).0.unwrap().input_seq
+            }
+        };
+        let w = |s: &str| Some(s.to_string());
+        assert_eq!(resume("alice", w("w"), "control").await, None);
+        assert_eq!(resume("alice", w("w"), "control").await, Some(0));
+        assert_eq!(resume("bob", w("w"), "control").await, None);
+        assert_eq!(resume("alice", w("w"), "readonly").await, None);
+        assert_eq!(resume("alice", None, "control").await, None);
+        for bad in ["".to_string(), "x".repeat(65)] {
+            assert_eq!(resume("alice", Some(bad.clone()), "control").await, None);
+            assert_eq!(resume("alice", Some(bad), "control").await, None);
+        }
+        for i in 0..MAX_WRITERS {
+            resume("alice", Some(format!("n{i}")), "control").await;
+        }
+        assert_eq!(resume("alice", w("w"), "control").await, None, "forgotten");
     }
 
     #[tokio::test]
@@ -797,7 +997,9 @@ mod tests {
         );
 
         let (att, mut rx) = attachment(9, "control");
-        mgr.attach_with_replay(&id, att, Some(0)).await.unwrap();
+        mgr.attach_with_replay(&id, att, Some(0), None)
+            .await
+            .unwrap();
         let (_, data, rest) = drain(&mut rx);
         assert_eq!(data, b"bye");
         assert_eq!(rest, vec![MsgType::Exit, MsgType::Close]);
@@ -809,7 +1011,7 @@ mod tests {
         let mgr = SessionManager::new(8, 3600, 3600);
         let id = session_with_output(&mgr, b"").await;
         let (att, mut rx) = attachment(1, "control");
-        mgr.add_attachment(&id, att).await.unwrap();
+        mgr.add_attachment(&id, att, None).await.unwrap();
         mgr.finish(&id, 0).await;
         assert_eq!(drain(&mut rx).2, vec![MsgType::Exit, MsgType::Close]);
         assert_eq!(mgr.count().await, 0);
@@ -827,9 +1029,10 @@ mod tests {
             mode: "control".into(),
             username: "bob".into(),
             tx,
+            input_count: None,
         };
-        mgr.add_attachment(&id, mine).await.unwrap();
-        mgr.add_attachment(&id, other).await.unwrap();
+        mgr.add_attachment(&id, mine, None).await.unwrap();
+        mgr.add_attachment(&id, other, None).await.unwrap();
         mgr.detach_connection(7).await;
         assert_eq!(mgr.list().await[0].attached_count, 1);
         assert!(mgr.may_write(&id, Some(8), 2).await);

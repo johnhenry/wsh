@@ -305,6 +305,8 @@ export const TARGETS_FEATURE: 'targets';
 export const RELAY_GATEWAY_FEATURE: 'relay-gateway';
 /** #349: a client that treats a host's `Shutdown` as the host ending the session on purpose (stated in `Hello.features`). */
 export const SHUTDOWN_REASON_FEATURE: 'shutdown-reason';
+/** ServerHello feature (#384): the host counts each writer's input on a resumable session, so input lost with a connection is sent again after a resume. */
+export const INPUT_RESUME_FEATURE: 'input-resume';
 
 // ── Typed (object-mode) RPC channels -- wsh #85 ────────────────────────
 
@@ -515,6 +517,8 @@ export function open(opts?: {
   stdio?: string;
   /** #121: the host's execution target (only to a host that advertises `targets`). */
   target?: string;
+  /** #384: the writer the session's input is counted for (only to a host that advertises `input-resume`). */
+  writerId?: string;
 }): WshMessage;
 
 export function openOk(opts?: {
@@ -577,12 +581,16 @@ export function attach(opts?: {
   token?: Uint8Array;
   mode?: string;
   deviceLabel?: string;
+  /** #384: only to a host that advertises `input-resume`. */
+  writerId?: string;
 }): WshMessage;
 
 export function resume(opts?: {
   sessionId?: string;
   token?: Uint8Array;
   lastSeq?: number;
+  /** #384: only to a host that advertises `input-resume`. */
+  writerId?: string;
 }): WshMessage;
 
 export function rename(opts?: {
@@ -1738,6 +1746,12 @@ export class WshSession {
    */
   readonly seq: number;
 
+  /**
+   * What became of the input that was in flight when the earlier connection dropped (#384); `null` unless this session came
+   * from `resumeSession()`, or from `attachSession()` with `from`.
+   */
+  readonly inputRecovery: WshInputRecovery | null;
+
   /** Called when stdout/stderr data arrives. */
   onData: ((data: Uint8Array) => void) | null;
 
@@ -2056,6 +2070,22 @@ export interface WshOpenSessionOptions {
  */
 export type WshAttachResponse = WshMessage & { readonly session?: WshSession };
 
+/** What a resume did about input that was in flight when the connection dropped (#384). Counts are bytes. */
+export interface WshInputRecovery {
+  /**
+   * `'ok'`: the host has, or is being sent again, everything whose `write()` resolved. `'lost'`: more was missing than the
+   * client had kept; none of it was sent again. `'unknown'`: it could not be compared (a host without `input-resume`, a writer
+   * the host no longer knows, or kept input that was not found), so input sent just before the drop may be missing.
+   */
+  status: 'ok' | 'lost' | 'unknown';
+  /** Missing on the host, and sent again. */
+  resent: number;
+  /** Missing on the host, and not sent again; `null` when `status` is `'unknown'`. */
+  lost: number | null;
+  /** Received by the host although the `write()` rejected. */
+  rejectedButReceived: number;
+}
+
 /** Options for WshClient.attachSession(). */
 export interface WshAttachSessionOptions {
   readOnly?: boolean;
@@ -2067,6 +2097,8 @@ export interface WshAttachSessionOptions {
    * `WshSession.resumeToken`) only if you have it.
    */
   token?: Uint8Array;
+  /** The session this one replaces after its connection dropped: input the host did not get is sent again (#384). Ignored with `readOnly`. */
+  from?: WshSession;
   timeout?: number;
 }
 
@@ -2079,6 +2111,8 @@ export interface WshResumeSessionOptions {
    * `wsh-server` ignores it and replays its whole ring. Default 0.
    */
   lastSeq?: number;
+  /** The session that was lost: needed only when the token is not the very `resumeToken` object of that session (#384). */
+  from?: WshSession;
   timeout?: number;
 }
 
@@ -2484,6 +2518,11 @@ export interface WshClientOptions {
   pingIntervalMs?: number;
   /** How long it waits for a pong before it treats the connection as dead, in milliseconds. */
   pongTimeoutMs?: number;
+  /**
+   * How much recent input to keep in memory per session, in bytes, to send again what a dropped connection lost (#384).
+   * Default 262144. 0 keeps none; a loss is then only reported (`WshSession.inputRecovery`).
+   */
+  inputLogBytes?: number;
 }
 
 export class WshClient {

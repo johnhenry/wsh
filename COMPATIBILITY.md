@@ -57,7 +57,7 @@ Counter-examples this repository has paid for: `ReverseAccept.features` was reje
 
 - A host states what it can do in `ServerHello.features` (and, behind a relay or a bridge, `ReverseAccept.features`); the other side sends
   the new field or message **only** to a peer that stated the feature. Examples: `mcp-call-id`, `mcp-cancel`, `targets`,
-  `relay-multi-operator`, `relay-gateway`, `e2e-sign`, `operator-proof`, `e2e-sealed`, `e2e-session`, `exec-pipes`, `stream-announce`. The names live in
+  `relay-multi-operator`, `relay-gateway`, `e2e-sign`, `operator-proof`, `e2e-sealed`, `e2e-session`, `exec-pipes`, `stream-announce`, `input-resume`. The names live in
   `src/features.mjs` and next to their handlers in the Rust crates; add the new one to both and to the capability matrix in `docs/reference/rust.md`.
 - The receiving side of a feature is built before the sending side is turned on, and a peer that did not state the feature is never
   sent it, **even when it is probably fine**: a peer that predates the feature can only be assumed to reject or ignore it.
@@ -362,6 +362,27 @@ which the relay closes the operator's connection (the JS relay always closed it,
 Not covered: a Rust relay and a peer that did not state `relay-gateway` (the operator stays connected, as since #93); the Rust CLI reverse host
 (it has no grant with an expiry). Tested: `test/gateway-expiry.test.mjs`, the `expiry` tests of `crates/wsh-core/src/gateway/session/tests.rs`,
 `test/rust/wsh-gateway-expiry.test.mjs`, `test/rust/wsh-relay-peer-left.test.mjs` and the `bridges` unit tests.
+
+## Worked case: input lost with a connection is sent again on a resume (#384)
+
+**One feature string and four optional fields.** A host that keeps sessions lists `input-resume` in `ServerHello.features`. Only to such a
+host does a client add `writer_id` to `Open`, `Attach` and `Resume`; only to a client that sent one does a host add `input_seq` to that
+client's own entry in the answering `Presence`. The gate is not optional: a released Rust host decodes the three requests with
+`deny_unknown_fields` and would drop them. Behind a relay the client goes by the features the bridged host itself reported, and sends
+nothing new if it reported none (the relay's own list says nothing about the host).
+
+| Client | Host | What happens |
+| --- | --- | --- |
+| new | new | Input the host did not get is sent again once. A resume with the lost session's own token replaces that session's attachment, which is closed if it was still open. |
+| new | released (JS or Rust) | No new field is sent. The resume works as before, and `inputRecovery.status` is `'unknown'`: input in flight at the drop may be missing. |
+| released (JS or Rust) | new | The client sends no `writer_id`, so nothing is counted, answered or replaced: a session can still be resumed beside a live connection. |
+
+**A behaviour change between two new peers:** before, `resumeSession()` with the token of a session whose connection was still open gave a
+second attachment beside the first. Now it takes the first one's place, because the host cannot tell a connection that is open from one
+that is dead and not yet noticed, and input arriving on both would run twice. `attachSession()` is the call for a second connection.
+
+Tested: `test/input-resume.test.mjs`, the `writer` tests of `crates/wsh-server/src/session/manager.rs` and the input tests under "Resume /
+Attach seq" in `test/rust/wsh-rust-server.test.mjs`.
 
 ## What this policy does not promise
 

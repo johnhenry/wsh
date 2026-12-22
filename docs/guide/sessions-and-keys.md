@@ -103,6 +103,25 @@ tail. `resumeSession()` and `attachSession()` return the `Presence` reply,
 with a non-enumerable `session` property: the `WshSession` to read and write
 the re-attached channel.
 
+Input is covered too. `write()` resolves when the data is handed to the
+connection, so the last thing typed before a drop may never have reached the
+host. The client keeps recent input, and `resumeSession()` sends again exactly
+what the host did not get, each byte once, before anything you write next.
+`resumed.inputRecovery` says what happened:
+
+| `status` | Meaning |
+| --- | --- |
+| `'ok'` | Everything whose `write()` resolved has arrived or is on its way again (`resent` bytes were missing). |
+| `'lost'` | More was missing than the client had kept (256 KiB by default, `new WshClient({ inputLogBytes })`). `lost` bytes did not arrive, and none of them was sent: the tail of a command could be a different command. |
+| `'unknown'` | It cannot be told: the host is older than this feature, or no longer knows this writer. What you typed just before the drop may be missing. |
+
+A resume replaces the connection that was lost. Should that one still be open,
+the host closes it; to have two connections on one session, use
+`attachSession()`. Pass the `resumeToken` object itself, as above: the client
+finds the kept input by it. If you only have a copy (from storage, say), pass
+the old session as `{ from: session }`; after a page reload the kept input is
+gone and the status is `'unknown'`.
+
 Note that `session.close()` and a graceful `client.disconnect()` end a session
 you own. To walk away and keep it running, call `detach()` first (a dropped
 connection also detaches). The host has to opt in to keeping sessions alive:

@@ -698,6 +698,8 @@ pub struct OpenPayload {
     pub stdio: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -777,6 +779,8 @@ pub struct AttachPayload {
     pub mode: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer_id: Option<String>,
 }
 
 fn default_attach_mode() -> String {
@@ -790,6 +794,8 @@ pub struct ResumePayload {
     #[serde(with = "serde_bytes")]
     pub token: Vec<u8>,
     pub last_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1708,6 +1714,8 @@ pub struct AttachmentInfo {
     pub channel_id: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_seq: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

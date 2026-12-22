@@ -2,36 +2,36 @@
   "note": "Browser bundle budget: `npm run size -- --update` rewrites it. A bundle may exceed its gzip figure by 10% before the test fails.",
   "entries": {
     ".": {
-      "raw": 173288,
-      "gzip": 52642
+      "raw": 186245,
+      "gzip": 57692
     },
     "./memory": {
-      "raw": 252349,
-      "gzip": 79158
+      "raw": 268993,
+      "gzip": 85459
     },
     "./host": {
-      "raw": 135890,
-      "gzip": 44602
+      "raw": 143579,
+      "gzip": 47498
     },
     "./reverse": {
-      "raw": 240801,
-      "gzip": 75069
+      "raw": 256131,
+      "gzip": 80853
     },
     "./pipe-relay": {
       "raw": 8195,
       "gzip": 3430
     },
     "./testing": {
-      "raw": 287360,
-      "gzip": 91833
+      "raw": 292417,
+      "gzip": 93789
     },
     "./page": {
-      "raw": 354314,
-      "gzip": 113497
+      "raw": 373970,
+      "gzip": 120701
     },
     "./objects": {
-      "raw": 214175,
-      "gzip": 66204
+      "raw": 226867,
+      "gzip": 70970
     },
     "./objects-types": {
       "raw": 10487,
@@ -46,16 +46,16 @@
       "gzip": 5848
     },
     "./duplex": {
-      "raw": 148120,
-      "gzip": 45015
+      "raw": 160652,
+      "gzip": 49813
     },
     "./address-guard": {
       "raw": 9286,
       "gzip": 3669
     },
     "./gateway": {
-      "raw": 59282,
-      "gzip": 19039
+      "raw": 63495,
+      "gzip": 20259
     },
     "./relay-policy": {
       "raw": 15740,
@@ -70,16 +70,16 @@
       "gzip": 324
     },
     ". (WshClient only)": {
-      "raw": 143802,
-      "gzip": 43339
+      "raw": 156334,
+      "gzip": 48112
     },
     "./address-guard (isPublicAddress only)": {
       "raw": 3144,
       "gzip": 1333
     },
     "./host (createConnectionFactory only)": {
-      "raw": 110258,
-      "gzip": 35926
+      "raw": 117791,
+      "gzip": 38762
     }
   }
 }

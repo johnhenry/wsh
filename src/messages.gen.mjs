@@ -257,7 +257,7 @@ export function authFail({ reason } = {}) {
   };
 }
 
-export function open({ kind, command, cols, rows, env, stdio, target } = {}) {
+export function open({ kind, command, cols, rows, env, stdio, target, writerId } = {}) {
   const msg = { type: MSG.OPEN, kind };
   if (command !== undefined) msg.command = command;
   if (cols !== undefined) msg.cols = cols;
@@ -265,6 +265,7 @@ export function open({ kind, command, cols, rows, env, stdio, target } = {}) {
   if (env !== undefined) msg.env = env;
   if (stdio !== undefined) msg.stdio = stdio;
   if (target !== undefined) msg.target = target;
+  if (writerId !== undefined) msg.writer_id = writerId;
   return msg;
 }
 
@@ -345,20 +346,18 @@ export function pong({ id } = {}) {
   };
 }
 
-export function attach({ sessionId, token, mode = "control", deviceLabel } = {}) {
+export function attach({ sessionId, token, mode = "control", deviceLabel, writerId } = {}) {
   const msg = { type: MSG.ATTACH, session_id: sessionId, mode };
   if (token !== undefined) msg.token = token;
   if (deviceLabel !== undefined) msg.device_label = deviceLabel;
+  if (writerId !== undefined) msg.writer_id = writerId;
   return msg;
 }
 
-export function resume({ sessionId, token, lastSeq } = {}) {
-  return {
-    type: MSG.RESUME,
-    session_id: sessionId,
-    token,
-    last_seq: lastSeq,
-  };
+export function resume({ sessionId, token, lastSeq, writerId } = {}) {
+  const msg = { type: MSG.RESUME, session_id: sessionId, token, last_seq: lastSeq };
+  if (writerId !== undefined) msg.writer_id = writerId;
+  return msg;
 }
 
 export function rename({ sessionId, name } = {}) {

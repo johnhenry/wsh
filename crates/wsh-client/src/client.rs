@@ -1272,6 +1272,7 @@ impl WshClient {
                 env,
                 stdio,
                 target,
+                writer_id: None,
             }),
         };
 
@@ -1374,6 +1375,7 @@ impl WshClient {
                 env: None,
                 stdio: None,
                 target: None,
+                writer_id: None,
             }),
         };
         let response = self.send_and_wait(envelope, MsgType::OpenOk).await?;
@@ -1724,6 +1726,7 @@ impl WshClient {
                 token: token.map(|t| t.to_vec()),
                 mode,
                 device_label: None,
+                writer_id: None,
             }),
         };
 
@@ -1762,6 +1765,7 @@ impl WshClient {
                 session_id: session_id.to_string(),
                 token: token.to_vec(),
                 last_seq,
+                writer_id: None,
             }),
         };
 

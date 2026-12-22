@@ -63,6 +63,12 @@ const INTS = [0, 1, 23, 24, 255, 256, 65535, 65536, 2 ** 32 - 1, 2 ** 32, 2 ** 4
 let ints = 0;
 const nextInt = (min = 0) => { const v = INTS[ints++ % INTS.length]; return v < min ? min : v; };
 
+/**
+ * Integer fields added after the released sides were recorded (#384). They get a fixed sample: drawing from the shared sequence would change
+ * the sample of every later message, and the released sides, which are never re-recorded, could not be compared any more.
+ */
+const ADDED_INTS = { 'AttachmentInfo.input_seq': 2 ** 32 };
+
 function sample(spec, type, depth = 0) {
   const arr = type.match(/^(.*)\[\]$/);
   if (arr) return [sample(spec, arr[1], depth + 1), sample(spec, arr[1], depth + 1)];
@@ -85,7 +91,7 @@ function build(spec, def, full, depth = 0) {
   const out = {};
   for (const f of def.fields) {
     if (!full && !f.required) continue;
-    out[f.name] = sample(spec, f.type, depth);
+    out[f.name] = ADDED_INTS[`${def.name}.${f.name}`] ?? sample(spec, f.type, depth);
   }
   return out;
 }
@@ -118,16 +124,31 @@ export function jsVectors() {
  * A message that gained an optional field after the released sides were recorded (ListenClose.reason, #346): the released encoders could never
  * write it, so `added_since_release` names those fields and `released_shape` is what the current encoders write for the message WITHOUT them.
  * The released sides are compared with `released_shape` (they are never re-recorded); every other check still uses the full current bytes.
+ * A field added to a nested type is named by its path (`attachments[].input_seq`, #384).
  */
 export function withReleasedShape(v) {
   delete v.added_since_release; delete v.released_shape;
   if (!v.js_released) return v;
   const now = cborDecode(Uint8Array.from(Buffer.from(v.js, 'hex')));
   const then = cborDecode(Uint8Array.from(Buffer.from(v.js_released, 'hex')));
-  const added = Object.keys(now).filter((k) => !(k in then)).sort();
-  if (!added.length) return v;
-  const shape = Object.fromEntries(Object.entries(now).filter(([k]) => !added.includes(k)));
-  return { ...v, added_since_release: added, released_shape: hex(cborEncode(shape)) };
+  const added = new Set();
+  const shape = withoutAdded(now, then, '', added);
+  if (!added.size) return v;
+  return { ...v, added_since_release: [...added].sort(), released_shape: hex(cborEncode(shape)) };
+}
+
+/** `now` without the object fields `then` lacks, at any depth; their paths are collected in `added`. */
+function withoutAdded(now, then, path, added) {
+  if (Array.isArray(now) && Array.isArray(then)) return now.map((v, i) => withoutAdded(v, then[i], `${path}[]`, added));
+  const plain = (x) => x !== null && typeof x === 'object' && Object.getPrototypeOf(x) === Object.prototype;
+  if (!plain(now) || !plain(then)) return now;
+  const out = {};
+  for (const [k, v] of Object.entries(now)) {
+    const at = path ? `${path}.${k}` : k;
+    if (k in then) out[k] = withoutAdded(v, then[k], at, added);
+    else added.add(at);
+  }
+  return out;
 }
 
 /** The recorded encoder sides of an existing vector: kept when the JS side is regenerated. */

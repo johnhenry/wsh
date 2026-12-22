@@ -431,6 +431,12 @@ await session.write('ls\n');                // and it is the same process
   -- so `resumeSession()`/`attachSession()` return the Presence with a
   non-enumerable `session` (a `WshSession`) to read and write it. A client that
   ignores that can read the same frames with `addControlListener()`.
+- **Input is counted too** (#384, feature `input-resume`, advertised whenever `sessions` is on). A client names itself as a writer when
+  it opens or attaches (`writer_id`), and the host counts the input bytes it passed to the process for each. A `Resume` naming that
+  writer is answered with the count (`input_seq`), and the client sends again what is missing; the writer's earlier attachment is cut
+  off in the same step and closed, so late bytes on a dying socket never run a second time. The last 64 writers of a session are
+  remembered. A client that names no writer gets the earlier behaviour: nothing is counted, and a session can be resumed beside a
+  connection that is still open. See [Input in flight when the connection drops](client.md#input-in-flight-when-the-connection-drops).
 - **Several connections** may attach to one session (up to 16): output fans out
   to all of them, `attachSession(id, { readOnly: true })` attaches a viewer whose
   input is dropped, and every change in who is attached is broadcast as `Presence`

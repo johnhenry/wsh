@@ -8,7 +8,8 @@
  * reverse mode (client registers as a peer for incoming connections).
  */
 
-import { MCP_CALL_ID_FEATURE, MCP_CANCEL_FEATURE, STREAM_ANNOUNCE_FEATURE, EXEC_PIPES_FEATURE, TARGETS_FEATURE, SESSION_SEAL_FEATURE, SESSION_SEAL_REQUIRED_FEATURE, RELAY_GATEWAY_FEATURE, SHUTDOWN_REASON_FEATURE } from './features.mjs';
+import { MCP_CALL_ID_FEATURE, MCP_CANCEL_FEATURE, STREAM_ANNOUNCE_FEATURE, EXEC_PIPES_FEATURE, TARGETS_FEATURE, SESSION_SEAL_FEATURE, SESSION_SEAL_REQUIRED_FEATURE, RELAY_GATEWAY_FEATURE, SHUTDOWN_REASON_FEATURE, INPUT_RESUME_FEATURE } from './features.mjs';
+import { InputLog, DEFAULT_INPUT_LOG_BYTES } from './input-log.mjs';
 import { WebTransportTransport, normalizeWebTransportOptions, normalizeCloseInfo } from './transport.mjs';
 import { clientChannelBinding, offeredKinds, TLS_EXPORTER_LABEL, TLS_EXPORTER_LENGTH } from './channel-binding.mjs';
 import { WebSocketTransport } from './transport-ws.mjs';
@@ -81,7 +82,14 @@ const DEFAULT_OPEN_TIMEOUT   = 10_000;  // ms
 const FS_RPC_OPS = new Set(['stat', 'list', 'read', 'write', 'mkdir', 'remove', 'rename']);
 
 // The feature strings live in features.mjs (a host names them without importing this file); re-exported here.
-export { MCP_CALL_ID_FEATURE, MCP_CANCEL_FEATURE, STREAM_ANNOUNCE_FEATURE, EXEC_PIPES_FEATURE, TARGETS_FEATURE, RELAY_GATEWAY_FEATURE, SHUTDOWN_REASON_FEATURE };
+export { MCP_CALL_ID_FEATURE, MCP_CANCEL_FEATURE, STREAM_ANNOUNCE_FEATURE, EXEC_PIPES_FEATURE, TARGETS_FEATURE, RELAY_GATEWAY_FEATURE, SHUTDOWN_REASON_FEATURE, INPUT_RESUME_FEATURE };
+
+/**
+ * The input kept for a session, found by the token object its owner holds (`WshSession.resumeToken`), so that `resumeSession()` on any
+ * client finds it (#384). By identity, not by value: two writers of one session in one page may hold equal tokens.
+ * @type {WeakMap<Uint8Array, InputLog>}
+ */
+const inputLogs = new WeakMap();
 
 /** `target` must be a non-empty string, and only a host that advertises `targets` may be sent one (#121). */
 function assertTargetUsable(client, target, who) {
@@ -392,6 +400,9 @@ export class WshClient {
    * `ReverseAccept.features`; `null` when no bridge is up or the peer stated none.
    */
   #bridgedFeatures = null;
+  /** Whether a relay bridge to a host is up, also when that host did not say what it supports. */
+  #bridged = false;
+  #inputLogBytes = DEFAULT_INPUT_LOG_BYTES;
 
   /** @type {GatewayConnections|null} Created by the first openUnix()/openEndpoint()/openTcp()/listenUnix(). */
   #gateway = null;
@@ -414,7 +425,17 @@ export class WshClient {
   #pingIntervalMs = DEFAULT_PING_INTERVAL;
   #pongTimeoutMs = DEFAULT_PONG_TIMEOUT;
 
-  constructor({ transportFactories, pingIntervalMs, pongTimeoutMs } = {}) {
+  /**
+   * @param {object} [options]
+   * @param {Record<string, () => import('./transport.mjs').WshTransport>} [options.transportFactories] - by transport name (`wt`, `ws`)
+   * @param {number} [options.pingIntervalMs]
+   * @param {number} [options.pongTimeoutMs]
+   * @param {number} [options.inputLogBytes=262144] - How much recent input to keep in memory per session, to send again what a dropped
+   *   connection lost (#384). 0 keeps none; a loss is then only reported.
+   */
+  constructor({ transportFactories, pingIntervalMs, pongTimeoutMs, inputLogBytes = DEFAULT_INPUT_LOG_BYTES } = {}) {
+    if (!Number.isSafeInteger(inputLogBytes) || inputLogBytes < 0) throw new TypeError('WshClient: inputLogBytes must be a non-negative integer');
+    this.#inputLogBytes = inputLogBytes;
     this.#transportFactories = transportFactories || {
       wt: () => new WebTransportTransport(),
       ws: () => new WebSocketTransport(),
@@ -933,9 +954,10 @@ export class WshClient {
       command = protocol;
     }
     const requestedChannelId = this._nextChannelId();
+    const inputLog = (type === 'pty' || type === 'exec') && this.#hostCountsInput() ? new InputLog(this.#inputLogBytes) : null;
 
     await this.#transport.sendControl(
-      openMsg({ kind: type, command, cols, rows, env, stdio: stdio === 'pipes' ? 'pipes' : undefined, target })
+      openMsg({ kind: type, command, cols, rows, env, stdio: stdio === 'pipes' ? 'pipes' : undefined, target, writerId: inputLog?.id })
     );
 
     // Registered as a dedicated pending-open (not the generic
@@ -948,6 +970,7 @@ export class WshClient {
         kind: type,
         primer,
         attach,
+        inputLog,
         requestedChannelId,
         resolve,
         reject,
@@ -959,6 +982,14 @@ export class WshClient {
       }, timeout);
       this.#pendingOpens.push(entry);
     });
+  }
+
+  /**
+   * Whether the host at the other end takes `writer_id`. Behind a relay only that host's own statement counts: `hasFeature()` falls back to
+   * the relay's list when the host said nothing, and a released Rust host drops a message with a field it does not know.
+   */
+  #hostCountsInput() {
+    return (this.#bridged ? this.#bridgedFeatures ?? [] : this.#serverFeatures).includes(INPUT_RESUME_FEATURE);
   }
 
   /** Refuse an `rpc` open the host did not advertise, before any bytes are sent (wsh #85). */
@@ -1087,6 +1118,9 @@ export class WshClient {
    * @param {object} [opts]
    * @param {boolean} [opts.readOnly=false] - Attach in read-only mode
    * @param {Uint8Array} [opts.token] - Session-scoped token (optional; see above)
+   * @param {WshSession} [opts.from] - The session this one replaces, after its connection dropped: its writer moves here and
+   *   input the host did not get is sent again, as `resumeSession()` does (see `WshSession.inputRecovery`). Without it the
+   *   attachment is a new writer beside the others. Ignored with `readOnly`.
    * @param {number} [opts.timeout] - Timeout in ms
    * @returns {Promise<object>} Server's PRESENCE response. Against a host that
    *   assigns the attachment a channel (`@johnhenry/wsh/server` with `sessions`)
@@ -1094,13 +1128,16 @@ export class WshClient {
    *   `WshSession` receiving the replay and live output (`onData`, `write()`,
    *   `resize()`, `onExit`), whose `seq` is the position to resume from next time.
    */
-  async attachSession(targetSessionId, { readOnly = false, token, timeout = DEFAULT_OPEN_TIMEOUT } = {}) {
+  async attachSession(targetSessionId, { readOnly = false, token, from, timeout = DEFAULT_OPEN_TIMEOUT } = {}) {
     this.#assertAuthenticated('attachSession');
 
     const attachMode = readOnly ? 'readonly' : 'control';
+    const log = readOnly || !this.#hostCountsInput() ? null : from?._inputLog ?? new InputLog(this.#inputLogBytes);
+    // A token object names one writer (see `inputLogs`), and this attachment is another one than the token's.
+    const ownToken = token instanceof Uint8Array ? token.slice() : token;
     return this.#attachOrResume(
-      targetSessionId, token, attachMsg({ sessionId: targetSessionId, token, mode: attachMode }),
-      timeout, 'attach', 'Failed to attach',
+      targetSessionId, ownToken, attachMsg({ sessionId: targetSessionId, token, mode: attachMode, writerId: log?.id }),
+      timeout, 'attach', 'Failed to attach', log, !!from && !readOnly,
     );
   }
 
@@ -1108,8 +1145,9 @@ export class WshClient {
    * Send an Attach/Resume and wait for the Presence that answers it.
    * @private
    */
-  async #attachOrResume(sessionId, token, msg, timeout, what, failure) {
-    const pending = { sessionId, token };
+  async #attachOrResume(sessionId, token, msg, timeout, what, failure, log, recover) {
+    if (log && token instanceof Uint8Array) inputLogs.set(token, log);
+    const pending = { sessionId, token, log, attempt: log?.nextAttempt(), recover };
     this.#pendingAttaches.push(pending);
     try {
       await this.#transport.sendControl(msg);
@@ -1152,16 +1190,23 @@ export class WshClient {
    *   A host with a bounded history replays only what follows and refuses a
    *   position older than it still holds (use `attachSession()` then); the Rust
    *   `wsh-server` ignores it and replays its whole ring.
+   * @param {WshSession} [opts.from] - The session that was lost. Needed only when `token` is not the very `resumeToken` object of
+   *   that session (a copy, or one read back from storage), which is how its kept input is found otherwise.
    * @param {number} [opts.timeout=10000] - Timeout in ms
+   *
+   * Input whose `write()` had resolved but which never reached the host is sent again first, each byte once
+   * (`WshSession.inputRecovery` says what happened). The resumed session takes the place of the lost one: if that is in fact
+   * still connected, the host closes it. Use `attachSession()` to have both.
    * @returns {Promise<object>} Server's PRESENCE response, with a non-enumerable
    *   `session` exactly as for `attachSession()`.
    */
-  async resumeSession(targetSessionId, token, { lastSeq = 0, timeout = DEFAULT_OPEN_TIMEOUT } = {}) {
+  async resumeSession(targetSessionId, token, { lastSeq = 0, from, timeout = DEFAULT_OPEN_TIMEOUT } = {}) {
     this.#assertAuthenticated('resumeSession');
+    const log = this.#hostCountsInput() ? from?._inputLog ?? inputLogs.get(token) ?? new InputLog(this.#inputLogBytes) : null;
 
     return this.#attachOrResume(
-      targetSessionId, token, resumeMsg({ sessionId: targetSessionId, token, lastSeq }),
-      timeout, 'resume', 'Failed to resume',
+      targetSessionId, token, resumeMsg({ sessionId: targetSessionId, token, lastSeq, writerId: log?.id }),
+      timeout, 'resume', 'Failed to resume', log, true,
     );
   }
 
@@ -1256,6 +1301,7 @@ export class WshClient {
     this.#stopPing();
     this.#state = STATE_CLOSED;
     this.#bridgedFeatures = null;
+    this.#bridged = false;
     this.#bridgeStatedLossless = false;
     this.#bridgeLosslessGuaranteed = false;
     this.#gateway?.abandonAll('client disconnected');
@@ -1691,6 +1737,7 @@ export class WshClient {
       // The relay's SERVER_HELLO describes the relay, not the host behind the
       // bridge: when that host says what it supports, feature gates
       // (file-write, file-rename, mcp-call-id) follow it instead.
+      this.#bridged = true;
       this.#bridgedFeatures = Array.isArray(response.features) && response.features.every((f) => typeof f === 'string')
         ? [...response.features]
         : null;
@@ -3470,6 +3517,10 @@ export class WshClient {
           stderrChannelId: msg.stderr_channel_id,
         }
       );
+      if (pending.inputLog) {
+        session._logInput(pending.inputLog);
+        if (msg.token instanceof Uint8Array) inputLogs.set(msg.token, pending.inputLog);
+      }
       this.#sessions.set(serverChannelId, session);
       // stderr of a pipes session arrives on its own channel id; route it to the same session.
       if (session.stderrChannelId !== undefined) this.#sessions.set(session.stderrChannelId, session);
@@ -3526,6 +3577,7 @@ export class WshClient {
         session._setSeq(Number.isSafeInteger(own.seq) ? own.seq : 0);
         this.#sessions.set(own.channel_id, session);
         session._activateVirtual((m) => this.sendRelayControl(m));
+        session._takeOverInput(pending.log, pending.attempt, own.input_seq, pending.recover);
         Object.defineProperty(msg, 'session', { value: session, enumerable: false });
       }
     }
@@ -3753,6 +3805,7 @@ export class WshClient {
     this.#state = STATE_CLOSED;
     this.#closeInfo = normalizeCloseInfo(info);
     this.#bridgedFeatures = null;
+    this.#bridged = false;
     this.#bridgeStatedLossless = false;
     this.#bridgeLosslessGuaranteed = false;
     this.#gateway?.abandonAll('transport closed');

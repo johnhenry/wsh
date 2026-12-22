@@ -58,10 +58,10 @@ describe('golden vectors: what the encoders emit, the strict decoder accepts', (
       const js = cborDecode(bytes(v.js));
       for (const side of ['rust', 'rust_released', 'js_released']) {
         const other = cborDecode(bytes(v[side]));
-        // A field added after the released sides were recorded (#346) is absent there, and only there.
-        for (const k of Object.keys(js)) {
-          if (side.endsWith('_released') && v.added_since_release?.includes(k)) { assert.equal(other[k], undefined, `${v.name}/${v.kind}.${k} (${side})`); continue; }
-          assert.deepEqual(other[k], js[k], `${v.name}/${v.kind}.${k} (${side})`);
+        // A field added after the released sides were recorded (#346, #384) is absent there, and only there.
+        const expected = side.endsWith('_released') && v.released_shape ? cborDecode(bytes(v.released_shape)) : js;
+        for (const k of new Set([...Object.keys(js), ...Object.keys(expected)])) {
+          assert.deepEqual(other[k], expected[k], `${v.name}/${v.kind}.${k} (${side})`);
         }
       }
     }
@@ -84,12 +84,22 @@ describe('golden vectors: what the encoders emit, the strict decoder accepts', (
 
   it('a field added since the released sides were recorded is named, optional, and the released shape is the current message without it', () => {
     const added = doc.vectors.filter((v) => v.added_since_release);
-    assert.deepEqual(added.map((v) => `${v.name}/${v.kind}:${v.added_since_release}`), ['ListenClose/full:reason']);
+    assert.deepEqual(added.map((v) => `${v.name}/${v.kind}:${v.added_since_release}`), [
+      'Open/full:writer_id', 'Attach/full:writer_id', 'Resume/full:writer_id',
+      'Presence/min:attachments[].input_seq', 'Presence/full:attachments[].input_seq', // a nested type is always sampled in full
+      'ListenClose/full:reason',
+    ]);
+    const spec = readSpec();
     for (const v of added) {
       const now = cborDecode(bytes(v.js));
-      for (const k of v.added_since_release) delete now[k];
+      for (const path of v.added_since_release) {
+        const [list, nested] = path.split('[].');
+        if (nested) for (const item of now[list]) { assert.ok(nested in item); delete item[nested]; } else delete now[path];
+        const def = spec.messages.find((m) => m.name === v.name);
+        const type = nested && spec.nested[def.fields.find((f) => f.name === list).type.replace('[]', '')];
+        assert.equal((type || def).fields.find((f) => f.name === (nested ?? path)).required, false, `${v.name}.${path}: optional`);
+      }
       assert.equal(hex(cborEncode(now)), v.released_shape, v.name);
-      assert.ok(!doc.vectors.find((m) => m.name === v.name && m.kind === 'min').js.includes(hex(new TextEncoder().encode(v.added_since_release[0]))), `${v.name}: optional (absent from min)`);
     }
   });
 

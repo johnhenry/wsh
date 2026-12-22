@@ -35,6 +35,13 @@ export const EXEC_PIPES_FEATURE = 'exec-pipes';
 export const TARGETS_FEATURE = 'targets';
 
 /**
+ * ServerHello feature (#384): this host counts the input bytes of each writer of a resumable session, so that input lost with a
+ * connection is sent again after a resume. `Open`, `Attach` and `Resume` take an optional `writer_id`, and the Presence answering an
+ * Attach/Resume carries `input_seq`. Negotiated rather than assumed: the Rust types deny unknown fields.
+ */
+export const INPUT_RESUME_FEATURE = 'input-resume';
+
+/**
  * Relay and reverse-host feature (#289): the gateway's requests (`OpenTcp`, `OpenUdp`, `ResolveDns`, `ListenRequest` and their
  * answers: the spec's `relay.gateway_forwardable`) cross a relay bridge. A relay lists it in `ServerHello.features`; a reverse host
  * whose owner turned its gateway on lists it in `ReverseAccept.features`. The relay carries those messages only for a bridge whose
