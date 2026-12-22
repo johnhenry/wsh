@@ -1031,6 +1031,7 @@ impl WshServer {
         session_id: &str,
         mode: &str,
         from: Option<u64>,
+        writer_id: Option<&str>,
     ) -> WshResult<Option<Envelope>> {
         let error = |code: u32, message: String| {
             Ok(Some(Envelope {
@@ -1046,10 +1047,11 @@ impl WshServer {
             mode: mode.to_string(),
             username: ctx.username.clone(),
             tx: att_tx,
+            input_count: None,
         };
         match self
             .sessions
-            .attach_with_replay(session_id, attachment, from)
+            .attach_with_replay(session_id, attachment, from, writer_id)
             .await
         {
             Ok(start_seq) => {
@@ -2679,6 +2681,9 @@ impl WshServer {
             // pipes (separate stderr, stdin EOF); see spec Open.stdio. Advertised
             // rather than assumed: OpenPayload is deny_unknown_fields.
             "exec-pipes".to_string(),
+            // `writer_id` on Open / Attach / Resume, answered with `input_seq`
+            // (wsh #384): input lost with a connection can be sent again.
+            "input-resume".to_string(),
         ];
         if self.gateway_enabled {
             features.push("gateway".to_string());
@@ -3379,7 +3384,8 @@ impl WshServer {
                 } else {
                     "control"
                 };
-                self.attach_to_session(ctx, &p.session_id, mode, None).await
+                self.attach_to_session(ctx, &p.session_id, mode, None, p.writer_id.as_deref())
+                    .await
             }
             (MsgType::SessionListRequest, Payload::SessionListRequest(_)) => {
                 let all_sessions = self.sessions.list().await;
@@ -3471,8 +3477,14 @@ impl WshServer {
                 }
                 // `last_seq` is the cumulative number of output bytes the
                 // client has received: only what follows it is replayed.
-                self.attach_to_session(ctx, &p.session_id, "control", Some(p.last_seq))
-                    .await
+                self.attach_to_session(
+                    ctx,
+                    &p.session_id,
+                    "control",
+                    Some(p.last_seq),
+                    p.writer_id.as_deref(),
+                )
+                .await
             }
 
             // ── Channel management ──────────────────────────────────
@@ -3682,7 +3694,9 @@ impl WshServer {
                                             mode: "control".into(),
                                             username: ctx.username.clone(),
                                             tx: att_tx,
+                                            input_count: None,
                                         },
+                                        p.writer_id.as_deref(),
                                     )
                                     .await
                                 {
@@ -3871,22 +3885,19 @@ impl WshServer {
                     // Only a control attachment of THIS connection writes to the
                     // session (a read-only viewer, or a channel id that belongs to
                     // another connection, does not).
-                    if !self
+                    match self
                         .sessions
-                        .may_write(&sid, ctx.conn_id, p.channel_id)
+                        .write_input(&sid, ctx.conn_id, p.channel_id, &p.data)
                         .await
                     {
-                        warn!(channel_id = p.channel_id, session_id = %sid, "SessionData refused: not a control attachment of this connection");
-                        return Ok(None);
-                    }
-                    self.sessions.touch(&sid).await;
-                    let data = p.data.clone();
-                    if let Err(e) = self
-                        .sessions
-                        .with_session(&sid, |session| session.io.write_input(&data))
-                        .await
-                    {
-                        warn!(channel_id = p.channel_id, session_id = %sid, error = %e, "PTY write failed");
+                        Ok(true) => self.sessions.touch(&sid).await,
+                        Ok(false) => {
+                            warn!(channel_id = p.channel_id, session_id = %sid, "SessionData refused: not a control attachment of this connection")
+                        }
+                        Err(e) => {
+                            self.sessions.touch(&sid).await;
+                            warn!(channel_id = p.channel_id, session_id = %sid, error = %e, "PTY write failed");
+                        }
                     }
                 } else {
                     warn!(channel_id = p.channel_id, "SessionData for unknown channel");
@@ -4400,7 +4411,8 @@ impl WshServer {
                             "readonly"
                         };
                         info!(session_id = %session_id, mode, "guest joined session");
-                        self.attach_to_session(ctx, &session_id, mode, None).await
+                        self.attach_to_session(ctx, &session_id, mode, None, None)
+                            .await
                     }
                     Some(_) => {
                         // Token exists but expired or revoked
@@ -4691,6 +4703,7 @@ impl WshServer {
                             username: Some(format!("copilot:{}", p.model)),
                             channel_id: None,
                             seq: None,
+                            input_seq: None,
                         }],
                     }),
                 }))

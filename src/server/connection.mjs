@@ -25,7 +25,7 @@ import {
   generateNonce, verifyChallenge, fingerprint, importPublicKeyRaw,
 } from '../auth.mjs';
 import { FILE_CHUNK_BYTES, MAX_ATTACHMENTS } from './constants.mjs';
-import { MCP_CALL_ID_FEATURE, MCP_CANCEL_FEATURE, RELAY_GATEWAY_FEATURE, SESSION_SEAL_FEATURE, SESSION_SEAL_REQUIRED_FEATURE, TARGETS_FEATURE, SHUTDOWN_REASON_FEATURE } from '../features.mjs';
+import { MCP_CALL_ID_FEATURE, MCP_CANCEL_FEATURE, RELAY_GATEWAY_FEATURE, SESSION_SEAL_FEATURE, SESSION_SEAL_REQUIRED_FEATURE, TARGETS_FEATURE, SHUTDOWN_REASON_FEATURE, INPUT_RESUME_FEATURE } from '../features.mjs';
 import { TARGET_NAME_RE } from '../host-backends.mjs';
 import { RpcChannel, RPC_FEATURE, RPC_VIRTUAL_FEATURE, RPC_MAX_MESSAGE_PREFIX, rpcProtocolFeature } from '../rpc.mjs';
 import { RpcCreditLink, rpcChannelOfCredit, rpcCreditId } from '../rpc-virtual.mjs';
@@ -66,6 +66,7 @@ export function hostFeatures(cfg, { dataStreams = true } = {}) {
     features.push(TARGETS_FEATURE);
     if (!cfg.files && [...cfg.targets.values()].some((t) => t.files)) features.push('file-transfer', 'file-write', 'file-rename');
   }
+  if (cfg.sessions) features.push(INPUT_RESUME_FEATURE); // #384: input is counted per writer, so what a drop lost can be sent again
   if (cfg.onShare) features.push(SHARES_FEATURE); // #159: this host can use folders the operator's client offers
   // End-to-end encryption (#90) is the virtual-mode EncryptedFrame layer, so it is offered where there are no
   // client-opened streams: over a relay bridge.
@@ -1083,6 +1084,10 @@ export function createConnectionFactory(cfg) {
           await send(closeMsg({ channelId }));
         }),
         flush: () => out,
+        replaced() {
+          channels.get(channelId)?.detach?.();
+          void enqueue(() => send(closeMsg({ channelId })));
+        },
       };
     }
 
@@ -1091,7 +1096,7 @@ export function createConnectionFactory(cfg) {
       const control = () => att.mode === 'control';
       const ch = {
         session: hosted, attachment: att,
-        input: (d) => { if (control()) hosted.handlers.input?.(d); },
+        input: (d) => { if (control()) hosted.input(att, d); },
         resize: (c, r) => { if (control()) hosted.handlers.resize?.(c, r); },
         signal: (name) => { if (control()) hosted.handlers.signal?.(name); },
         // The client closed the channel: the session's owner ends it, anyone else just leaves it.
@@ -1118,7 +1123,11 @@ export function createConnectionFactory(cfg) {
         return fail(2, 'unknown session or not authorized');
       }
       if ([...channels.values()].some((c) => c.session === s)) return fail(3, 'already attached to this session on this connection');
-      if (s.attachments.size >= MAX_ATTACHMENTS) return fail(3, 'too many attachments to this session');
+      const mode = !isResume && /^(readonly|read|view|ro)$/i.test(String(m.mode ?? '')) ? 'readonly' : 'control';
+      const channelId = state.nextChannel + 1;
+      const att = virtualAttachment(s, channelId, mode);
+      const writerId = mode === 'control' ? m.writer_id : undefined;
+      if (s.attachments.size - (s.replacesAttachment(att, writerId) ? 1 : 0) >= MAX_ATTACHMENTS) return fail(3, 'too many attachments to this session');
       if (channels.size >= MAX_CHANNELS) return fail(3, 'too many open channels');
 
       let from = s.ring.start;
@@ -1131,19 +1140,20 @@ export function createConnectionFactory(cfg) {
         }
         from = last;
       }
-      const mode = !isResume && /^(readonly|read|view|ro)$/i.test(String(m.mode ?? '')) ? 'readonly' : 'control';
-      const channelId = ++state.nextChannel;
-      const att = virtualAttachment(s, channelId, mode);
+      state.nextChannel = channelId;
       attachedChannel(s, att);
+      // #384: from here on nothing the writer sent on an earlier connection reaches the process, so the count is final.
+      const { inputSeq, previous } = s.takeWriter(att, writerId);
 
       // Reply, replay, then (if the process is already over) its exit -- all before any live output,
       // which only reaches `att` once `s.attach(att)` registers it, after these are queued.
-      const self = { session_id: s.id, mode, username: state.username, channel_id: channelId, seq: from };
-      att.notify({ attachments: [self, ...s.roster()] });
+      const self = { session_id: s.id, mode, username: state.username, channel_id: channelId, seq: from, ...(inputSeq !== undefined ? { input_seq: inputSeq } : {}) };
+      att.notify({ attachments: [self, ...s.roster(previous)] });
       const replay = s.ring.read(from);
       for (let off = 0; off < replay.byteLength; off += REPLAY_CHUNK_BYTES) att.write(replay.subarray(off, off + REPLAY_CHUNK_BYTES));
       if (s.state === 'exited') att.exit(s.exitCode ?? 0);
       else s.attach(att);
+      previous?.replaced?.(); // after `att` is attached, so the session is never unattended in between
       log(`${isResume ? 'resumed' : `attached (${mode})`} session ${s.id.slice(0, 8)} on channel ${channelId} from seq ${from}`);
     }
 
@@ -1189,6 +1199,9 @@ export function createConnectionFactory(cfg) {
       const inputCbs = [];
       const endCbs = [];
       const signalCbs = [];
+      /** Hosted: this connection's attachment (set below). */
+      let att = null;
+      const input = (d) => { if (hosted) hosted.input(att, d); else for (const cb of inputCbs) cb(d); };
 
       const signalTo = (name) => {
         const n = name.replace(/^SIG/, '').toUpperCase();
@@ -1205,11 +1218,12 @@ export function createConnectionFactory(cfg) {
             // A client that primes (see header) sends one lone 0x00 first.
             if (!primerChecked) {
               primerChecked = true;
-              if (d.byteLength === 1 && d[0] === 0) return;
+              if (d.byteLength === 1 && d[0] === 0) { hosted?.countInput(att, 1); return; }
             }
-            if (d.byteLength) for (const cb of inputCbs) cb(d);
+            if (d.byteLength) input(d);
           };
-          s.onEnd = () => { for (const cb of endCbs) cb(); };
+          // The end of a stream whose writer has moved on is not the end of that writer's input.
+          s.onEnd = () => { if (!att?.fenced) for (const cb of endCbs) cb(); };
           // A hosted session outlives its stream; an unhosted one dies with it.
           s.onReset = () => { if (!hosted) abort.abort(); };
           const pending = buffered.splice(0);
@@ -1220,7 +1234,7 @@ export function createConnectionFactory(cfg) {
       channels.set(channelId, ch);
       if (dataStreams) pendingStreams.push(channelId);
       // No client-opened streams on this connection (a relay bridge): stdin arrives as SessionData.
-      else ch.input = (d) => { for (const cb of inputCbs) cb(d); };
+      else ch.input = input;
 
       let timer = null;
       if (b.execOptions.timeoutMs > 0) timer = setTimeout(() => abort.abort(), b.execOptions.timeoutMs);
@@ -1248,13 +1262,15 @@ export function createConnectionFactory(cfg) {
       };
 
       if (hosted) {
-        const att = {
+        att = {
           connId: cid, channelId, mode: 'control', username: state.username, principal: principalKey(),
           write: toStream,
           notify: (msg) => send(presenceMsg(msg)),
           exit: (code) => closeStream(code),
           flush: () => wq,
+          replaced() { ch.detach(); void send(closeMsg({ channelId })); },
         };
+        hosted.takeWriter(att, m.writer_id);
         hosted.handlers = {
           input: (d) => { for (const cb of inputCbs) cb(d); },
           inputEnd: () => { for (const cb of endCbs) cb(); },
@@ -1446,6 +1462,7 @@ export function createConnectionFactory(cfg) {
         hosted.handlers = ctl;
         const att = virtualAttachment(hosted, channelId, 'control');
         attachedChannel(hosted, att);
+        hosted.takeWriter(att, m.writer_id);
         proc.onData((d) => hosted.push(Uint8Array.from(toBytes(d))));
         proc.onExit(({ exitCode }) => hosted.finish(exitCode ?? 0));
         const opened = send(openOk({

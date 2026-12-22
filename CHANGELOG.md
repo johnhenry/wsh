@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.68.0 (2026-12-22; the Rust side is in the next `rust-v*` release after `rust-v0.33.0`)
+
+### Fixed
+
+- Terminal input in flight when the connection dropped was lost without a word: `write()` had resolved, `resumeSession()` succeeded, and
+  the process never got it (#384). The host now counts the input it passed to the process, for each writer, and the client sends again
+  exactly what is missing, once and in order, before anything new. `WshSession.inputRecovery` says what happened (`status` `'ok'`,
+  `'lost'` or `'unknown'`, with byte counts). `attachSession(id, { from: session })` does the same after a resume refused for an output
+  gap. In `@johnhenry/wsh/server` and `createMemoryHost` with `sessions`, and in the Rust `wsh-server`.
+- The client keeps the newest 256 KiB of input per session in memory for this; `new WshClient({ inputLogBytes })` changes it, and 0 keeps
+  none. If more than that is missing nothing is sent again, and the loss is reported.
+
+### Changed
+
+- `resumeSession()` with the token of a session whose connection is still open now takes that session's place instead of joining it: the
+  host closes the earlier attachment, and `write()` on it rejects. Use `attachSession()` to have both.
+
+### Protocol
+
+- New feature `input-resume`; optional `writer_id` on `Open`, `Attach` and `Resume`, and `input_seq` on `AttachmentInfo`. Released peers
+  are sent none of it and behave as before.
+
+Not covered: end-to-end encrypted input (`enableE2E()`) is counted and a loss reported, but it is never kept or sent again; `closeStdin()`,
+resizes and signals are not repeated; kept input does not survive a page reload. The Rust client does not take part: its
+`resume_session()` returns no session to type into.
+
 ## Rust `rust-v0.33.0` (npm unchanged at 0.67.3)
 
 No change to the commands themselves: this release is for how they are built and found.

@@ -1559,7 +1559,8 @@ describe('Rust wsh-server Resume / Attach seq (wsh #79)', () => {
     const total = Buffer.byteLength(r1.text);
 
     const second = await connectDroppable(server, keys);
-    const viaResume = await second.client.resumeSession(s1.sessionId, s1.resumeToken, { lastSeq: 0 });
+    // A copy of the token: with the very object, the client takes this for s1 coming back, and the host closes s1's attachment (#384).
+    const viaResume = await second.client.resumeSession(s1.sessionId, s1.resumeToken.slice(), { lastSeq: 0 });
     const rr = record(viaResume.session);
     await until(() => Buffer.byteLength(rr.text) === total, 'the full replay');
     assert.equal(rr.text, r1.text);
@@ -1634,6 +1635,71 @@ describe('Rust wsh-server Resume / Attach seq (wsh #79)', () => {
     assert.equal(r2.text, 'two\n');
     assert.equal(r2.exit, 3);
     await until(() => r2.closed, 'close');
+  });
+
+  // Input in flight when the socket drops (#384): the writer's count comes back as `input_seq` and the client sends the rest again.
+  /** Make the client's input vanish on its way out, as on a dying link: `write()` still resolves. Returns the lost messages. */
+  const loseInput = (client) => {
+    const lost = [];
+    const transport = client._transport;
+    const send = transport.sendControl.bind(transport);
+    transport.sendControl = async (m) => { if (m.type === MSG.SESSION_DATA) lost.push(m); else await send(m); };
+    lost.deliver = async () => { for (const m of lost.splice(0)) await send(m); };
+    return lost;
+  };
+  const READER = 'stty -echo -opost; echo ready; while read l; do echo "ran $l"; done';
+
+  it('input lost with the socket is sent again on resume, once, over repeated drops and with a second writer', async () => {
+    const keys = await makeKeyPair();
+    const server = await startServer([keys.publicKeySSH]);
+    servers.push(server);
+
+    const watcher = await connectDroppable(server, keys);
+    let c = await connectDroppable(server, keys);
+    let s = await c.client.openSession({ type: 'pty', command: READER });
+    const { sessionId, resumeToken } = s;
+    const second = (await watcher.client.attachSession(sessionId)).session;
+    const seen = record(second);
+    await until(() => seen.text.includes('ready\n'), 'the reader');
+    const want = ['ready'];
+    for (let round = 0; round < 2; round++) { // the server limits logins per minute
+      await s.write(`${round} arrives\n`);
+      await until(() => seen.text.includes(`ran ${round} arrives\n`), 'live input');
+      await second.write(`${round} other\n`);
+      await until(() => seen.text.includes(`ran ${round} other\n`), 'the other writer');
+      loseInput(c.client);
+      await s.write(`${round} lost\n`);
+      await c.drop();
+      c = await connectDroppable(server, keys);
+      s = (await c.client.resumeSession(sessionId, resumeToken, { lastSeq: 0 })).session;
+      assert.deepEqual(s.inputRecovery, { status: 'ok', resent: 7, lost: 0, rejectedButReceived: 0 });
+      await until(() => seen.text.includes(`ran ${round} lost\n`), 'the lost input');
+      want.push(`ran ${round} arrives`, `ran ${round} other`, `ran ${round} lost`);
+    }
+    assert.deepEqual(seen.text.split('\n').slice(0, -1), want);
+  });
+
+  it('input that turns up on the old connection after the resume does not run twice', async () => {
+    const keys = await makeKeyPair();
+    const server = await startServer([keys.publicKeySSH]);
+    servers.push(server);
+
+    const c1 = await connectDroppable(server, keys);
+    const s1 = await c1.client.openSession({ type: 'pty', command: READER });
+    const r1 = record(s1);
+    await until(() => r1.text.includes('ready\n'), 'the reader');
+    const late = loseInput(c1.client);
+    await s1.write('once\n');
+    const c2 = await connectDroppable(server, keys);
+    const { session } = await c2.client.resumeSession(s1.sessionId, s1.resumeToken, { lastSeq: s1.seq });
+    const r2 = record(session);
+    await until(() => r2.text.includes('ran once\n'), 'the resent input');
+    await until(() => r1.closed, 'the host to close the attachment that was replaced');
+    await late.deliver();
+    await sleep(200);
+    await session.write('after\n');
+    await until(() => r2.text.includes('ran after\n'), 'input after the resume');
+    assert.equal(r2.text, 'ran once\nran after\n');
   });
 
   it('a read-only attachment sees the output but cannot write to the session', async () => {

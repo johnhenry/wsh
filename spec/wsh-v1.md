@@ -283,6 +283,7 @@ Category: **channel**
 | `env` | `map<string,string>` | no | — |
 | `stdio` | `string` | no | — |
 | `target` | `string` | no | — |
+| `writer_id` | `string` | no | — |
 
 ### OpenOk (`0x11`)
 
@@ -408,6 +409,7 @@ Category: **session**
 | `token` | `bytes` | no | — |
 | `mode` | `string` | no | `"control"` |
 | `device_label` | `string` | no | — |
+| `writer_id` | `string` | no | — |
 
 ### Resume (`0x31`)
 
@@ -420,6 +422,7 @@ Category: **session**
 | `session_id` | `string` | yes | — |
 | `token` | `bytes` | yes | — |
 | `last_seq` | `u64` | yes | — |
+| `writer_id` | `string` | no | — |
 
 ### Rename (`0x32`)
 
@@ -1527,6 +1530,7 @@ Category: **targets**
 | `username` | `string` | no | — |
 | `channel_id` | `u32` | no | — |
 | `seq` | `u64` | no | — |
+| `input_seq` | `u64` | no | — |
 
 ### PeerInfo
 

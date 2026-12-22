@@ -69,7 +69,8 @@ messages, `seq` counted in output bytes, and the same errors (unknown or expired
 of the session, an output gap). The limits and defaults are the server's: 300000 ms detached before a session is
 dropped, at most 16 detached sessions (the longest-detached is dropped first), 1 MiB of replayable output per session
 (a resume older than the ring is refused as a gap; `attachSession` gets the retained tail). The session list lives in
-the page's memory, so it ends with the page or `host.close()`. Differences from the server: no `sessionSecret` (tokens are random per session instead of HMAC-signed, so they cannot be checked across restarts), and
+the page's memory, so it ends with the page or `host.close()`. Input lost with a connection is
+[sent again on a resume](client.md#input-in-flight-when-the-connection-drops), as with the server. Differences from the server: no `sessionSecret` (tokens are random per session instead of HMAC-signed, so they cannot be checked across restarts), and
 the host still runs no command by itself: sessions only wrap whatever `exec` function you pass.
 
 ## A page as a host: `@johnhenry/wsh/page` (#190)

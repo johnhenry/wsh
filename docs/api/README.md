@@ -4,11 +4,11 @@
 
 One page per entry point of `package.json` `exports`, listing every runtime export with its kind, signature, the first sentence of its doc comment and the source file that defines it. The pages are generated from the source by `scripts/api-index.mjs`; `npm test` fails when a page is out of date (`npm run docs:api:check`). To change a summary, change the doc comment above the declaration and run `npm run docs:api`. The wire-level table (every protocol message, the `WshClient` method that sends it and which implementations answer it) is in [the API overview](../reference/api.md#defined-on-the-wire).
 
-438 names in 18 entry points; 27 have no doc comment yet. Those are listed in `scripts/api-index-baseline.json`, which can only shrink: a new export without a doc comment fails the check.
+439 names in 18 entry points; 27 have no doc comment yet. Those are listed in `scripts/api-index-baseline.json`, which can only shrink: a new export without a doc comment fails the check.
 
 | Import | Names | Without a doc comment |
 | --- | ---: | ---: |
-| [`@johnhenry/wsh`](index.md) | 233 | 3 |
+| [`@johnhenry/wsh`](index.md) | 234 | 3 |
 | [`@johnhenry/wsh/server`](server.md) | 10 | 1 |
 | [`@johnhenry/wsh/gateway`](gateway.md) | 14 | 3 |
 | [`@johnhenry/wsh/relay-policy`](relay-policy.md) | 22 | 0 |

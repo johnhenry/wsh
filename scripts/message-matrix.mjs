@@ -36,7 +36,7 @@ export const FILES = {
   js: {
     host: ['src/server/', 'src/host.mjs', 'src/host-backends.mjs', 'src/memory-host.mjs', 'src/reverse-host.mjs', 'src/reverse-gateway.mjs', 'src/session-registry.mjs', 'src/shares.mjs', 'src/recording.mjs', 'src/refusal.mjs'],
     client: [
-      'src/client.mjs', 'src/session.mjs', 'src/file-transfer.mjs', 'src/forward-node.mjs', 'src/gateway-channel.mjs', 'src/gateway-client.mjs',
+      'src/client.mjs', 'src/session.mjs', 'src/input-log.mjs', 'src/file-transfer.mjs', 'src/forward-node.mjs', 'src/gateway-channel.mjs', 'src/gateway-client.mjs',
       'src/gateway-datagram.mjs', 'src/mcp-bridge.mjs', 'src/mcp-stdio.mjs', 'src/keystore.mjs', 'src/known-hosts.mjs', 'src/control-listener.mjs',
       'src/transport.mjs', 'src/transport-ws.mjs',
     ],

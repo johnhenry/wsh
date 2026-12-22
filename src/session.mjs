@@ -8,7 +8,7 @@
 import {
   MSG, resize as resizeMsg, signal as signalMsg, close as closeMsg,
 } from './messages.mjs';
-import { WshVirtualSessionBackend } from './virtual-session.mjs';
+import { WshVirtualSessionBackend, normalizeSessionData } from './virtual-session.mjs';
 import { sealFrame, openFrame, ROLE_TAGS } from './e2e-frame.mjs';
 import {
   ChunkAccumulator, encodeChunk, resolveCoalesceOptions, WriteCoalescer, StreamAuthenticationError,
@@ -30,6 +30,9 @@ const STATE_CLOSED  = 'closed';
  * alone (a safety net for servers that never send `CLOSE`).
  */
 const DATA_EOF_CLOSE_GRACE_MS = 300;
+
+/** Input sent again after a resume goes in messages of at most this many bytes. */
+const INPUT_RESEND_CHUNK_BYTES = 16 * 1024;
 
 // ── Text encoding ─────────────────────────────────────────────────────
 
@@ -81,6 +84,10 @@ export class WshSession {
    * @type {number}
    */
   #seq = 0;
+
+  /** What this client sent on the session and can send again after a resume (#384); null where the host does not count input. */
+  #inputLog = null;
+  #inputRecovery = null;
 
   /**
    * Stream IDs returned by the server in OPEN_OK.
@@ -309,6 +316,58 @@ export class WshSession {
     this.#seq = n;
   }
 
+  /**
+   * What became of the input that was in flight when the earlier connection dropped (#384). `null` unless this session came from
+   * `resumeSession()`, or from `attachSession()` with `from`. Otherwise `{ status, resent, lost, rejectedButReceived }`, in bytes:
+   *
+   * - `status: 'ok'`: the host has, or is being sent again, everything whose `write()` resolved. `resent` says how much was missing.
+   * - `status: 'lost'`: more was missing than the client had kept (or it was end-to-end encrypted, which is never kept). `lost` bytes
+   *   did not reach the process, and none of them was sent again: the tail of a command could be a different command.
+   * - `status: 'unknown'`: the two could not be compared (`lost` is null): the host does not count input, no longer knows this
+   *   writer, or the kept input was not found (see `resumeSession({ from })`). Input sent just before the drop may be missing.
+   *
+   * `rejectedButReceived` counts bytes of a `write()` that rejected although the host had received them.
+   * @returns {{ status: 'ok'|'lost'|'unknown', resent: number, lost: number|null, rejectedButReceived: number } | null}
+   */
+  get inputRecovery() {
+    return this.#inputRecovery ? { ...this.#inputRecovery } : null;
+  }
+
+  /** @internal */
+  get _inputLog() {
+    return this.#inputLog;
+  }
+
+  /** Record what this (new) session sends in `log`. @internal */
+  _logInput(log) {
+    log.owner = this;
+    this.#inputLog = log;
+  }
+
+  /**
+   * Take over the writer of an earlier session: send again what the host did not get, ahead of anything written from now on.
+   * @param {import('./input-log.mjs').InputLog | null} log
+   * @param {number} attempt - from `log.nextAttempt()`
+   * @param {number | undefined} hostSeq - `input_seq` of the answer
+   * @param {boolean} report - whether this is a recovery, and not the first attachment of a new writer
+   * @internal
+   */
+  _takeOverInput(log, attempt, hostSeq, report) {
+    const unknown = { status: 'unknown', resent: 0, lost: null, rejectedButReceived: 0 };
+    if (!log) { if (report) this.#inputRecovery = unknown; return; }
+    this.#inputLog = log;
+    const taken = log.claim(this, attempt, hostSeq);
+    if (report) this.#inputRecovery = taken?.recovery ?? unknown;
+    if (!taken) return;
+    if (taken.recovery.status === 'lost') {
+      console.warn(`[wsh:session] ${taken.recovery.lost} bytes of input were lost with the previous connection and could not be sent again (see WshSession.inputRecovery)`);
+    }
+    for (let at = 0; at < taken.resend.byteLength; at += INPUT_RESEND_CHUNK_BYTES) {
+      // A failure means this connection is gone too: the log still has the bytes for the next resume.
+      this.#virtualBackend.write(taken.resend.subarray(at, at + INPUT_RESEND_CHUNK_BYTES)).catch(() => {});
+    }
+  }
+
   /** Current session state. */
   get state() {
     return this.#state;
@@ -535,9 +594,31 @@ export class WshSession {
    * Write data to the session's stdin stream.
    * Accepts a Uint8Array for raw bytes or a string (UTF-8 encoded).
    *
+   * The promise resolves when the data was handed to the transport, not when the host has it. If the connection drops in between,
+   * a resume sends it again (see `inputRecovery`), as long as the host advertises `input-resume`. A write that rejected is not
+   * sent again. Rejects once the session was resumed on another connection.
+   *
    * @param {Uint8Array|string} data
    */
   async write(data) {
+    const log = this.#inputLog;
+    if (!log) return this.#writeNow(data);
+    if (this.#state === STATE_CLOSED) throw new Error('Cannot write to a closed session');
+    if (log.owner !== this) throw new Error('Cannot write: this session was resumed on another connection');
+    const bytes = data instanceof Uint8Array ? data : normalizeSessionData(data);
+    if (bytes.byteLength === 0) return this.#writeNow(bytes);
+    const entry = log.add(bytes, this.#e2eKey === null);
+    try {
+      await this.#writeNow(bytes);
+    } catch (err) {
+      if (log.fail(entry)) return; // a resume took these bytes over while the write was still waiting
+      throw err;
+    }
+    log.settle(entry);
+  }
+
+  /** `write()` without the bookkeeping. */
+  async #writeNow(data) {
     if (this.#state === STATE_CLOSED) {
       throw new Error('Cannot write to a closed session');
     }

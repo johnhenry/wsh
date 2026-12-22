@@ -124,6 +124,34 @@ per session and its sessions end with the server process; a session that exits
 while no one is attached is kept (for the replay and the exit) until it is
 resumed or expires.
 
+### Input in flight when the connection drops
+
+`write()` resolving means the data was handed to the transport, not that the host has it. Against a host that advertises
+`input-resume` (`@johnhenry/wsh/server` and `createMemoryHost` with `sessions`, and `wsh-server`), a resume makes up for it (#384):
+
+```js
+const { session: resumed } = await client2.resumeSession(session.sessionId, session.resumeToken, { lastSeq: session.seq });
+resumed.inputRecovery; // { status: 'ok' | 'lost' | 'unknown', resent, lost, rejectedButReceived }, in bytes
+```
+
+- The client keeps the newest `inputLogBytes` (`new WshClient({ inputLogBytes })`, default 256 KiB) of what it wrote to each session,
+  in memory. That includes anything secret that was typed; `0` keeps nothing, and a loss is then only reported.
+- The host counts the input bytes it passed to the process, per writer, and answers a resume with the count. The client sends the
+  bytes past it, before any new input. Nothing runs twice: from the moment it reads the count, the host drops whatever still
+  arrives from that writer's earlier connection, and closes its channel. `write()` on the replaced session rejects.
+- If more was missing than was kept, **none** of it is sent (the tail of a command could be a different command), `status` is `'lost'`
+  with the number of bytes, and a warning goes to the console. The resume itself succeeds.
+- `status: 'unknown'` means the two sides could not be compared: a host without the feature (everything then behaves as before), a host
+  that forgot the writer (it remembers 64 per session), or kept input that was not found. It is found by the `resumeToken` object
+  itself, on any client in the same page or process; with a copy of the token pass `{ from: session }`.
+- When the resume is refused for an output gap, `attachSession(sessionId, { from: session })` recovers the input the same way. Without
+  `from`, an attachment is a new writer beside the others.
+- A `write()` that rejected is never sent again: retry it if you want it. In the rare case that the host had received some of it,
+  `rejectedButReceived` says how many bytes.
+- Not covered: end-to-end encrypted input (`enableE2E()`) is counted but never kept, so a loss is reported and not repaired; the
+  end-of-input of `closeStdin()`, resizes and signals are not repeated; kept input does not survive a page reload; and a write the
+  process itself did not read before it ended is gone, as ever.
+
 ## Pinning a Self-Signed Certificate
 
 Both transports normally need a certificate a public certificate authority

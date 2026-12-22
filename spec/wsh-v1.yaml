@@ -287,6 +287,17 @@ messages:
             answers OpenFail with the same reason for both (the answer does
             not reveal which targets exist); it never runs the channel
             somewhere else. Discover the names with ListTargets.
+        writer_id:
+          type: string
+          required: false
+          description: >
+            Only for `pty` and `exec` channels: the name under which the host
+            counts the input bytes this client sends on the session, so that
+            input lost with a connection can be sent again (see
+            Resume.writer_id). Chosen by the client, random, 1 to 64
+            characters. Send it only to a host that advertises the
+            `input-resume` feature in ServerHello.features; an older host
+            rejects the unknown field.
 
     OpenOk:
       code: 0x11
@@ -477,6 +488,16 @@ messages:
           type: string
           required: false
           description: "Human-readable device/platform label (e.g. 'Chrome/macOS', 'wsh-cli/Linux')"
+        writer_id:
+          type: string
+          required: false
+          description: >
+            As Open.writer_id, for the input this attachment will send (a
+            readonly attachment sends none, and the field is ignored on it).
+            Naming a writer the session already knows takes that writer over,
+            exactly as Resume.writer_id does: the way back when a Resume is
+            refused for an output gap. Only for a host that advertises
+            `input-resume`.
 
     Resume:
       code: 0x31
@@ -530,6 +551,25 @@ messages:
             Attach) or newer than it has produced. Hosts that retain the
             whole ring and ignore last_seq are conformant but replay more
             than was asked for (the Node and Rust hosts both honour it).
+        writer_id:
+          type: string
+          required: false
+          description: >
+            The writer (Open.writer_id, Attach.writer_id) that is coming
+            back. A session may have several controlling attachments, so the
+            host counts input per writer, keyed by the caller's identity and
+            this id. If it knows the writer it MUST, in one step: stop
+            accepting input from the attachment that writer had (bytes still
+            in flight on the old connection are dropped, whenever they turn
+            up), read the writer's count, and answer it as
+            AttachmentInfo.input_seq; it then ends the old attachment with
+            Close. The client sends again exactly the input at and after
+            input_seq, before any new input, so every byte is passed to the
+            process once and in order. If the host does not know the writer
+            it counts it from 0 and omits input_seq. Without writer_id
+            nothing is counted, answered or taken over. Only for a host that
+            advertises `input-resume`; an older host rejects the unknown
+            field.
 
     Rename:
       code: 0x32
@@ -2828,6 +2868,19 @@ nested_types:
           delivered on that channel -- the requested last_seq for Resume,
           the oldest retained byte for Attach. A client adds the length of
           each SessionData it receives to this to know its own position.
+      input_seq:
+        type: u64
+        required: false
+        description: >
+          Alongside channel_id, and only when the Attach/Resume named a
+          writer_id the host knows for this session: the cumulative number of
+          INPUT bytes of that writer the host has passed to the process. It
+          is final for the writer's earlier attachments (see
+          Resume.writer_id). Input bytes are the payload of SessionData, the
+          plaintext of an EncryptedFrame, and every byte the client wrote on
+          the session's data stream, a primer byte included. Absent: the host
+          cannot say what arrived, and the client must not send anything
+          again.
 
   PeerInfo:
     fields:

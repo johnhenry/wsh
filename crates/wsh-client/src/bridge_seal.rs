@@ -156,6 +156,7 @@ mod tests {
                 env: None,
                 stdio: None,
                 target: None,
+                writer_id: None,
             }),
         }
     }
