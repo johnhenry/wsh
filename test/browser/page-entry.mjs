@@ -102,10 +102,15 @@ function memoryFs(initial) {
   };
 }
 
-/** Named endpoints a page can offer: `echo` sends back what it receives; `count` reads to the end and answers with the byte count. */
-function pageEndpoints(record) {
+/**
+ * Named endpoints a page can offer: `echo` sends back what it receives; `count` reads to the end and answers with the byte count.
+ * `echoName` adds a second echo under a name the spec chose (a long random one, so that looking for it in recorded bytes cannot match by chance, #342).
+ */
+function pageEndpoints(record, echoName) {
+  const echo = (name) => async (duplex) => { record.opened.push({ name, user: duplex.who.username }); await duplex.readable.pipeTo(duplex.writable); };
   return {
-    echo: async (duplex) => { record.opened.push({ name: 'echo', user: duplex.who.username }); await duplex.readable.pipeTo(duplex.writable); },
+    echo: echo('echo'),
+    ...(echoName ? { [echoName]: echo(echoName) } : {}),
     count: async (duplex) => {
       record.opened.push({ name: 'count', user: duplex.who.username });
       let n = 0;
@@ -162,7 +167,7 @@ window.h.startHost = async ({ authorizedKeys, dataStreams, hostKey, sessions = f
     requireChannelBinding,
     sealSession,
     sessions: sessions || undefined,
-    endpoints: endpoints ? pageEndpoints(record) : undefined,
+    endpoints: endpoints ? pageEndpoints(record, typeof endpoints === 'object' ? endpoints.echoName : undefined) : undefined,
     onShare: shares ? (name, shareFs) => { record.shares.set(name, shareFs); } : undefined,
     dataStreams,
     onLog: (l) => log.push(l),
