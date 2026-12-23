@@ -16,6 +16,14 @@
   or invalid file refuses everything. This is the first part of `wsh wisp`: no command uses it yet, and there is still no Wisp
   relay in the Rust CLI.
 
+### Fixed
+
+- A page host listed no tool from the browser's own `document.modelContext` (#219). A browser's tool object has its fields as accessors,
+  and they were copied in a way that copies none, so every such tool was dropped as nameless. They are now read by name. This path had
+  only run against a fake: it now runs in Chromium 161 with `--enable-experimental-web-platform-features`, where a tool registered
+  with the browser, with no `captureWebMcp`, is listed and called. Tools found through `captureWebMcp` or passed in `mcp: { tools }`
+  were not affected. Still run against a fake only: the browser's `toolchange` event, cancelling a call, and tools of other frames.
+
 ### Documentation
 
 - Guide: "Recipes for a host in a page" under the gateway (#357): a network that only listens needs no `allow`, seal a session a relay

@@ -159,8 +159,11 @@ popup, a parent serving an iframe) passes that realm's `timers: { setTimeout, cl
    `clearContext`), forgets a tool when its abort signal fires or `unregister()` is called, and where the browser has **no** `modelContext`
    provides a minimal one (registration in either generation's style, `getTools`, `executeTool`) so the application code runs everywhere;
 3. the browser's own API, where it lets a page read its tools: `document.modelContext.getTools()` and `executeTool()` (both are in the
-   current draft; feature-detected, and listed only for the served window), plus its `toolchange` event for `tools/list_changed`. Absent in most
-   browsers today, so this path is exercised against a fake `modelContext` only.
+   current draft; feature-detected, and listed only for the served window), plus its `toolchange` event for `tools/list_changed`. Off by
+   default in the browsers checked: Chromium 161 has it with `--enable-experimental-web-platform-features`, and there a tool the page
+   registered with the browser (no shim) is listed with its schema and annotations and a call returns its result
+   (`test/browser/page-webmcp-native.spec.mjs`, #219; skipped where the browser has no such API). Its `toolchange` event, cancelling a
+   call, and tools of other frames are exercised against a fake `modelContext` only.
 
 **The mapping to MCP.** `tools/list` states `name`, `title`, `description`, `inputSchema` and `outputSchema` as registered and the
 annotations: `readOnlyHint` stays, `consequentialHint` is `destructiveHint`, and what MCP has no field for (`untrustedContentHint`,

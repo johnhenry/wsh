@@ -336,6 +336,35 @@ describe('source 3: the browser\'s own API', () => {
     assert.deepEqual(ran, [{ tool: 'native-search', input: {}, signal: true }]);
   });
 
+  it('reads a tool whose fields are accessors of its prototype, as a browser\'s tool object has them (#219)', async () => {
+    // What Chromium's getTools() gives: an object with no own properties, and no `window` field.
+    class RegisteredTool {
+      #d;
+      constructor(d) { this.#d = d; }
+      get name() { return this.#d.name; }
+      get title() { return this.#d.title; }
+      get description() { return this.#d.description; }
+      get inputSchema() { return this.#d.inputSchema; }
+      get outputSchema() { return this.#d.outputSchema; }
+      get annotations() { return this.#d.annotations; }
+      get origin() { return this.#d.origin; }
+    }
+    const win = createFakeWindow();
+    const tool = new RegisteredTool({ name: 'native-search', title: 'Search', description: 'from the browser', inputSchema: { type: 'object', properties: { q: { type: 'string' } } }, annotations: { readOnlyHint: true }, origin: win.location.origin });
+    assert.deepEqual(Object.keys(tool), []);
+    const ran = [];
+    win.document.modelContext = {
+      getTools: async () => [tool],
+      executeTool: async (t, input) => { ran.push({ same: t === tool, input }); return JSON.stringify({ hits: [input.q] }); },
+    };
+    const { client } = await serve(webmcpTools({ window: win, allow: ['native-search'] }));
+    const { tools } = await client.listTools();
+    assert.deepEqual(tools.map((t) => [t.name, t.title, t.description, t.inputSchema.properties, t.annotations.readOnlyHint]), [['native-search', 'Search', 'from the browser', { q: { type: 'string' } }, true]]);
+    const r = await client.callTool({ name: 'native-search', arguments: { q: 'okapi' } });
+    assert.deepEqual(r.structuredContent, { hits: ['okapi'] });
+    assert.deepEqual(ran, [{ same: true, input: { q: 'okapi' } }], 'executeTool is given the browser\'s own object');
+  });
+
   it('ignores tools of another window (a frame), and a toolchange event is a list_changed', async () => {
     const { win, tools, listeners } = browserWithTools();
     tools.push({ name: 'frame-tool', description: 'x', window: {}, origin: 'https://other.example' });
