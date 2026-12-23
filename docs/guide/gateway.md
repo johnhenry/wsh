@@ -245,6 +245,86 @@ await host.close();
 - `socks`, `unix` and `tcp: false` belong to the machine's network and are
   refused with an injected one. A misspelt option is a `TypeError`.
 
+### Recipes for a host in a page
+
+A page that hosts wsh usually sits behind a [pipe relay](hosts.md#pipe-relay)
+and serves `wsh -R` (or `client.listenTcp`) over a network of its own. This
+host listens and dials nothing, seals its sessions, grants one port to the
+key, ends one listener on its own and then closes with a reason:
+
+```js
+// runnable
+import { generateKeyPair, exportPublicKeyRaw } from '@johnhenry/wsh';
+import { createMemoryHost } from '@johnhenry/wsh/memory';
+
+const keyPair = await generateKeyPair();
+const listeners = new Map();                         // port -> { who, onConnection, end }
+
+const host = createMemoryHost({
+  hostKey: true, dataStreams: false, sealSession: 'require',
+  auth: {
+    authorizedKeys: [await exportPublicKeyRaw(keyPair.publicKey)],
+    authorize: () => ({ capabilities: ['gateway:listen:tcp:8080'] }),   // not `true`: see below
+  },
+  gateway: {
+    network: {
+      async listenTcp({ port, who, onConnection, end }) {
+        listeners.set(port, { who, onConnection, end });   // call onConnection(duplex, { peerAddr, peerPort }) per connection
+        return { port, close() { listeners.delete(port); } };
+      },
+    },
+    reverse: { ports: [8080, 9090] },                // no `allow`: this network only listens
+  },
+});
+
+const client = await host.connect({ username: 'alice', keyPair, sealSession: true, expectHostKey: await host.hostFingerprint });
+const listener = await client.listenTcp(8080, { onConnection() {} });
+console.log(listeners.get(8080).who.username);       // alice
+
+const refused = await client.listenTcp(9090, { onConnection() {} }).catch((e) => e);
+console.log(refused.message);                        // missing capability gateway:listen:tcp:9090
+
+listeners.get(8080).end('the tab stopped sharing this port');
+console.log(await listener.closed);                  // { byHost: true, reason: 'the tab stopped sharing this port' }
+
+const closed = new Promise((resolve) => { client.onClose = resolve; });
+await host.close('the page is closing');
+await closed;
+console.log(client.closeInfo.source, client.shutdownReason);   // shutdown the page is closing
+```
+
+- **A network that only listens needs no `allow`.** `allow` is about what the
+  host dials. Add `connectTcp`, `resolve` or `openUdp` and it is required.
+- **Seal the session when a relay carries it.** A pipe relay copies the bytes
+  and can read them: the ports asked for, the data of every connection.
+  `sealSession: 'require'` (with `hostKey` and `dataStreams: false`) serves
+  nothing until the session is [sealed](server.md#sealed-sessions); the
+  operator connects with `sealSession: true`, or `wsh --sealed`, and pins the
+  host key.
+- **`true` from `authorize` is every capability, listening included.** With
+  `reverse` on, a key that is merely accepted may listen on every port
+  `reverse.ports` permits (9090 above, had `authorize` returned `true`).
+  Return `{ capabilities: [...] }` and list what the key may do:
+  `gateway:listen:tcp:<port>` per port, next to whatever else it needs
+  ([capabilities](../reference/server.md#capabilities-and-expiry-122-step-two)). The same goes for a key line
+  without a `capabilities=` option.
+- **`who` keeps operators apart.** Every network method receives
+  `{ username, fingerprint }` of the caller, so a page serving several keys
+  can label, scope or audit a listener per operator. wsh's own checks have
+  passed by then.
+- **`end(reason)` stops one listener.** Call it (or settle a `closed` promise
+  on the handle you return) when the person at the page stops that port. The
+  session and its other listeners stay; a current client sees `closed`
+  resolve with `{ byHost: true, reason }`, and `wsh -R` prints the reason.
+- **`close(reason)` is a deliberate end.** `host.close(reason)`, or
+  `close(reason)` on the handle `accept()` returned, sends the reason before
+  closing, so the operator sees `closeInfo.source === 'shutdown'` and the
+  sentence instead of a lost connection; `wsh -N` prints it and exits with
+  status 3.
+
+The [gateway reference](../reference/gateway.md) has the detail behind each
+point.
+
 ## The address guard
 
 The check the gateway applies is a public entry point, so another package

@@ -1,5 +1,28 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `spec/address-class.vectors.json` has a group for the legacy IPv4 spellings (#360): decimal (`2130706433`), octal (`0177.0.0.1`), hex
+  (`0x7f.1`), fewer than four parts (`127.1`), and a trailing dot on an address or a name. Each is `invalid` to the classifier, in the Node
+  host and in the Rust `wsh-server` alike, and carries `means`, the address `inet_aton` reads it as, for a checker that normalizes
+  instead of refusing: it must give that address's class. No behaviour changed: the classifier already refused them, and the guard
+  already passed such text to the resolver as a name and judged (and dialled) the answer. The two vectors of this kind that were in
+  the "Not an address" group moved to the new one.
+
+### Documentation
+
+- Guide: "Recipes for a host in a page" under the gateway (#357): a network that only listens needs no `allow`, seal a session a relay
+  carries, `true` from `authorize` includes listening so list `gateway:listen:tcp:<port>` when `reverse` is on, `who`, `end(reason)` for
+  one listener, `close(reason)` for a deliberate end. One runnable example covers all six.
+
+### Tests
+
+- The browser check that a sealed session's endpoint name is not in the relay's recording looked for `echo` in 12 MiB of sealed bytes,
+  and found it by chance about once in 300 runs (#342). It now uses an endpoint name with 16 random bytes in it, and a second case
+  shows that the same lookup finds the name and the data when the session is not sealed.
+
 ## 0.68.0 (2026-12-22; the Rust side is in the next `rust-v*` release after `rust-v0.33.0`)
 
 ### Fixed
