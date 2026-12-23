@@ -41,6 +41,10 @@ createWshServer({
 });
 ```
 
+**Over your own byte stream.** `new RpcChannel({ write, close, onConsumed })` runs the same protocol over any pipe you feed it. For
+a transport that meters its sender, pass `onConsumed(bytes)`: the channel calls it with the number of received bytes it has taken in and
+dispatched, so you can return that much credit.
+
 **Virtual data mode (#191).** On a connection with no client-opened data streams -- a host behind a relay (`createReverseHost`,
 `ReverseAccept.features`), a page host served with `dataStreams: false`, and every **sealed session** -- the same channel rides the control
 plane: the same `Open { kind: 'rpc', command: <protocol> }`, the same CBOR sequence, in `SessionData` (inside `EncryptedFrame` when the

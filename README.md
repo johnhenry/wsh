@@ -178,6 +178,7 @@ material.
 | [Rust command-line reference](docs/reference/rust-cli.md) | every `wsh` and `wsh-server` command and option, generated from `--help` |
 | [`wsh-server` config reference](docs/reference/wsh-server-config.md) | every key of the server's config file, with type and default |
 | [Security model](docs/reference/security.md) | what wsh protects, and what it does not |
+| [Errors and troubleshooting](docs/reference/errors.md) | error codes, host-key refusals, common failures and what to change |
 | [Protocol specification](spec/wsh-v1.md) | the wire protocol, generated from [`spec/wsh-v1.yaml`](spec/wsh-v1.yaml); see also [`spec/`](spec) |
 | [Message matrix](spec/message-matrix.md) | which implementation handles which message |
 | [Compatibility policy](COMPATIBILITY.md) | how the protocol changes without breaking a released peer |

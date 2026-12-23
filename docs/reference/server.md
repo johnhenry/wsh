@@ -248,7 +248,7 @@ The notation above is written down once, as a specification, with vectors that a
 What none of this is: `permits()` decides what a list says; it does not authenticate the holder, and a list is only as portable as
 the oldest implementation that reads it (a newer notation's entries fail closed on an older reader). `authorizedKeyLine` writes a
 grant; whoever may install it into a file a host reads is who decides, and a browser-stored key that is valid on real machines is
-a decision to make deliberately (see [wsh and browsermesh](browsermesh.md#wsh-and-browsermesh)).
+a decision to make deliberately (see [wsh and browsermesh](browsermesh.md)).
 
 ### TLS (`wss://`) and host extensions
 
@@ -497,8 +497,9 @@ client.onHostKey = (hk) => confirm(`Trust ${hk.fingerprint}?`);   // or per call
   in `Hello`; the server answers `host-key:<hex>` and `host-key-sig:<hex>`
   (Ed25519 over a tag, the session id, the client's nonce and the username).
   The fresh nonce makes the proof unreplayable. Hosts that don't know these
-  strings ignore them (the Rust `wsh-server` advertises no key, so a pin
-  against it is refused with `HOST_KEY_MISSING`, never silently skipped).
+  strings ignore them. The Rust `wsh-server` proves a key only with `[server]
+  host_key` set; without it, a pin against it is refused with
+  `HOST_KEY_MISSING`, never silently skipped.
 - **What it does not give you:** the proof authenticates the ServerHello, not
   the byte stream. Over plain `ws://` an active attacker can relay a genuine
   ServerHello and then read or alter the rest. Pinning keeps you from talking
@@ -535,9 +536,11 @@ signature from a client that did not set `requireChannelBinding`, and a host
 that does not require binding accepts it -- set the option on whichever side
 you control (a host protects every client; a client protects itself).
 `tls-exporter` fails behind a TLS-terminating proxy by design. Password logins
-are not bound (nothing is signed). The Rust `wsh-server` and `wsh` CLI do not
-offer or compute a binding yet, so against them a client with
-`requireChannelBinding` refuses to log in.
+are not bound (nothing is signed). The Rust `wsh-server` offers the `host` kind
+when `[server] host_key` is set (`[server] require_channel_binding` makes it
+required); without a host key it offers none, and a client with
+`requireChannelBinding` refuses to log in. The `wsh` CLI binds `host`, and
+`cert-hash` when pinned to exactly one certificate. Neither does `tls-exporter`.
 
 ### Password auth
 

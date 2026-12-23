@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Rust `wsh-server`: `[server] port` in the config file was never used, because `--port` always carried its default. The listen port is
+  now `--port` when given, else `[server] port`, else 4422 (#379). A config file that already sets `port` starts listening there.
+
+### Documentation
+
+- `enableE2E()` roles are `'initiator'` and `'responder'`, and `createWshServer` does not answer `initiateE2E()`; where a direct
+  connection can be sealed is now said. `write()` and `enableE2E()` in the types no longer say "virtual-mode sessions only".
+- Corrected what the Rust server, CLI and relay do: host key, channel binding, `operator-proof`, and `-L` / `-R` / `-N` on
+  `reverse-connect` (before the subcommand) (#372).
+- New page `docs/reference/errors.md`; `onConsumed`, `maxPeers`, `proofTimeoutMs` and the ping options are described.
+
 ## 0.68.0 (2026-12-22; the Rust side is in the next `rust-v*` release after `rust-v0.33.0`)
 
 ### Fixed
