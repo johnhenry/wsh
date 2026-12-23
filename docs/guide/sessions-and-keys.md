@@ -273,6 +273,17 @@ optional `@noble/post-quantum` package elsewhere — which combines both
 secrets via HKDF-SHA256 and falls back to classical automatically if the
 peer doesn't support it (check the returned `hybrid` flag).
 
+The far side has to answer the `KeyExchange`. A `createReverseHost` host does,
+over a relay (see [Relay and reverse mode](../reference/relay.md)).
+`createWshServer` does not, so against it `initiateE2E()` times out. To encrypt
+a direct connection, use `wss://`, or [seal the whole
+connection](#sealing-a-whole-connection) with a host that offers that:
+`createMemoryHost` with `dataStreams: false`, the Rust `wsh-server` with
+`[server] seal_session`, or `createWshServer` for a socket handed to
+`server.accept(socket, { dataStreams: false })`. A connection to
+`createWshServer`'s own listener is not sealed, and `sealSession: true` against
+it fails before a credential is sent.
+
 The derived key is genuinely wired to real traffic encryption:
 `session.enableE2E(sharedSecret, { role })` seals every `write()`'s output
 into an `EncryptedFrame` (AES-256-GCM, an 8-byte monotonic counter plus a
@@ -282,8 +293,9 @@ data) and transparently opens incoming sealed frames before they reach
 sessions, with an optional `{ coalesce }` option tuning `WriteCoalescer`'s
 batching profile (latency-first for a PTY, throughput-first for exec).
 `role` matters: `openFrame()` checks the expected counterpart role tag, so
-the two ends of a session must pass opposite roles (e.g. `'client'`/
-`'server'`) or frames won't open.
+one end of a session must pass `'initiator'` (the side that called
+`initiateE2E()`) and the other `'responder'`, or frames won't open. Any other
+value throws.
 
 ## Sealing a whole connection
 

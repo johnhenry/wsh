@@ -27,6 +27,16 @@ argument works exactly as before. The reason text is whatever the far end or a r
 who closed. A custom transport reports it by calling `_emitClose({ source, code, reason, wasClean })` (a `WshTransport` subclass) or `onClose(info)`; one that says nothing gets the `transport` row.
 `new WshClient({ transportFactories: { ws: () => new WebSocketTransport({ WebSocket }) } })` is typed (it replaces the defaults, so list every kind you use).
 
+## Keepalive
+
+The client pings the host every `pingIntervalMs` (default 30000). If no pong has arrived for more than `pongTimeoutMs` (default
+90000), checked at each ping, it stops pinging and calls `client.onError` with an `Error` (`peer stopped answering keepalive pings`).
+It does not close the connection itself; call `disconnect()` if you want it gone.
+
+```js
+const client = new WshClient({ pingIntervalMs: 10_000, pongTimeoutMs: 30_000 });
+```
+
 ## One-Shot Command Execution
 
 ```js

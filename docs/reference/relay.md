@@ -217,14 +217,18 @@ const s = await client.openSession({ type: 'exec', command: 'echo hello' });
   there): against such a relay or operator, set `reportFeatures: false` on the
   host (and use `ReverseAccept` without the field in your own peers).
 
+**Limits.** `relay: { maxPeers }` bounds the peers registered at once (default 1024); a new registration past it is refused with
+`relay is full`. On a reverse host, `createReverseHost({ proofTimeoutMs })` is how long an operator has to answer the
+`requireOperatorProof` challenge (default 5000 ms); with `requireOperatorProof`, the key exchange that seals the bridge has twice that.
+
 ### Operator proof and sealed bridges (#117)
 
 Out of the box the relay tells the host who the operator is (`from_fingerprint`,
 set from the operator's login at the relay) and the host's `accept` trusts it:
 fine for a relay you run, not for a shared one. Two opt-ins close that, and both
 are negotiated by feature strings so every released peer keeps working
-(the Rust relay never lists `operator-proof`, so the operator simply does not
-offer it there).
+(the JS relay and the Rust `wsh-server` relay list `operator-proof`; through a
+relay that does not, the operator does not offer it).
 
 **Who is offered proof.** `ReverseConnect.features` is a field a released Rust host (`rust-v0.6` to `v0.8`) cannot decode
 (`deny_unknown_fields`: it drops the connection, which looks like a timeout). So a peer lists `operator-proof` in its

@@ -89,9 +89,9 @@ wsh -N -R 1080 --dynamic-allow 192.168.1.0/24 alice@host        # reverse dynami
   this machine answers and dials. Only destinations a `--dynamic-allow RULE`
   names are reachable, checked like the gateway's destinations. `CONNECT`
   only, no authentication.
-- `wsh reverse-connect PEER RELAY` takes `-L`, `-R` and `-N` too (from
-  `rust-v0.31.0`), through a relay bridge to a reverse host whose owner turned
-  its gateway on.
+- `reverse-connect` takes `-L`, `-R` and `-N` too (from `rust-v0.31.0`),
+  through a relay bridge to a reverse host whose owner turned its gateway on.
+  They go before the subcommand: `wsh -L SPEC reverse-connect PEER RELAY`.
 - Exit statuses: 0 done, 1 an error or a lost connection, 2 a usage error, 3
   the host ended the session or the last forward on purpose.
 

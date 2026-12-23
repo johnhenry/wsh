@@ -29,9 +29,9 @@ use tracing::{error, info};
 #[derive(Parser, Debug)]
 #[command(name = "wsh-server", version, about = "Web Shell server")]
 struct Cli {
-    /// Listen port
-    #[arg(short, long, default_value_t = 4422)]
-    port: u16,
+    /// Listen port [default: `[server] port` in the config file, else 4422]
+    #[arg(short, long)]
+    port: Option<u16>,
 
     /// TLS certificate (PEM)
     #[arg(long)]
@@ -146,12 +146,6 @@ async fn main() {
         .with_target(false)
         .init();
 
-    info!(
-        version = env!("CARGO_PKG_VERSION"),
-        port = cli.port,
-        "starting wsh-server"
-    );
-
     // Resolve cert/key paths
     let (cert_path, key_path) = if cli.generate_cert {
         match generate_self_signed_cert() {
@@ -175,7 +169,7 @@ async fn main() {
     let config_path = PathBuf::from(&cli.config);
     let server_config = match ServerConfig::load(
         Some(&config_path),
-        Some(cli.port),
+        cli.port,
         cert_path.as_ref().and_then(|p| p.to_str()),
         key_path.as_ref().and_then(|p| p.to_str()),
         cli.max_sessions,
@@ -189,6 +183,12 @@ async fn main() {
             std::process::exit(1);
         }
     };
+
+    info!(
+        version = env!("CARGO_PKG_VERSION"),
+        port = server_config.port,
+        "starting wsh-server"
+    );
 
     // Load TLS config
     let tls_config = match load_tls_config(&server_config.cert_path, &server_config.key_path) {

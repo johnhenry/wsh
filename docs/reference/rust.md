@@ -140,7 +140,8 @@ path is **refused** unless `--replace-socket` is given, which replaces only a st
 is not a socket. With `-R`, `--replace-socket` asks the host to replace its own stale socket (its policy decides). A host that
 cannot do what a forward needs says so (`this host does not offer unix-socket forwarding`, `no such endpoint`, `not allowed by
 the gateway policy`); a malformed spec exits with status 2 before anything is dialled. Up to 128 forwarded connections are
-open at once. `-L`/`-R`/`-N` apply to `wsh [user@]host [command...]` and `wsh connect` only (not yet to `wsh reverse-connect`, #350).
+open at once. `-L`/`-R`/`-N` apply to `wsh [user@]host [command...]`, `wsh connect` and `wsh reverse-connect` (#350, from `rust-v0.31.0`; a reverse
+host must have turned its gateway on). `-L`, `-R` and `-N` go before the subcommand: `wsh -L SPEC reverse-connect PEER RELAY`.
 
 **When the host ends things (#346, #349).** A host may stop one `-R` listener on its own (an in-page host whose person stopped that
 port): `wsh` prints `wsh: the host stopped listening on port P: REASON (the session goes on)` and keeps the session and every other
@@ -367,7 +368,7 @@ command or option, run `cargo build --workspace && npm run cli-reference` and co
 ## Related projects
 
 - **[`@johnhenry/browsermesh-netway`](https://github.com/johnhenry/browsermesh)** takes a `WshClient` as its gateway backend
-  and the rest of browsermesh meets wsh in several places (see [wsh and browsermesh](browsermesh.md#wsh-and-browsermesh)).
+  and the rest of browsermesh meets wsh in several places (see [wsh and browsermesh](browsermesh.md)).
 - **The Rust crates** in [`crates/`](../../crates) (`wsh-core`, `wsh-client`, `wsh-cli`, `wsh-server`) are a native
   implementation of the same wire protocol, versioned separately (`rust-v*` tags) and generated from the same
   `spec/wsh-v1.yaml`; see [Rust implementation](#rust-implementation) for what each side can do.
