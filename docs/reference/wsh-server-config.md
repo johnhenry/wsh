@@ -21,8 +21,8 @@ enabled = false
 ```
 
 Command-line options override the file for the six `[server]` keys they name: `--port`, `--cert`, `--key`,
-`--max-sessions`, `--session-ttl` and `--idle-timeout`. `--enable-relay` has no key in the file. One caveat: `--port`
-always carries a value (its default is 4422), so `[server] port` in the file is never used; set the port with `--port`.
+`--max-sessions`, `--session-ttl` and `--idle-timeout`. `--enable-relay` has no key in the file. The listen port is
+`--port` when given, else `[server] port`, else 4422 (up to `rust-v0.33.0` the file's `port` was never used).
 
 Values the server checks at start-up (it refuses to start, naming the key): `[server] require_channel_binding` and
 `seal_session` other than `"off"` need `host_key`; `[gateway] reverse_bind_addr` must be an IP address;
@@ -36,7 +36,7 @@ Unknown keys are ignored, so a misspelled key leaves the default in force.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `port` | integer | `4422` | Parsed, but never takes effect: the server always passes `--port` (default 4422) on top of it. Use `--port`. |
+| `port` | integer | `4422` | Listen port. `--port` overrides it. |
 | `cert` | string (path) | `"~/.wsh/cert.pem"` | TLS certificate, PEM. `--cert` overrides when given. |
 | `key` | string (path) | `"~/.wsh/key.pem"` | TLS private key, PEM. `--key` overrides when given. |
 | `max_sessions` | integer | `100` | Concurrent authenticated sessions. `--max-sessions` overrides. |

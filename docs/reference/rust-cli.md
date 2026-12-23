@@ -2895,7 +2895,7 @@ Commands:
   help           Print this message or the help of the given subcommand(s)
 
 Options:
-  -p, --port <PORT>                  Listen port [default: 4422]
+  -p, --port <PORT>                  Listen port [default: `[server] port` in the config file, else 4422]
       --cert <CERT>                  TLS certificate (PEM)
       --key <KEY>                    TLS private key (PEM)
       --config <CONFIG>              Config file path [default: ~/.wsh/config.toml]
