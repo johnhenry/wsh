@@ -51,9 +51,10 @@ function check(value, s, path = '$') {
     if (passing !== 1) errors.push(`${path}: matches ${passing} of oneOf`);
   }
   if (t === 'object') {
-    for (const r of s.required ?? []) if (!(r in value)) errors.push(`${path}: missing ${r}`);
+    // Own fields only, on both sides: `toString` is neither a field of a document nor a property of the schema (#389).
+    for (const r of s.required ?? []) if (!Object.hasOwn(value, r)) errors.push(`${path}: missing ${r}`);
     for (const [k, v] of Object.entries(value)) {
-      if (s.properties?.[k]) errors.push(...check(v, s.properties[k], `${path}.${k}`));
+      if (s.properties && Object.hasOwn(s.properties, k)) errors.push(...check(v, s.properties[k], `${path}.${k}`));
       else if (s.additionalProperties === false) errors.push(`${path}: unknown field ${k}`);
     }
   }
@@ -247,6 +248,7 @@ test('src/relay-policy.mjs agrees with the schema and the rules on mutated docum
     [], [1], [0], [80, 80], ['*'], ['public'], ['public', 'public'], ['https://a.example'], ['https://a.example/'], ['HTTPS://A.EXAMPLE'],
     ['a.example:443'], ['*.example:443'], ['*.a.example:*'], ['127.1:80'], ['1.2.3.4:80'], ['[::1]:443'], ['[::1::]:443'], ['a.example:65536'],
     ['a'.repeat(64)], ['A'.repeat(64)], ['B'.repeat(43)], ['B'.repeat(42) + 'A'], {}, { enabled: true }, { allow: [] }, { x: 1 }];
+  const INHERITED = ['toString', 'constructor', '__proto__', 'hasOwnProperty', 'valueOf'];
   const mutants = [];
   const walk = (value, set) => {
     if (value === null || typeof value !== 'object') return;
@@ -257,7 +259,11 @@ test('src/relay-policy.mjs agrees with the schema and the rules on mutated docum
       for (const o of ODD) mutants.push(set(Array.isArray(value) ? value.map((x, i) => (String(i) === k ? o : x)) : { ...value, [k]: o }));
       walk(value[k], (inner) => set(Array.isArray(value) ? value.map((x, i) => (String(i) === k ? inner : x)) : { ...value, [k]: inner }));
     }
-    if (!Array.isArray(value)) mutants.push(set({ ...value, unknownField: 1 }));
+    if (!Array.isArray(value)) {
+      mutants.push(set({ ...value, unknownField: 1 }));
+      // Names every object inherits (#389): unknown fields too. A computed key makes `__proto__` an own field, as JSON.parse does.
+      for (const name of INHERITED) if (!Object.hasOwn(value, name)) mutants.push(set({ ...value, [name]: 1 }), set({ ...value, [name]: {} }));
+    }
   };
   for (const v of vectors.valid) {
     mutants.push(v.document);

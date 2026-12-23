@@ -5,6 +5,7 @@
 import { test, expect } from './fixtures.mjs';
 import { startPipe } from './nodes.mjs';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { ToolListChangedNotificationSchema } from '@modelcontextprotocol/sdk/types.js';
 import { WshClient, WebSocketTransport, generateKeyPair, exportPublicKeySSH, mcpClientTransport } from '@johnhenry/wsh';
 
 const MARKER = 'PLANTED-MARKER-TAPIR-9026';
@@ -65,6 +66,62 @@ test.describe('a page host: tools registered with the browser\'s own document.mo
       expect(r.structuredContent).toEqual({ hits: [`found ${MARKER}`] });
       expect(await page.evaluate(() => window.__ran)).toEqual([{ name: 'native_search', input: { text: MARKER } }]);
       await expect(op.mcp.callTool({ name: 'native_secret', arguments: {} })).rejects.toThrow(/unknown tool/);
+    } finally { await op.close(); }
+  });
+
+  test('the browser\'s toolchange event: a tool registered later, and one unregistered, each reach the operator as tools/list_changed', async ({ page }) => {
+    const host = await startPage(page, ['native_search', 'native_late']);
+    const op = await operator(host);
+    try {
+      let changes = 0;
+      op.mcp.setNotificationHandler(ToolListChangedNotificationSchema, () => { changes++; });
+      expect((await op.mcp.listTools()).tools.map((t) => t.name)).toEqual(['native_search']);
+      // The page registers one more with the browser, with a signal that unregisters it. Nothing tells the host but the browser's event.
+      await page.evaluate(async () => {
+        window.__late = new AbortController();
+        await document.modelContext.registerTool({
+          name: 'native_late', description: 'Registered after the operator connected', annotations: { readOnlyHint: true }, inputSchema: { type: 'object', properties: {} }, execute: async () => ({ late: true }),
+        }, { signal: window.__late.signal });
+      });
+      await expect.poll(() => changes).toBe(1);
+      expect((await op.mcp.listTools()).tools.map((t) => t.name).sort()).toEqual(['native_late', 'native_search']);
+      expect((await op.mcp.callTool({ name: 'native_late', arguments: {} })).structuredContent).toEqual({ late: true });
+      // A tool the allow-list does not name changes nothing for the operator: no notification.
+      await page.evaluate(() => document.modelContext.registerTool({ name: 'native_unlisted', description: 'Not in the allow-list', inputSchema: { type: 'object', properties: {} }, execute: async () => ({}) }));
+      await page.evaluate(() => { window.__late.abort(); });
+      await expect.poll(() => changes).toBe(2);
+      expect((await op.mcp.listTools()).tools.map((t) => t.name)).toEqual(['native_search']);
+      await expect(op.mcp.callTool({ name: 'native_late', arguments: {} })).rejects.toThrow(/unknown tool/);
+    } finally { await op.close(); }
+  });
+
+  test('cancelling a call: the operator\'s MCP cancel aborts the signal the browser gives the tool', async ({ page }) => {
+    // The tool rejects when it is aborted, and the browser logs a tool's rejection to the console.
+    page.allowConsoleErrors.push(/WebMCP tool execution failed: .*stopped/);
+    await page.evaluate(async () => {
+      window.__slow = { started: 0, aborted: 0, finished: 0 };
+      await document.modelContext.registerTool({
+        name: 'native_slow', description: 'Takes a while', annotations: { readOnlyHint: true }, inputSchema: { type: 'object', properties: {} },
+        execute: (input, extra) => new Promise((resolve, reject) => {
+          window.__slow.started++;
+          const timer = setTimeout(() => { window.__slow.finished++; resolve({ done: true }); }, 30_000);
+          extra?.signal?.addEventListener('abort', () => { window.__slow.aborted++; clearTimeout(timer); reject(new Error('stopped')); });
+        }),
+      });
+    });
+    const host = await startPage(page, ['native_search', 'native_slow']);
+    const op = await operator(host);
+    try {
+      const cancel = new AbortController();
+      const call = op.mcp.callTool({ name: 'native_slow', arguments: {} }, undefined, { signal: cancel.signal });
+      const settled = call.then(() => 'answered', () => 'cancelled');
+      await expect.poll(() => page.evaluate(() => window.__slow.started)).toBe(1);
+      cancel.abort(new Error('the agent changed its mind'));
+      expect(await settled).toBe('cancelled');
+      await expect.poll(() => page.evaluate(() => window.__slow)).toEqual({ started: 1, aborted: 1, finished: 0 });
+      // The session is in order afterwards: the next call is answered.
+      const r = await op.mcp.callTool({ name: 'native_search', arguments: { text: MARKER } });
+      expect(r.structuredContent).toEqual({ hits: [`found ${MARKER}`] });
     } finally { await op.close(); }
   });
 });
