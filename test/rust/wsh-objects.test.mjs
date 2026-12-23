@@ -522,6 +522,37 @@ describe('wsh --sealed objects session: callbacks (the Rust client against the J
     assert.equal(await s.end(), 0);
   });
 
+  it('a host whose entry says (callback:returns) never asks the Rust client for an answer: the page gets undefined at once, and the call arrives one-way', async () => {
+    // The page would wait 30 s for an answer if the host asked for one; the Rust client does not say it answers, so the host must not ask.
+    const { session, world, wsh } = await pageHost({
+      expose: { window: { allow: { ...ALLOW, call: [...ALLOW.call, 'app.listen(callback:returns)'] }, limits: { callbackReturnTimeoutMs: 30_000 } } },
+    });
+    const roots = await wsh(['roots']);
+    assert.equal(roots.code, 0, roots.stderr);
+    assert.ok(json(roots).features.includes('callback-returns'), `the host states callback-returns: ${roots.stdout}`);
+    const s = session();
+    assert.deepEqual(await s.ask({ op: 'callback' }), { ok: true, result: { callback: 'c1' } });
+    assert.deepEqual(await s.ask({ op: 'call', path: 'window.app.listen', args: [null], callbacks: [[0, 'c1']] }), { ok: true, result: 1 });
+    // the page calls its stub: a promise (the entry says the function may return), settled with undefined without waiting for anybody
+    const t0 = Date.now();
+    const returned = world.app.fns[0](7, 'x', { k: [1] });
+    assert.ok(returned instanceof Promise, 'a returning stub gives the page a promise');
+    assert.equal(await returned, undefined);
+    assert.ok(Date.now() - t0 < 5_000, `settled at once, not after the host's ${30_000} ms wait: ${Date.now() - t0} ms`);
+    // the call still reaches the Rust side, as a one-way call: the same fields as for a (callback) entry, and no request for an answer
+    const call = await s.ask({ op: 'next', callback: 'c1' });
+    assert.equal(call.ok, true, JSON.stringify(call));
+    assert.deepEqual(call.result.args, [7, 'x', { k: [1] }]);
+    assert.deepEqual([call.result.seq, call.result.dropped, call.result.dropped_here], [1, 0, 0]);
+    assert.ok(!('rid' in call.result), JSON.stringify(call.result));
+    // a second call, and the session is still in order afterwards (nothing was left waiting on either side)
+    assert.equal(await world.app.fns[0](8), undefined);
+    assert.deepEqual((await s.ask({ op: 'next', callback: 'c1' })).result.args, [8]);
+    assert.deepEqual(await s.ask({ op: 'call', path: 'window.app.add', args: [1] }), { ok: true, result: 2 });
+    assert.deepEqual(await s.ask({ op: 'release', callback: 'c1' }), { ok: true, result: { ok: true } });
+    assert.equal(await s.end(), 0);
+  });
+
   it('a key that may not call cannot pass a callback (not-permitted)', async () => {
     const { session } = await callbackHost();
     const s = session({ identity: 'getter' });

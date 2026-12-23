@@ -22,7 +22,13 @@
   and they were copied in a way that copies none, so every such tool was dropped as nameless. They are now read by name. This path had
   only run against a fake: it now runs in Chromium 161 with `--enable-experimental-web-platform-features`, where a tool registered
   with the browser, with no `captureWebMcp`, is listed and called. Tools found through `captureWebMcp` or passed in `mcp: { tools }`
-  were not affected. Still run against a fake only: the browser's `toolchange` event, cancelling a call, and tools of other frames.
+  were not affected. Its `toolchange` event (a tool registered or unregistered later is `tools/list_changed`) and cancelling a call (an
+  MCP cancel aborts the signal the browser gives the tool) run there too. Still run against a fake only: tools of other frames.
+- `parseRelayPolicy` and `parseStreamRules` accepted an unknown field in `caps` when its name is one every JavaScript object inherits
+  (`toString`, `constructor`, `__proto__`, `valueOf`, ...) (#389). The field was ignored, so no cap was widened, but the format refuses
+  unknown fields at every level and the Rust reader already refused these. Such a document is now refused, with the field named:
+  a policy file that carries one, which a relay loaded until now, makes the relay refuse everything until the field is removed.
+  The vectors have the cases, for `caps`, the top level, `registryProxy` and an embedded block.
 
 ### Fixed
 
@@ -42,6 +48,12 @@
 
 ### Tests
 
+- Remote objects, two of the "not verified" items of #219, with no change to the code. Credit on a real sealed channel: a page host
+  behind a WebSocket relay, an operator that stops reading, and a burst of 130 events (and, separately, callback calls) of 12 KiB each.
+  The host put 265.5 kB on the wire for its 262144-byte window and then nothing; 26 arrived when the operator read again (21 the
+  window carried, the one waiting for credit, and `maxQueuedEvents: 4`), and the next one reported the other 104 as dropped. And
+  the Rust client against a host whose entry says `(callback:returns)`: the host states `callback-returns`, never asks the Rust
+  client for an answer, the page's promise settles with `undefined` at once, and the call arrives one-way.
 - The browser check that a sealed session's endpoint name is not in the relay's recording looked for `echo` in 12 MiB of sealed bytes,
   and found it by chance about once in 300 runs (#342). It now uses an endpoint name with 16 random bytes in it, and a second case
   shows that the same lookup finds the name and the data when the session is not sealed.

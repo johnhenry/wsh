@@ -162,8 +162,10 @@ popup, a parent serving an iframe) passes that realm's `timers: { setTimeout, cl
    current draft; feature-detected, and listed only for the served window), plus its `toolchange` event for `tools/list_changed`. Off by
    default in the browsers checked: Chromium 161 has it with `--enable-experimental-web-platform-features`, and there a tool the page
    registered with the browser (no shim) is listed with its schema and annotations and a call returns its result
-   (`test/browser/page-webmcp-native.spec.mjs`, #219; skipped where the browser has no such API). Its `toolchange` event, cancelling a
-   call, and tools of other frames are exercised against a fake `modelContext` only.
+   (`test/browser/page-webmcp-native.spec.mjs`, #219; skipped where the browser has no such API). The same spec runs its `toolchange`
+   event (a tool the page registers or unregisters later reaches the operator as `tools/list_changed`; one the allow-list does not
+   name is no notification) and cancelling a call (an MCP cancel rejects the browser's `executeTool` and aborts the signal the tool
+   was given). Tools of other frames are exercised against a fake `modelContext` only.
 
 **The mapping to MCP.** `tools/list` states `name`, `title`, `description`, `inputSchema` and `outputSchema` as registered and the
 annotations: `readOnlyHint` stays, `consequentialHint` is `destructiveHint`, and what MCP has no field for (`untrustedContentHint`,
