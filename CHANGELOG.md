@@ -10,6 +10,11 @@
   instead of refusing: it must give that address's class. No behaviour changed: the classifier already refused them, and the guard
   already passed such text to the resolver as a name and judged (and dialled) the answer. The two vectors of this kind that were in
   the "Not an address" group moved to the new one.
+- Rust: `wsh_core::relay_policy`, a reader for the relay policy format (`spec/relay-policy.md`) that gives the same answers as
+  `@johnhenry/wsh/relay-policy` and runs the same vectors (#368). It parses a document or an embedded stream-rules block, answers
+  for an origin, a key, a port, a destination and the registry proxy, prints the start-up lines, and loads a file, where a missing
+  or invalid file refuses everything. This is the first part of `wsh wisp`: no command uses it yet, and there is still no Wisp
+  relay in the Rust CLI.
 
 ### Documentation
 
