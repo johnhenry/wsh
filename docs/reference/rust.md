@@ -309,6 +309,19 @@ cargo build --release -p wsh-server
 npm run test:rust
 ```
 
+#### Requirements
+
+What each part of the repository needs on the machine. `npm install` and `cargo` provide none of the system tools.
+
+| Command | Needs |
+|---|---|
+| `npm test`, `npm run typecheck`, `npm run examples` (the JavaScript side) | Node.js 26 or later and npm, installed with `npm install --no-save --include=optional` (there is no lockfile). No Rust toolchain and no browser. `git` is used to list the documentation files when it is there. The tests of WebTransport skip, with the reason, where the optional native `@fails-components/webtransport` packages did not install |
+| `cargo build --workspace`, `cargo test --workspace` | a stable Rust toolchain with `cargo` (no version is pinned; CI uses the current stable) and a C compiler, because `ring` and `aws-lc-sys` in `Cargo.lock` compile C. `aws-lc-sys` also lists `cmake` among its build dependencies. `cargo fmt` and `cargo clippy` need the `rustfmt` and `clippy` components |
+| `npm run test:rust` | the release binaries (`cargo build --release -p wsh-server -p wsh-cli`, or `WSH_SERVER_BIN` and `WSH_BIN`), plus `openssl` (reads the server certificate's fingerprint), `ps` and `mkfifo`. One `wsh-cli.test.mjs` case skips without `/usr/bin/script` |
+| `npm run test:browser` | Chromium for Playwright: `npx playwright install chromium` (CI adds `--with-deps`). CI also builds `wsh` first (`cargo build -p wsh-cli`) and passes it as `WSH_CLI_BIN` |
+
+On NixOS the nixpkgs attributes are `cargo rustc rustfmt clippy gcc cmake openssl procps coreutils util-linux`.
+
 ### Codegen: regenerate, don't hand-edit
 
 `crates/wsh-core/src/messages.gen.rs` is generated from `spec/wsh-v1.yaml`
