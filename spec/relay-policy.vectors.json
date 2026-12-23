@@ -144,6 +144,11 @@
     { "name": "unknown-top-level-field", "by": "schema", "note": "A misspelt field is refused, never ignored: ignoring it would apply a default the author meant to change.", "document": { "version": 1, "allowedOrigin": ["https://containers.example"] } },
     { "name": "allowedPeers-is-not-a-field", "by": "schema", "note": "Peers are named by key (allowedKeys); see spec/relay-policy.md, 'Refinements'.", "document": { "version": 1, "allowedPeers": ["O2onvM62pC1io6jQKm8Nc2UyFXcd4kOmOsBIoYtZ2ik"] } },
     { "name": "unknown-cap", "by": "schema", "document": { "version": 1, "caps": { "perclient": 4 } } },
+    { "name": "unknown-cap-named-toString", "by": "schema", "note": "A name every object inherits in JavaScript (toString, constructor, __proto__) is an unknown field like any other: a reader looks a field up among the fields of the format, not among the members of one of its own objects.", "document": { "version": 1, "caps": { "toString": 1 } } },
+    { "name": "unknown-cap-named-constructor", "by": "schema", "document": { "version": 1, "caps": { "constructor": 1 } } },
+    { "name": "unknown-cap-named-__proto__", "by": "schema", "document": { "version": 1, "caps": { "__proto__": 1 } } },
+    { "name": "unknown-top-level-field-named-__proto__", "by": "schema", "document": { "version": 1, "__proto__": { "caps": { "perClient": 1 } } } },
+    { "name": "registry-proxy-unknown-field-named-constructor", "by": "schema", "document": { "version": 1, "registryProxy": { "constructor": 1 } } },
     { "name": "zero-cap", "by": "schema", "document": { "version": 1, "caps": { "total": 0 } } },
     { "name": "negative-cap", "by": "schema", "document": { "version": 1, "caps": { "bytesPerConnection": -1 } } },
     { "name": "fractional-idle", "by": "schema", "document": { "version": 1, "caps": { "idleTimeout": 1.5 } } },
@@ -210,7 +215,10 @@
       { "name": "who-field-in-a-block", "by": "schema", "note": "A block names nobody: the grant around it does.", "rules": { "allowedKeys": ["O2onvM62pC1io6jQKm8Nc2UyFXcd4kOmOsBIoYtZ2ik"] } },
       { "name": "version-in-a-block", "by": "schema", "note": "The version is the enclosing document's.", "rules": { "version": 1 } },
       { "name": "destinations-in-a-block", "by": "schema", "note": "In an egress grant the destinations are the grant's scopes.", "rules": { "destinations": ["example.com:443"] } },
-      { "name": "registry-proxy-in-a-block", "by": "schema", "note": "In egress the fetch form and its own scopes play this part.", "rules": { "registryProxy": { "enabled": true } } }
+      { "name": "registry-proxy-in-a-block", "by": "schema", "note": "In egress the fetch form and its own scopes play this part.", "rules": { "registryProxy": { "enabled": true } } },
+      { "name": "unknown-cap-named-toString-in-a-block", "by": "schema", "rules": { "caps": { "toString": 1 } } },
+      { "name": "unknown-cap-named-__proto__-in-a-block", "by": "schema", "rules": { "caps": { "__proto__": 1 } } },
+      { "name": "unknown-field-named-valueOf-in-a-block", "by": "schema", "rules": { "valueOf": 1 } }
     ]
   }
 }

@@ -236,7 +236,7 @@ function parseAddresses(v, path) {
 
 function parseCaps(v, path) {
   if (!isPlainObject(v)) fail(path, `must be an object, not ${typeName(v)}`);
-  for (const k of Object.keys(v)) if (!(k in DEFAULT_CAPS)) fail(`${path}.${k}`, 'is not a cap (unknown fields are refused, not ignored)');
+  for (const k of Object.keys(v)) if (!Object.hasOwn(DEFAULT_CAPS, k)) fail(`${path}.${k}`, 'is not a cap (unknown fields are refused, not ignored)');
   const caps = { ...DEFAULT_CAPS };
   for (const k of Object.keys(DEFAULT_CAPS)) if (v[k] !== undefined) caps[k] = integer(v[k], `${path}.${k}`, { min: 1, max: CAP_MAXIMUMS[k] });
   return caps;
