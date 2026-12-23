@@ -121,6 +121,55 @@ describe('spec/address-class.vectors.json: the vectors shared with the Rust serv
   }
 });
 
+// #360: the spellings inet_aton and getaddrinfo still accept (decimal, octal, hex, fewer than four parts) and a trailing dot. The classifier never reads
+// one as an address; the guard hands it to the resolver like any name and classifies the ANSWER, which is also the address it dials.
+const LEGACY = VECTORS.groups.find((g) => g.name.startsWith('Legacy IPv4 spellings'));
+
+describe('legacy IPv4 spellings (#360): refused by the classifier, judged by the resolver\'s answer in the guard', () => {
+  it('the vectors cover decimal, octal, hex and short forms that mean loopback, private, link-local, metadata and public addresses', () => {
+    const meant = new Set(LEGACY.vectors.filter((v) => v.means).map((v) => classifyAddress(v.means)));
+    for (const cls of ['loopback', 'private', 'metadata', 'unspecified', 'reserved', 'public']) assert.ok(meant.has(cls), cls);
+    for (const spelling of ['2130706433', '0177.0.0.1', '0x7f.1', '127.1', 'localhost.', '127.0.0.1.']) {
+      assert.ok(LEGACY.vectors.some((v) => v.address === spelling), spelling);
+    }
+  });
+
+  for (const v of LEGACY.vectors.filter((x) => x.means)) {
+    it(`${JSON.stringify(v.address)} is not a literal: the resolver is asked, and its answer ${v.means} is what is classified and returned`, async () => {
+      assert.notEqual(classifyAddress(v.means), 'invalid', 'means is a canonical address');
+      const asked = [];
+      const lookup = async (name) => { asked.push(name); return [v.means]; };
+      const expected = classifyAddress(v.means);
+      if (expected === 'public') {
+        assert.deepEqual(await resolveChecked(v.address, { lookup }), [{ address: v.means, family: 4, class: 'public' }]);
+      } else {
+        await assert.rejects(resolveChecked(v.address, { lookup }), (e) => {
+          assert.equal(e.code, 'ADDRESS_REFUSED');
+          assert.deepEqual(e.refused, [{ address: v.means, class: expected }]);
+          return true;
+        });
+      }
+      assert.deepEqual(asked, [v.address], 'asked once, as a name');
+    });
+  }
+
+  it('a resolver that answers with a legacy spelling is not believed: the answer is invalid and refused', async () => {
+    for (const v of LEGACY.vectors) {
+      await assert.rejects(resolveChecked('name.test', { lookup: async () => [v.address], allowPrivate: true }), (e) => {
+        assert.equal(e.code, 'ADDRESS_REFUSED', v.address);
+        assert.deepEqual(e.refused, [{ address: v.address, class: 'invalid' }]);
+        return true;
+      });
+    }
+  });
+
+  it('checkAddress refuses every one of them, whatever the policy allows', () => {
+    for (const v of LEGACY.vectors) {
+      assert.deepEqual(checkAddress(v.address, { allowPrivate: true, allow: ['0.0.0.0/0', '::/0'] }), { permitted: false, class: 'invalid', reason: 'class' }, v.address);
+    }
+  });
+});
+
 describe('checkAddress: the policy (allowPrivate, allow, deny)', () => {
   it('a public address passes, a non-public one is refused with its class, by default', () => {
     assert.deepEqual(checkAddress('8.8.8.8'), { permitted: true, class: 'public' });

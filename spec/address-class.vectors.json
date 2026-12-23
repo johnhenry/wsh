@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "description": "The destination-address classes of the gateway: for each address, the class it has and whether it is public (globally routable unicast, the only class a gateway dials without a rule). The Node host (src/address-class.mjs, run by test/address-guard-export.test.mjs) and the Rust wsh-server (crates/wsh-core/src/gateway/address_class.rs) both run this file, so the two implementations agree address by address. An IPv6 address that wraps an IPv4 one (IPv4-mapped ::ffff:0:0/96, NAT64 64:ff9b::/96, 6to4 2002::/16) has the class of the IPv4 address it carries; Teredo (2001::/32) is teredo whatever it carries; the IPv4-compatible form ::a.b.c.d and the local-use NAT64 prefix 64:ff9b:1::/48 are reserved; only 2000::/3 is global unicast. Each group lists the first and last address of a range and the addresses just outside it.",
+  "description": "The destination-address classes of the gateway: for each address, the class it has and whether it is public (globally routable unicast, the only class a gateway dials without a rule). The Node host (src/address-class.mjs, run by test/address-guard-export.test.mjs) and the Rust wsh-server (crates/wsh-core/src/gateway/address_class.rs) both run this file, so the two implementations agree address by address. An IPv6 address that wraps an IPv4 one (IPv4-mapped ::ffff:0:0/96, NAT64 64:ff9b::/96, 6to4 2002::/16) has the class of the IPv4 address it carries; Teredo (2001::/32) is teredo whatever it carries; the IPv4-compatible form ::a.b.c.d and the local-use NAT64 prefix 64:ff9b:1::/48 are reserved; only 2000::/3 is global unicast. Each group lists the first and last address of a range and the addresses just outside it. The classifier is strict: a legacy IPv4 spelling (decimal, octal, hex, fewer than four parts, a trailing dot) is invalid, never the address inet_aton would read it as (given in `means`, for a checker that normalizes instead: it must then give the class of `means`).",
   "classes": ["public", "invalid", "unspecified", "loopback", "private", "unique-local", "link-local", "metadata", "carrier-nat", "documentation", "benchmarking", "multicast", "teredo", "reserved"],
   "groups": [
     {
@@ -296,7 +296,7 @@
       ]
     },
     {
-      "name": "Not an address: names, numbers in other spellings, malformed text",
+      "name": "Not an address: names, malformed text",
       "vectors": [
         { "address": "", "class": "invalid", "public": false },
         { "address": "localhost", "class": "invalid", "public": false },
@@ -305,8 +305,6 @@
         { "address": "1.2.3.4.5", "class": "invalid", "public": false },
         { "address": "256.1.1.1", "class": "invalid", "public": false },
         { "address": "01.2.3.4", "class": "invalid", "public": false },
-        { "address": "2130706433", "class": "invalid", "public": false },
-        { "address": "0x7f.0.0.1", "class": "invalid", "public": false },
         { "address": "1.2.3.4/8", "class": "invalid", "public": false },
         { "address": "fe80::1%eth0", "class": "invalid", "public": false },
         { "address": ":::", "class": "invalid", "public": false },
@@ -314,6 +312,50 @@
         { "address": "g::1", "class": "invalid", "public": false },
         { "address": "12345::1", "class": "invalid", "public": false },
         { "address": "[::1]", "class": "invalid", "public": false }
+      ]
+    },
+    {
+      "name": "Legacy IPv4 spellings (decimal, octal, hex, short forms) and a trailing dot: invalid, never the address they mean",
+      "vectors": [
+        { "address": "2130706433", "class": "invalid", "public": false, "means": "127.0.0.1" },
+        { "address": "167772161", "class": "invalid", "public": false, "means": "10.0.0.1" },
+        { "address": "3232235777", "class": "invalid", "public": false, "means": "192.168.1.1" },
+        { "address": "2852039166", "class": "invalid", "public": false, "means": "169.254.169.254" },
+        { "address": "134744072", "class": "invalid", "public": false, "means": "8.8.8.8" },
+        { "address": "0", "class": "invalid", "public": false, "means": "0.0.0.0" },
+        { "address": "1", "class": "invalid", "public": false, "means": "0.0.0.1" },
+        { "address": "4294967295", "class": "invalid", "public": false, "means": "255.255.255.255" },
+        { "address": "017700000001", "class": "invalid", "public": false, "means": "127.0.0.1" },
+        { "address": "0177.0.0.1", "class": "invalid", "public": false, "means": "127.0.0.1" },
+        { "address": "012.0.0.1", "class": "invalid", "public": false, "means": "10.0.0.1" },
+        { "address": "010.0.0.1", "class": "invalid", "public": false, "means": "8.0.0.1" },
+        { "address": "0300.0250.0.1", "class": "invalid", "public": false, "means": "192.168.0.1" },
+        { "address": "127.0.0.01", "class": "invalid", "public": false, "means": "127.0.0.1" },
+        { "address": "0x7f000001", "class": "invalid", "public": false, "means": "127.0.0.1" },
+        { "address": "0xa9fea9fe", "class": "invalid", "public": false, "means": "169.254.169.254" },
+        { "address": "0x7f.0.0.1", "class": "invalid", "public": false, "means": "127.0.0.1" },
+        { "address": "0x7F.0x0.0x0.0x1", "class": "invalid", "public": false, "means": "127.0.0.1" },
+        { "address": "0xa.0.0.1", "class": "invalid", "public": false, "means": "10.0.0.1" },
+        { "address": "0x7f.1", "class": "invalid", "public": false, "means": "127.0.0.1" },
+        { "address": "127.1", "class": "invalid", "public": false, "means": "127.0.0.1" },
+        { "address": "127.0.1", "class": "invalid", "public": false, "means": "127.0.0.1" },
+        { "address": "10.1", "class": "invalid", "public": false, "means": "10.0.0.1" },
+        { "address": "192.168.1", "class": "invalid", "public": false, "means": "192.168.0.1" },
+        { "address": "172.16.1", "class": "invalid", "public": false, "means": "172.16.0.1" },
+        { "address": "169.254.43518", "class": "invalid", "public": false, "means": "169.254.169.254" },
+        { "address": "8.8.2056", "class": "invalid", "public": false, "means": "8.8.8.8" },
+        { "address": "127.0.0.1.", "class": "invalid", "public": false },
+        { "address": "10.0.0.1.", "class": "invalid", "public": false },
+        { "address": "8.8.8.8.", "class": "invalid", "public": false },
+        { "address": "127.1.", "class": "invalid", "public": false },
+        { "address": "::1.", "class": "invalid", "public": false },
+        { "address": "localhost.", "class": "invalid", "public": false },
+        { "address": "example.com.", "class": "invalid", "public": false },
+        { "address": "::ffff:127.1", "class": "invalid", "public": false },
+        { "address": "::ffff:0177.0.0.1", "class": "invalid", "public": false },
+        { "address": "::ffff:0x7f.0.0.1", "class": "invalid", "public": false },
+        { "address": "::0x7f.0.0.1", "class": "invalid", "public": false },
+        { "address": "64:ff9b::127.1", "class": "invalid", "public": false }
       ]
     }
   ]
