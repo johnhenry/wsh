@@ -166,6 +166,12 @@ const { socket: udp } = await dialUdpChecked('example.com', 53);
   '@johnhenry/wsh/address-guard'` bundles for a browser at about 1.3 kB gzipped (the dial functions need Node and are only
   loaded when called). The Rust `wsh-server` classifies the same way: both implementations run
   `spec/address-class.vectors.json` (every class, IPv4 and IPv6, every wrapped form, the first and last address of each range).
+- **Legacy IPv4 spellings are not addresses (#360).** Decimal (`2130706433`), octal (`0177.0.0.1`), hex (`0x7f.1`), fewer than four
+  parts (`127.1`) and a trailing dot (`127.0.0.1.`) are `invalid` to the classifier, in both implementations (a group of the vectors
+  file, each with the address `inet_aton` reads it as in `means`). `resolveChecked` / `dialChecked` therefore pass such text to the
+  resolver as a name; the answer is what is classified and what is dialled, so the spelling cannot name one address to the check and
+  another to the connection. What a resolver makes of them is not uniform (on macOS `inet_aton` reads `0177.0.0.1` as `127.0.0.1` and
+  `getaddrinfo` reads it as `177.0.0.1`); the Wisp relay and the relay policy refuse them outright.
 - **IPv6 forms that carry an IPv4 address** are judged as the IPv4 address they carry, because that is where a translator or
   tunnel sends the packet: IPv4-mapped (`::ffff:a.b.c.d`), NAT64 (`64:ff9b::/96`) and 6to4 (`2002::/16`). `::ffff:10.0.0.1`
   is `private`; `64:ff9b::808:808` is `public`. Teredo (`2001::/32`) hides the addresses it carries and is refused whatever
