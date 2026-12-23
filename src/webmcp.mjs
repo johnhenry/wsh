@@ -9,7 +9,7 @@
  *      `window.document.modelContext` (the current draft) and on `window.navigator.modelContext` (the older draft), honours the
  *      registration's abort signal and `unregister()`, and provides a minimal `modelContext` where the browser has none;
  *   3. the browser's own API, where it lets a page read its tools: `document.modelContext.getTools()` and `executeTool()`
- *      (both are in the current draft; feature-detected, absent in most browsers today).
+ *      (both are in the current draft; feature-detected; in Chromium behind --enable-experimental-web-platform-features).
  *
  * `webmcpTools(options)` returns an rpc handler for the `mcp` protocol (`createMemoryHost({ rpc: { mcp: webmcpTools(...) } })`).
  * It speaks the few MCP methods a tool server needs (`initialize`, `ping`, `tools/list`, `tools/call`, the cancel and
@@ -293,7 +293,10 @@ async function nativeTools(window, context) {
   for (const t of Array.isArray(registered) ? registered : []) {
     if (!isObj(t) || (t.window !== undefined && t.window !== window)) continue;
     let entry;
-    try { entry = normalizeTool({ ...t, execute: () => {} }, 'getTools'); } catch { continue; }
+    // Read by name: a browser's tool object has its fields as accessors of its prototype, which a spread does not copy.
+    try {
+      entry = normalizeTool({ name: t.name, title: t.title, description: t.description, inputSchema: t.inputSchema, outputSchema: t.outputSchema, annotations: t.annotations, execute: () => {} }, 'getTools');
+    } catch { continue; }
     entry.execute = async (input, { signal } = {}) => {
       const text = await context.executeTool(t, input, { signal });
       try { return JSON.parse(text); } catch { return text; }
