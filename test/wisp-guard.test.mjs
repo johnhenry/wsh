@@ -332,6 +332,17 @@ describe('guard: a reason is only text', () => {
     conn.close('');
     await refusedWith(conn.openStream({ type: 'tcp', host: 'public.test', port: 443 }), 'killed');
   });
+
+  it('a connection closed or ended with a reason that has no text gives back all it held', async () => {
+    for (const how of ['close', 'end']) {
+      const { conn, guard } = setup();
+      await conn.openStream({ type: 'tcp', host: 'public.test', port: 443 });
+      conn[how](Object.create(null));
+      const { connections, streams } = guard.counters();
+      assert.deepEqual([connections, streams.open, streams.opening], [0, 0, 0], how);
+      await refusedWith(conn.openStream({ type: 'tcp', host: 'public.test', port: 443 }), 'killed');
+    }
+  });
 });
 
 describe('normalizeHost', () => {

@@ -101,9 +101,9 @@ const refusal = (reason, detail) => new RelayRefusal(reason, STREAM_REFUSALS[rea
 
 /**
  * A host as a CONNECT names it, normalized: an IPv4 address in canonical dotted decimal, an IPv6 address (brackets allowed) in its
- * one RFC 5952 text, whichever way it was written, and an IPv4-mapped one as the IPv4 address it wraps; or a DNS name (RFC 1123 labels, lower-cased, one trailing dot dropped). Anything else is null: a legacy IPv4 spelling
- * (`127.1`, `0x7f.1`, `017.0.0.1`, `2130706433`), which a resolver might still turn into an address, is refused rather than
- * resolved (#360).
+ * one RFC 5952 text, whichever way it was written, and an IPv4-mapped one as the IPv4 address it wraps; or a DNS name (RFC 1123
+ * labels, lower-cased, one trailing dot dropped). Anything else is null: a legacy IPv4 spelling (`127.1`, `0x7f.1`, `017.0.0.1`,
+ * `2130706433`), which a resolver might still turn into an address, is refused rather than resolved (#360).
  */
 export function normalizeHost(raw) {
   if (typeof raw !== 'string') return null;
@@ -121,6 +121,11 @@ export function normalizeHost(raw) {
   // A name whose last label is numeric (or hex) is how the legacy IPv4 forms look; no real top-level domain is.
   if (/^(0x[0-9a-f]*|[0-9]+)$/.test(labels.at(-1))) return null;
   return h;
+}
+
+/** A caller's reason as text: `fallback` when it is empty or cannot be read, so that a reason never stops what it explains. */
+function reasonText(reason, fallback) {
+  try { return String(reason) || fallback; } catch { return fallback; }
 }
 
 /** The identity a transport verified, as the key caps are counted by. Null when it is not one. */
@@ -370,12 +375,12 @@ export function createRelayGuard(policy, options = {}) {
        * An embedder ends this connection for its own reason (a revoked grant): every stream is told (CLOSE 0x48), then the
        * session closes the carrier with `code`.
        */
-      end(reason = 'ended', code = 1008) { c.end(String(reason) || 'ended', code); }, // never '': `ended` is also the flag
+      end(reason = 'ended', code = 1008) { c.end(reasonText(reason, 'ended'), code); }, // never '': `ended` is also the flag
       openStream: (req) => openStream(c, req),
       /** The transport is gone: release everything it held. */
       close(reason = 'closed') {
         if (c.ended) { finish(); return; }
-        c.ended = String(reason) || 'closed'; // never '': `ended` is also the flag
+        c.ended = reasonText(reason, 'closed'); // never '': `ended` is also the flag
         for (const lease of [...c.streams]) lease.release(reason);
         finish();
       },
@@ -600,9 +605,7 @@ export function createRelayGuard(policy, options = {}) {
   function kill(reason = 'killed') {
     if (killed) return;
     killed = true; // first: nothing below may leave the guard serving
-    let why = '';
-    try { why = String(reason); } catch { /* a reason that has no text */ }
-    emit({ type: 'killed', why: why || 'killed' });
+    emit({ type: 'killed', why: reasonText(reason, 'killed') });
     if (sweepTimer) { clearInterval(sweepTimer); sweepTimer = null; }
     for (const c of [...connections]) c.end('killed', 1001);
   }

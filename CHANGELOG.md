@@ -76,8 +76,8 @@
 - `normalizeHost`, and with it the `host` that `authorizeDestination`, `reserve`, `dialHost` and the guard's events get, gives an IPv6 address in
   its one text (RFC 5952) and an IPv4-mapped one as the IPv4 address it wraps. It used to be the client's own spelling in lower case. An
   embedder's rule that refuses IPv4-mapped addresses as a form no longer sees one here: it sees the IPv4 address.
-- `guard.kill(reason)` and `connection.close(reason)` are final whatever the reason is, an empty text included. The `killed` event then says
-  `killed`.
+- `guard.kill(reason)`, `connection.close(reason)` and `connection.end(reason)` are final whatever the reason is, an empty text or a value
+  that has no text included. The `killed` event then says `killed`.
 - The password throttle of `createWshServer` counts a WebTransport peer by its address without the port, as it always did for a
   WebSocket; `who.address` in `onRefused`, and the `address` that `rateLimit.key` gets, have no port there any more. An IPv4-mapped
   address counts as the IPv4 address it wraps (`createMemoryHost` and the auth limit of the Rust `wsh-server` too).
