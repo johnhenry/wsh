@@ -11,6 +11,7 @@
 import { buildAuthorizer, parseAuthorizedKeys, parseAuthorizedKeyEntries, authMethods, FailureLimiter } from './auth.mjs';
 import { loadHostKey } from './host-key.mjs';
 import { assertEd25519HostKey } from '../host-key.mjs';
+import { peerAddressKey } from '../address-class.mjs';
 import { buildBackends } from './backends.mjs';
 import { SessionRegistry } from './sessions.mjs';
 import { RelayHub } from './relay.mjs';
@@ -150,7 +151,7 @@ export function createWshServer({
   const rl = auth?.rateLimit ?? {};
   const rateLimit = {
     limiter: new FailureLimiter(rl),
-    key: typeof rl.key === 'function' ? rl.key : ({ address }) => String(address ?? 'unknown'),
+    key: typeof rl.key === 'function' ? rl.key : ({ address }) => peerAddressKey(address) || 'unknown',
     failureDelayMs: rl.failureDelayMs ?? 250,
   };
   if (relay && relay.maxOperatorsPerPeer !== undefined && (!Number.isSafeInteger(relay.maxOperatorsPerPeer) || relay.maxOperatorsPerPeer < 1)) {

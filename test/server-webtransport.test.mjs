@@ -12,6 +12,7 @@ import path from 'node:path';
 import { X509Certificate, createHash } from 'node:crypto';
 import { createWshServer } from '@johnhenry/wsh/server';
 import { WshClient, generateKeyPair, exportPublicKeySSH } from '@johnhenry/wsh';
+import { withoutPort } from '../src/server/webtransport.mjs';
 import { generateSelfSignedCertificate, MAX_PINNED_CERT_DAYS } from '../src/server/self-signed.mjs';
 
 const dec = new TextDecoder();
@@ -58,6 +59,14 @@ describe('self-signed certificate', () => {
 
   it('is different every time', () => {
     assert.notEqual(generateSelfSignedCertificate().hashHex, generateSelfSignedCertificate().hashHex);
+  });
+});
+
+describe('the address of a WebTransport peer', () => {
+  it('is what the library reports without the port', () => {
+    const cases = { '192.0.2.1:5000': '192.0.2.1', '[2001:db8::1]:5000': '2001:db8::1', '[::ffff:192.0.2.1]:5000': '::ffff:192.0.2.1', '192.0.2.1': '192.0.2.1', '2001:db8::1': '2001:db8::1' };
+    for (const [peer, address] of Object.entries(cases)) assert.equal(withoutPort(peer), address);
+    assert.equal(withoutPort(undefined), undefined);
   });
 });
 
@@ -121,6 +130,24 @@ describe('WebTransport listener', { skip: skipReason }, () => {
     assert.equal(out, 'hello\n');
     assert.equal(code, 0);
     await client.disconnect();
+  });
+
+  it('the password throttle counts the address of a peer, not the port of each connection', async () => {
+    let calls = 0;
+    const refused = [];
+    const own = createWshServer({
+      auth: { password: async () => { calls++; return false; }, rateLimit: { maxFailures: 2, lockoutMs: 60_000, failureDelayMs: 0 } },
+      webTransport: { selfSigned: true }, onRefused: (r) => refused.push([r.reason, r.who.address]),
+    });
+    await own.listen();
+    try {
+      const { url, certificateHash: value } = own.webTransport();
+      for (let i = 0; i < 3; i++) {
+        await assert.rejects(new WshClient().connect(url, { username: 'alice', password: 'wrong', transport: 'wt', webTransport: { serverCertificateHashes: [{ algorithm: 'sha-256', value }] } }), i < 2 ? /authentication failed/ : /too many failed attempts/);
+      }
+      assert.equal(calls, 2);
+      assert.deepEqual(refused, [['unauthorized', '127.0.0.1'], ['unauthorized', '127.0.0.1'], ['rate-limited', '127.0.0.1']]);
+    } finally { await own.close(); }
   });
 
   it('concurrent exec sessions each get their own stream and output', async () => {
