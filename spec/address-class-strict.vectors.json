@@ -1,0 +1,74 @@
+{
+  "version": 1,
+  "description": "The opt-in mode of the destination-address guard that refuses an IPv6 address carrying an IPv4 one, whatever that one is (`refuseEmbeddedIPv4` of checkAddress in @johnhenry/wsh/address-guard; `refuse_embedded_ipv4` of check_address in crates/wsh-core/src/gateway/address_class.rs). Only three ranges differ from the default mode of address-class.vectors.json, which is unchanged: IPv4-mapped ::ffff:0:0/96, NAT64 64:ff9b::/96 and 6to4 2002::/16. For each address, with no allow or deny list: `class` (the same in both modes), `default` (is it permitted without the option), `strict` (is it permitted with it), and `reason`, why the strict mode refuses it: `embedded-ipv4`, or `class` when its class alone does.",
+  "groups": [
+    {
+      "name": "IPv4-mapped ::ffff:0:0/96: refused whatever it carries, and the addresses just outside",
+      "vectors": [
+        { "address": "::ffff:0.0.0.0", "class": "unspecified", "default": false, "strict": false, "reason": "embedded-ipv4" },
+        { "address": "::ffff:8.8.8.8", "class": "public", "default": true, "strict": false, "reason": "embedded-ipv4" },
+        { "address": "::ffff:808:808", "class": "public", "default": true, "strict": false, "reason": "embedded-ipv4" },
+        { "address": "0:0:0:0:0:ffff:0808:0808", "class": "public", "default": true, "strict": false, "reason": "embedded-ipv4" },
+        { "address": "::ffff:10.0.0.1", "class": "private", "default": false, "strict": false, "reason": "embedded-ipv4" },
+        { "address": "::ffff:127.0.0.1", "class": "loopback", "default": false, "strict": false, "reason": "embedded-ipv4" },
+        { "address": "::ffff:169.254.169.254", "class": "metadata", "default": false, "strict": false, "reason": "embedded-ipv4" },
+        { "address": "::ffff:255.255.255.255", "class": "reserved", "default": false, "strict": false, "reason": "embedded-ipv4" },
+        { "address": "::fffe:ffff:ffff", "class": "reserved", "default": false, "strict": false, "reason": "class" },
+        { "address": "::1:0:0:0", "class": "reserved", "default": false, "strict": false, "reason": "class" }
+      ]
+    },
+    {
+      "name": "NAT64 64:ff9b::/96: refused whatever it carries, and the addresses just outside",
+      "vectors": [
+        { "address": "64:ff9b::", "class": "unspecified", "default": false, "strict": false, "reason": "embedded-ipv4" },
+        { "address": "64:ff9b::808:808", "class": "public", "default": true, "strict": false, "reason": "embedded-ipv4" },
+        { "address": "64:ff9b::8.8.8.8", "class": "public", "default": true, "strict": false, "reason": "embedded-ipv4" },
+        { "address": "64:ff9b::a00:1", "class": "private", "default": false, "strict": false, "reason": "embedded-ipv4" },
+        { "address": "64:ff9b::a9fe:a9fe", "class": "metadata", "default": false, "strict": false, "reason": "embedded-ipv4" },
+        { "address": "64:ff9b::ffff:ffff", "class": "reserved", "default": false, "strict": false, "reason": "embedded-ipv4" },
+        { "address": "64:ff9b::1:0:0", "class": "reserved", "default": false, "strict": false, "reason": "class" },
+        { "address": "64:ff9a:ffff:ffff:ffff:ffff:ffff:ffff", "class": "reserved", "default": false, "strict": false, "reason": "class" },
+        { "address": "64:ff9b:1::808:808", "class": "reserved", "default": false, "strict": false, "reason": "class" }
+      ]
+    },
+    {
+      "name": "6to4 2002::/16: refused whatever it carries, and the addresses just outside",
+      "vectors": [
+        { "address": "2002::", "class": "unspecified", "default": false, "strict": false, "reason": "embedded-ipv4" },
+        { "address": "2002:808:808::1", "class": "public", "default": true, "strict": false, "reason": "embedded-ipv4" },
+        { "address": "2002:a00:1::1", "class": "private", "default": false, "strict": false, "reason": "embedded-ipv4" },
+        { "address": "2002:7f00:1::", "class": "loopback", "default": false, "strict": false, "reason": "embedded-ipv4" },
+        { "address": "2002:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "class": "reserved", "default": false, "strict": false, "reason": "embedded-ipv4" },
+        { "address": "2001:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "class": "public", "default": true, "strict": true },
+        { "address": "2003::", "class": "public", "default": true, "strict": true }
+      ]
+    },
+    {
+      "name": "Refused by their class in both modes: Teredo and the IPv4-compatible form",
+      "vectors": [
+        { "address": "2001::1", "class": "teredo", "default": false, "strict": false, "reason": "class" },
+        { "address": "2001:0:4136:e378:8000:63bf:3fff:fdd2", "class": "teredo", "default": false, "strict": false, "reason": "class" },
+        { "address": "::8.8.8.8", "class": "reserved", "default": false, "strict": false, "reason": "class" },
+        { "address": "::127.0.0.1", "class": "reserved", "default": false, "strict": false, "reason": "class" },
+        { "address": "::1", "class": "loopback", "default": false, "strict": false, "reason": "class" },
+        { "address": "::", "class": "unspecified", "default": false, "strict": false, "reason": "class" }
+      ]
+    },
+    {
+      "name": "Not changed: plain IPv4, global unicast IPv6, and text that is no address",
+      "vectors": [
+        { "address": "8.8.8.8", "class": "public", "default": true, "strict": true },
+        { "address": "1.1.1.1", "class": "public", "default": true, "strict": true },
+        { "address": "10.0.0.1", "class": "private", "default": false, "strict": false, "reason": "class" },
+        { "address": "127.0.0.1", "class": "loopback", "default": false, "strict": false, "reason": "class" },
+        { "address": "2606:4700:4700::1111", "class": "public", "default": true, "strict": true },
+        { "address": "2a00:1450:4001:81b::200e", "class": "public", "default": true, "strict": true },
+        { "address": "fd00::1", "class": "unique-local", "default": false, "strict": false, "reason": "class" },
+        { "address": "fe80::1", "class": "link-local", "default": false, "strict": false, "reason": "class" },
+        { "address": "::ffff:127.1", "class": "invalid", "default": false, "strict": false, "reason": "class" },
+        { "address": "example.com", "class": "invalid", "default": false, "strict": false, "reason": "class" },
+        { "address": "", "class": "invalid", "default": false, "strict": false, "reason": "class" }
+      ]
+    }
+  ]
+}

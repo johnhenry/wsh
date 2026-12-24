@@ -36,9 +36,14 @@
 //! | `"*"`                | Any host and port whose address is not restricted (above).       |
 //! | `"example.com"`      | That hostname on any port, at a public address.                  |
 //! | `"example.com:443"`  | That hostname and port, at a public address.                     |
+//! | `"*.example.com"`    | Any name below that domain, at any depth, never the domain itself, at a public address. (`"*.example.com:443"`: that port.) |
+//! | `"example.com:8000-8100"` | A range of ports, both ends included; wherever a rule takes a port. |
 //! | `"10.0.0.0/8"`       | Any address in the range, any port. Names the range.             |
 //! | `"10.0.0.0/8:5432"`  | Addresses in the range, that port. (IPv6 ranges: `fd00::/8`, no port.) |
 //! | `"127.0.0.1:5432"`   | A literal address (and optionally port), when a client asks for that address. |
+//!
+//! A rule without a port means every port. The notation, beside those of capabilities and of the
+//! relay policy, is `spec/hostport.md` (class `gateway-rule`), with vectors these tests run.
 //!
 //! To let a NAME reach an internal address, name the address or its range
 //! (`"10.1.2.3/32:5432"`); the name rule alone does not.
@@ -138,14 +143,27 @@ enum Rule {
     Host {
         host: String,
         ip: Option<IpAddr>,
-        port: Option<u16>,
+        port: Option<PortRange>,
+    },
+    /// `"*.suffix"`, optionally with a port: a name below `suffix`, never `suffix` itself.
+    Suffix {
+        /// With its leading dot, lower case.
+        dotted: String,
+        port: Option<PortRange>,
     },
     /// An address range, optionally with a port.
     Cidr {
         network: IpAddr,
         prefix: u8,
-        port: Option<u16>,
+        port: Option<PortRange>,
     },
+}
+
+/// The ports a rule names, both ends included (one port: the same twice).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PortRange {
+    low: u16,
+    high: u16,
 }
 
 impl Rule {
@@ -200,6 +218,13 @@ impl Rule {
         if host.is_empty() {
             return Err("empty host".into());
         }
+        // `*.` before anything that is not a domain stays what it was: a host no request names.
+        if let Some(domain) = host.strip_prefix("*.").filter(|d| is_domain(d)) {
+            return Ok(Rule::Suffix {
+                dotted: format!(".{}", domain.to_ascii_lowercase()),
+                port,
+            });
+        }
         Ok(Rule::Host {
             host: host.to_ascii_lowercase(),
             ip: host.parse().ok(),
@@ -208,16 +233,45 @@ impl Rule {
     }
 }
 
-fn parse_port(s: &str) -> Result<u16, String> {
-    s.parse().map_err(|_| format!("'{s}' is not a port"))
+/// `443`, or a range `8000-8100` (1 to 65535, the first below the second, no leading zero).
+fn parse_port(s: &str) -> Result<PortRange, String> {
+    if let Ok(port) = s.parse() {
+        return Ok(PortRange {
+            low: port,
+            high: port,
+        });
+    }
+    let end = |t: &str| -> Option<u16> {
+        let digits = !t.starts_with('0') && t.bytes().all(|b| b.is_ascii_digit());
+        digits.then(|| t.parse().ok()).flatten()
+    };
+    s.split_once('-')
+        .and_then(|(low, high)| Some((end(low)?, end(high)?)))
+        .filter(|(low, high)| low < high)
+        .map(|(low, high)| PortRange { low, high })
+        .ok_or_else(|| format!("'{s}' is not a port or a range LOW-HIGH"))
 }
 
-fn port_matches(rule_port: Option<u16>, port: Option<u16>) -> bool {
+/// Letters, digits, `.`, `_` and `-`, starting and ending with a letter or digit: the `domain` of
+/// `spec/capabilities.md`.
+fn is_domain(s: &str) -> bool {
+    let b = s.as_bytes();
+    matches!((b.first(), b.last()), (Some(f), Some(l)) if f.is_ascii_alphanumeric() && l.is_ascii_alphanumeric())
+        && b.iter()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
+}
+
+/// Is `host` (normalized, not an address) a name below the domain of `dotted` (`.example.com`)?
+fn below(host: &str, dotted: &str) -> bool {
+    host.len() > dotted.len() && host.ends_with(dotted) && host.parse::<IpAddr>().is_err()
+}
+
+fn port_matches(rule_port: Option<PortRange>, port: Option<u16>) -> bool {
     match (rule_port, port) {
         (None, _) => true,
         // A DNS lookup has no port: any port-specific rule for the name applies.
         (Some(_), None) => true,
-        (Some(r), Some(p)) => r == p,
+        (Some(r), Some(p)) => (r.low..=r.high).contains(&p),
     }
 }
 
@@ -355,6 +409,9 @@ impl GatewayPolicyEnforcer {
                     ip: rip,
                     port: rp,
                 } => (h == &host || (ip.is_some() && ip == *rip)) && port_matches(*rp, port),
+                Rule::Suffix { dotted, port: rp } => {
+                    below(&host, dotted) && port_matches(*rp, port)
+                }
                 Rule::Cidr {
                     network,
                     prefix,
@@ -393,6 +450,10 @@ impl GatewayPolicyEnforcer {
                                 // what the name resolves to must be a public address.
                                 None => h == &host && !restricted,
                             }
+                    }
+                    // Names, like a host name rule: public addresses only.
+                    Rule::Suffix { dotted, port: rp } => {
+                        port_matches(*rp, port) && below(&host, dotted) && !restricted
                     }
                     Rule::Cidr {
                         network,
@@ -767,6 +828,90 @@ mod tests {
         let p = policy(&["10.0.0.0/33", "host:notaport", "", "10.0.0.0/8:x"]);
         assert!(!allowed(&p, "10.0.0.1", 80, &["10.0.0.1"]));
         assert!(p.check_connect("host", 80).is_err());
+    }
+
+    /// The `gateway-rule` class of the shared vectors: which texts are rules, and which
+    /// destinations each could apply to. (The address a name resolves to is judged after that.)
+    #[test]
+    fn the_hostport_vectors_hold_for_gateway_rules() {
+        let v: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../spec/hostport.vectors.json"))
+                .expect("the vectors file is JSON");
+        assert_eq!(v["version"], 1);
+        let mut count = 0;
+        for case in v["patterns"].as_array().unwrap() {
+            let pattern = case["pattern"].as_str().unwrap();
+            assert_eq!(
+                parse_rule_check(pattern).is_ok(),
+                case["accepted"]["gateway-rule"],
+                "{pattern:?}"
+            );
+            count += 1;
+        }
+        for case in v["matches"].as_array().unwrap() {
+            let Some(want) = case["matches"]["gateway-rule"].as_bool() else {
+                continue; // this class does not accept the pattern
+            };
+            let pattern = case["pattern"].as_str().unwrap();
+            let host = case["host"].as_str().unwrap();
+            let port = u16::try_from(case["port"].as_u64().unwrap()).unwrap();
+            assert_eq!(
+                policy(&[pattern]).check_destination(host, port).is_ok(),
+                want,
+                "{pattern:?} against {host}:{port}"
+            );
+            count += 1;
+        }
+        assert!(count > 80, "{count} cases");
+    }
+
+    #[test]
+    fn a_suffix_rule_names_the_names_below_a_domain_at_public_addresses_only() {
+        let p = policy(&["*.Example.com:443"]);
+        assert!(allowed(&p, "a.example.com", 443, &["93.184.216.34"]));
+        assert!(allowed(&p, "A.b.example.com.", 443, &["93.184.216.34"]));
+        for (host, port) in [
+            ("example.com", 443),
+            ("evilexample.com", 443),
+            ("a.example.com.evil.net", 443),
+            ("a.example.com", 80),
+        ] {
+            assert!(
+                !allowed(&p, host, port, &["93.184.216.34"]),
+                "{host}:{port}"
+            );
+        }
+        for addr in ["127.0.0.1", "10.0.0.5", "169.254.169.254", "fd00::1"] {
+            assert!(!allowed(&p, "a.example.com", 443, &[addr]), "{addr}");
+        }
+        assert!(p.check_resolve("a.example.com").is_ok());
+        assert!(p.check_resolve("example.com").is_err());
+        // An address is not a name below a domain made of digits.
+        assert!(!allowed(
+            &policy(&["*.216.34"]),
+            "93.184.216.34",
+            443,
+            &["93.184.216.34"]
+        ));
+    }
+
+    #[test]
+    fn a_port_range_holds_both_ends_in_every_kind_of_rule() {
+        for (rule, host, addr) in [
+            ("svc.example.com:8000-8100", "svc.example.com", "8.8.8.8"),
+            ("*.example.com:8000-8100", "svc.example.com", "8.8.8.8"),
+            ("10.0.0.0/8:8000-8100", "10.1.1.1", "10.1.1.1"),
+            ("127.0.0.1:8000-8100", "127.0.0.1", "127.0.0.1"),
+            ("[::1]:8000-8100", "::1", "::1"),
+        ] {
+            let p = policy(&[rule]);
+            for port in [8000, 8050, 8100] {
+                assert!(allowed(&p, host, port, &[addr]), "{rule} at {port}");
+            }
+            for port in [7999, 8101, 80] {
+                assert!(!allowed(&p, host, port, &[addr]), "{rule} at {port}");
+            }
+        }
     }
 
     #[test]

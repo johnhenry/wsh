@@ -98,8 +98,8 @@ client by `allowedKeys`. An origin never admits a peer, and a key never admits a
 Optional. Absent, a stream may name any host that the address and port rules admit. Present, a stream must match an entry
 **and** the `ports` list **and** the address rule; a destination entry never widens `ports` or `addresses`.
 
-An entry is the `hostport` of [`capabilities.md`](capabilities.md#grammar) (`host ":" port`), the notation #358 makes one
-parser and one set of vectors for, restricted to this format's host class:
+An entry is the `hostport` of [`capabilities.md`](capabilities.md#grammar) (`host ":" port`), the notation written in
+[`hostport.md`](hostport.md), restricted to this format's class (`relay-destination`):
 
 | Host | Matches | Notes |
 | --- | --- | --- |
@@ -361,7 +361,7 @@ destinationAllowed(live.policy, 'api.example.com', 443); // `destinations` only;
 
 The Rust crates have the same reader, `wsh_core::relay_policy` (`crates/wsh-core/src/relay_policy.rs`; #368): `parse_relay_policy`,
 `parse_stream_rules`, `combine_stream_rules`, `RelayPolicy::refuse_all`, `load_relay_policy`, the same questions as methods of
-`RelayPolicy`, and `describe`. It runs every vector in this directory's file. No command applies it yet. It is stricter in two
+`RelayPolicy`, and `describe`. It runs every vector in this directory's file. `wsh_core::relay_guard` applies it; no command does yet. It is stricter in two
 places: a file that is not UTF-8, and an escaped lone surrogate in a string, are refused as not JSON. The wording of an error can
 differ from the JavaScript reader's; for a document with one mistake the path is the same.
 

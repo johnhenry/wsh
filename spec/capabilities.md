@@ -45,6 +45,8 @@ path        = "/*" / dir "/*" / dir ; absolute, see below
 op          = "get" / "call" / "set" / "on"
 ```
 
+- `hostport` is the `capability` class of [`hostport.md`](hostport.md), which compares it with the relay policy's and the Rust
+  gateway rules' notations, with vectors for all three.
 - **Whitespace** anywhere in an entry, an empty entry, or an entry that is not a string makes the whole list invalid
   (`bad-capability`).
 - `domain`: letters, digits, `.`, `_` and `-`, starting and ending with a letter or digit. A host is compared case

@@ -151,7 +151,7 @@ const s = await client.openSession({ type: 'exec', command: 'echo hello' });
   gateway rule for this operator"), nothing is dialled; it is still served what `--capability` and `--allow-operator` give it. The host
   still states `relay-gateway` (the relay keeps that per peer connection, so a statement that differed per operator would switch the
   carrying off for the others). `--relay-gateway-max-connections` is not scoped (it bounds each operator's own gateway), the rules are the
-  destination rules of `--relay-gateway-allow` (not the `gateway:tcp:HOST:PORT` notation of `spec/capabilities.md`, which the Node host's
+  destination rules of `--relay-gateway-allow` ([`spec/hostport.md`](../../spec/hostport.md), class `gateway-rule`; not the `gateway:tcp:HOST:PORT` notation of `spec/capabilities.md`, which the Node host's
   `accept` returns), and there is no config-file table (the CLI's relay-gateway policy has none: flags, written into the unit by
   `agent install`). The scope is matched against the fingerprint the host knows: with `--require-operator-proof` the proven one,
   otherwise **what the relay says**, as for `--allow-operator`. **Not carried:** `OpenUnix`, `OpenEndpoint`, `ListenUnix` (a unix

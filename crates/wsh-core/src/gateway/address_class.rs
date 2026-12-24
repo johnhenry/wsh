@@ -243,6 +243,54 @@ pub fn is_public_address(ip: IpAddr) -> bool {
     classify_address(ip) == AddressClass::Public
 }
 
+/// Why [`check_address`] refuses an address; the words of `checkAddress` in the Node host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AddressRefusal {
+    /// Its class is not [`AddressClass::Public`].
+    Class,
+    /// It is an IPv6 address that carries an IPv4 one, and the caller refuses those.
+    EmbeddedIpv4,
+}
+
+impl AddressRefusal {
+    /// `"class"` or `"embedded-ipv4"`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AddressRefusal::Class => "class",
+            AddressRefusal::EmbeddedIpv4 => "embedded-ipv4",
+        }
+    }
+}
+
+/// Is `ip` an IPv6 address that carries an IPv4 one: IPv4-mapped (`::ffff:0:0/96`), NAT64
+/// (`64:ff9b::/96`) or 6to4 (`2002::/16`)?
+pub fn embeds_ipv4(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(_) => false,
+        IpAddr::V6(a) => embedded_v4(&a.octets()).is_some(),
+    }
+}
+
+/// May `ip` be dialled without a rule that names it? With `refuse_embedded_ipv4` an address that
+/// carries an IPv4 one ([`embeds_ipv4`]) is refused whatever it carries, for a host that cannot
+/// vouch for the translator or tunnel on its path; without it, this is [`is_public_address`].
+///
+/// No `wsh` or `wsh-server` option sets it: it is for a program that embeds this crate. Both modes
+/// run `spec/address-class-strict.vectors.json`, as the Node host does.
+///
+/// # Errors
+/// The reason; the address keeps the class [`classify_address`] gives it.
+pub fn check_address(ip: IpAddr, refuse_embedded_ipv4: bool) -> Result<(), AddressRefusal> {
+    if refuse_embedded_ipv4 && embeds_ipv4(ip) {
+        return Err(AddressRefusal::EmbeddedIpv4);
+    }
+    if is_public_address(ip) {
+        Ok(())
+    } else {
+        Err(AddressRefusal::Class)
+    }
+}
+
 /// The distinct class names of `addrs`, in the order first seen, joined with commas: what a
 /// refusal log says about the addresses a name resolved to.
 pub fn describe_classes(addrs: &[IpAddr]) -> String {
@@ -323,6 +371,46 @@ mod tests {
                 "no vector for {class}"
             );
         }
+    }
+
+    /// Both modes of [`check_address`], over the vectors `test/address-guard-export.test.mjs` runs.
+    #[test]
+    fn the_strict_mode_refuses_an_ipv4_address_carried_inside_an_ipv6_one() {
+        let v: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../spec/address-class-strict.vectors.json"
+        ))
+        .expect("the vectors file is JSON");
+        assert_eq!(v["version"], 1);
+        let mut differ = 0;
+        for vector in v["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|g| g["vectors"].as_array().unwrap())
+        {
+            let address = vector["address"].as_str().unwrap();
+            assert_eq!(
+                classify_address_str(address).as_str(),
+                vector["class"],
+                "{address}"
+            );
+            let check = |strict| {
+                address
+                    .parse::<IpAddr>()
+                    .map_or(Err(AddressRefusal::Class), |ip| check_address(ip, strict))
+            };
+            let (default, strict) = (check(false), check(true));
+            assert_eq!(default.is_ok(), vector["default"], "{address}");
+            assert_eq!(strict.is_ok(), vector["strict"], "{address}");
+            assert_ne!(default, Err(AddressRefusal::EmbeddedIpv4), "{address}");
+            assert_eq!(
+                strict.err().map(AddressRefusal::as_str),
+                vector["reason"].as_str(),
+                "{address}"
+            );
+            differ += usize::from(default != strict);
+        }
+        assert!(differ > 15, "{differ} vectors tell the modes apart");
     }
 
     #[test]

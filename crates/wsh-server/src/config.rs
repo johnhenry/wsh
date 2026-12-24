@@ -277,7 +277,8 @@ pub struct GatewaySection {
     /// Destination rules for outbound connections and DNS lookups.
     ///
     /// Forms: `"example.com"`, `"example.com:443"`, `"10.0.0.0/8"`,
-    /// `"10.0.0.0/8:5432"`, `"127.0.0.1:5432"`, and the wildcard `"*"`.
+    /// `"10.0.0.0/8:5432"`, `"127.0.0.1:5432"`, `"*.example.com:443"`, and the wildcard `"*"`;
+    /// a port may be a range (`"example.com:8000-8100"`), and no port means every port.
     /// The wildcard means any *public* destination: an address that is
     /// loopback, link-local, private, unique-local, carrier-grade NAT, unspecified
     /// or multicast is refused after the name is resolved unless a rule names that

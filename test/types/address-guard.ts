@@ -15,8 +15,9 @@ void pub; void cls; void known; void classes;
 
 const policy: AddressPolicy = { allowPrivate: true, allow: ['10.0.0.0/8', 'fd00::/8'], deny: ['10.9.0.0/16'] };
 const check: AddressCheck = checkAddress('10.1.1.1', policy);
-const why: 'class' | 'deny' | undefined = check.reason;
-void why;
+const why: 'class' | 'deny' | 'embedded-ipv4' | undefined = check.reason;
+const noEmbedded: AddressPolicy = { refuseEmbeddedIPv4: true };
+void why; void noEmbedded;
 
 async function main(signal: AbortSignal): Promise<void> {
   const opts: ResolveOptions = { ...policy, family: 4, timeoutMs: 5000, signal, refuseMixed: true, lookup: async (name, { family }) => (family === 6 ? [] : [{ address: `${name.length}.0.0.1` }, '8.8.8.8']) };
@@ -52,6 +53,9 @@ void main;
 const bad: AddressClass = 'internal';
 // @ts-expect-error -- allowPrivate is a boolean; CIDR blocks go in `allow`
 const badPolicy: AddressPolicy = { allowPrivate: ['10.0.0.0/8'] };
+// @ts-expect-error -- refuseEmbeddedIPv4 is a boolean
+const badEmbedded: AddressPolicy = { refuseEmbeddedIPv4: 'yes' };
+void badEmbedded;
 // @ts-expect-error -- family is 0, 4 or 6
 const badFamily: ResolveOptions = { family: 5 };
 // @ts-expect-error -- the port is a number

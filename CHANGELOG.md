@@ -4,6 +4,31 @@
 
 ### Added
 
+- `describeRootTypes(description, { strict: true })` and `wsh-objects-types --strict` (#219): the generated declarations also say
+  what this key may **not** set or listen to, so `set(ref, ...)` and `on(ref, ...)` on such a path no longer type-check. Until now
+  they did, and only the host refused. A path a wildcard `set` entry may reach stays permissive. Off by default: the text without the
+  option is unchanged.
+- `refuseEmbeddedIPv4: true` for `checkAddress`, `resolveChecked`, `dialChecked` and `dialUdpChecked` of
+  `@johnhenry/wsh/address-guard` (#381): an IPv6 address that carries an IPv4 one (IPv4-mapped, NAT64, 6to4) is refused whatever it
+  carries, with the reason `embedded-ipv4` and its class as before. Rust: `check_address` in
+  `wsh_core::gateway::address_class`. Vectors for both: `spec/address-class-strict.vectors.json`. Off by default, and an option of the
+  guard only: no gateway, relay policy or command-line setting turns it on. The type of `AddressCheck.reason` has one more word.
+- Rust: `--relay-gateway-allow`, `--dynamic-allow` and `[gateway] allowed_destinations` take `*.example.com` (any name below that
+  domain, not the domain itself, at a public address) and port ranges (`example.com:8000-8100`), alone or together (#358). Every rule
+  accepted before still is, and a rule without a port still means every port. **Check your rules for one that starts with `*.`:** it
+  was accepted and matched nothing, and now it matches. A rule with a port range was ignored by `wsh-server` with a warning, and
+  refused by the command line.
+- `spec/stream.md` and `runStreamConformance` in `@johnhenry/wsh/testing` (#359): what one gateway connection promises (order, half-close,
+  what a finished connection delivers, discard, and where stated release, the idle bound and credit) as numbered rules, and a kit with a
+  case for each that runs against any pair of ends with the same shape. Nothing about a connection changed.
+- `spec/fetch-form.md` and `spec/fetch-form.vectors.json` (#356): the contract of an HTTP request somebody else makes for you (what may be
+  asked, the header allow-lists both ways, redirects, budgets, refusal codes), lifted from browsermesh-egress, and the wire shape of the
+  rpc protocol `http-fetch`. It is a contract only: nothing in this release asks or answers `http-fetch`.
+- Rust: `wsh_core::relay_guard`, the guard of a Wisp relay (#368): the checks, caps, refusal names and CLOSE reasons of `createRelayGuard`,
+  over `wsh_core::relay_policy`. It is a library module for the `wsh wisp` to come; no command uses it yet.
+- `spec/hostport.md` and `spec/hostport.vectors.json` (#358): the `host:port` notation of capabilities, of the relay policy's
+  `destinations` and of the Rust gateway rules, written once, with what each of the three accepts and matches as data. A class that
+  makes the port optional says so; the other two keep requiring one.
 - `spec/address-class.vectors.json` has a group for the legacy IPv4 spellings (#360): decimal (`2130706433`), octal (`0177.0.0.1`), hex
   (`0x7f.1`), fewer than four parts (`127.1`), and a trailing dot on an address or a name. Each is `invalid` to the classifier, in the Node
   host and in the Rust `wsh-server` alike, and carries `means`, the address `inet_aton` reads it as, for a checker that normalizes

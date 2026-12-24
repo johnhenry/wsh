@@ -4,6 +4,7 @@ import { describeRootTypes, checkTypeText, type RootDescription } from '@johnhen
 import { exposeObjects } from '@johnhenry/wsh/objects';
 import { WshClient } from '@johnhenry/wsh';
 import type { WindowRemote } from './fixtures/window-remote.js';
+import type { WindowRemoteStrict } from './fixtures/window-remote-strict.js';
 
 declare const client: WshClient;
 
@@ -42,6 +43,31 @@ async function generated(): Promise<void> {
   await on(window.hash, 'hashchange', () => {}, { fields: ['target'] });
   // @ts-expect-error a source that offers "ready" does not offer "hashchange"
   await on(window.app.bus, 'hashchange', () => {});
+}
+
+// Without `strict` a path with nothing to set or listen to is permissive; with it, it is not.
+async function strictness(): Promise<void> {
+  const { window } = await client.openObjects<{ window: WindowRemote }>();
+  await set(window.app.cart.items, 'length', 0);
+  await on(window.document, 'click', () => {});
+  const { window: strict } = await client.openObjects<{ window: WindowRemoteStrict }>();
+  // @ts-expect-error the key may set nothing on items
+  await set(strict.app.cart.items, 'length', 0);
+  // @ts-expect-error nor on the root
+  await set(strict, 'x', 0);
+  // @ts-expect-error document offers no event
+  await on(strict.document, 'click', () => {});
+  // @ts-expect-error nor may anything be set on what a call returns
+  await set(strict.app.cart.add({ sku: 'A1' }), 'x', 1);
+  // What is allowed is as before.
+  const title: string = await strict.document.title;
+  const total: number = await strict.app.cart.add({ sku: 'A1' });
+  await set(strict.document, 'title', 'x');
+  await on(strict.app.bus, 'ready', () => {});
+  await on(strict.app.makeBus(), 'ready', () => {});
+  void (await strict.app.config.anything.deep);
+  await set(strict.app.config.anything, 'x', 1); // below a wildcard: not checked
+  void [title, total, describeRootTypes({ root: 'window', allow: {} }, { strict: true })];
 }
 
 interface Item { sku: string; qty?: number }
@@ -93,4 +119,4 @@ async function description(page: { window: unknown }): Promise<void> {
   void [text, own, checkTypeText('string'), d.ops, d.handles];
   void exposeObjects({ roots: { window: {} }, allow: { call: ['window.app.add'] }, types: { 'window.app.add': { args: '[a: number]', result: 'number' } } });
 }
-void [generated, handWritten, untyped, handles, description];
+void [generated, strictness, handWritten, untyped, handles, description];

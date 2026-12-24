@@ -118,6 +118,47 @@ describe('describeRootTypes: only what the key may do', () => {
   });
 });
 
+describe('describeRootTypes strict: what the key may not set or listen to does not type-check either', () => {
+  const lineOf = (text, key) => text.split('\n').find((l) => l.includes(`readonly ${key}: `));
+
+  it('off by default: the text without the option, with strict: false, and with strict: undefined is the same', () => {
+    const text = describeRootTypes(description());
+    assert.equal(describeRootTypes(description(), {}), text);
+    assert.equal(describeRootTypes(description(), { strict: false }), text);
+    assert.equal(describeRootTypes(description(), { strict: undefined }), text);
+    assert.doesNotMatch(text, /<\{\}>|Strict/);
+    for (const strict of [null, 1, 'yes']) assert.throws(() => describeRootTypes(description(), { strict }), /strict must be a boolean/);
+  });
+
+  it('a key that may only read: every node says that nothing may be set and that it offers no event', () => {
+    const text = describeRootTypes(description({ ops: ['get'], types: {} }), { strict: true });
+    assert.match(lineOf(text, 'title'), /RemoteValue<unknown> & WithEvents<\{\}> & WithSet<\{\}>;/);
+    assert.match(text, /^\} & WithEvents<\{\}> & WithSet<\{\}>;$/m, 'the root too');
+    assert.doesNotMatch(text, /With(Set|Events)<(?!\{\}>)/);
+  });
+
+  it('what the key may set or listen to is as without the option; the result of a call is closed too', () => {
+    const text = describeRootTypes(description(), { strict: true });
+    assert.match(text, /WithEvents<\{\}> & WithSet<\{ title: string \}>/);
+    assert.match(text, /WithEvents<\{ "ready": \{[^}]*\} \}> & WithSet<\{\}>/);
+    assert.match(lineOf(text, 'subscribe'), /RemoteCall<unknown\[\], unknown, WithEvents<\{\}> & WithSet<\{\}>>/);
+  });
+
+  it('never refuses a set that a wildcard entry allows: such a path stays permissive', () => {
+    const strict = (set) => describeRootTypes({ root: 'window', allow: { get: ['window.app.cart.items', 'window.doc.title'], set } }, { strict: true });
+    const deep = strict(['window.app.**']);
+    assert.doesNotMatch(lineOf(deep, 'items'), /WithSet/, 'window.app.cart.items.x matches window.app.**');
+    assert.match(lineOf(deep, 'title'), /WithSet<\{\}>/, 'nothing under window.doc does');
+    const middle = strict(['window.*.cart.note', 'window.**.label.**']);
+    assert.doesNotMatch(middle, /WithSet<\{\}>/, 'window.**.label.** can name a property of any node');
+    const star = strict(['window.*.cart.note']);
+    assert.match(lineOf(star, 'items'), /WithSet<\{\}>/);
+    assert.match(lineOf(star, 'title'), /WithSet<\{\}>/);
+    assert.match(star, /\n {4}\} & WithEvents<\{\}>;/, 'window.app.cart may have its note set, through the wildcard');
+    assert.doesNotMatch(strict(['**']), /WithSet<\{\}>/);
+  });
+});
+
 describe('the host\'s type text is untrusted: checked as text, never evaluated', () => {
   const ok = ['string', '{ sku: string; qty?: number }[]', '[item: { a: 1 }, ...rest: unknown[]]', 'Promise<Map<string, "a" | "b">>', '(a: number) => void', 'T extends U ? X : Y', 'RemoteHandle<{ n: number }>', '-1 | 2'];
   const refused = [
@@ -243,6 +284,11 @@ describe('the host: the types answer is the allow-lists narrowed by the key, and
 });
 
 describe('the checked-in generated fixture is what the generator writes (so the type tests check the real output)', () => {
+  it('test/types/fixtures/window-remote-strict.d.ts (strict)', async () => {
+    const expected = describeRootTypes(description(), { name: 'WindowRemoteStrict', strict: true });
+    assert.equal(await readFile(new URL('./types/fixtures/window-remote-strict.d.ts', import.meta.url), 'utf8'), expected);
+  });
+
   it('test/types/fixtures/window-remote.d.ts', async () => {
     const expected = describeRootTypes(description(), { name: 'WindowRemote' });
     const actual = await readFile(new URL('./types/fixtures/window-remote.d.ts', import.meta.url), 'utf8');
