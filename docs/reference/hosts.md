@@ -253,7 +253,7 @@ earlier load will not match and trust-on-first-use gives no continuity. To keep 
 - **The approval dialog is the page's own.** A page script (or a tool) can remove, cover or click it; the indicator is put back, not guarded. The bridge protects the person from a remote
   caller, not from code already running in the page.
 - A host that is left open (`reconnect`, the default) can be reached by anyone who holds the rendezvous id **and** an authorized key; the id is a secret, not a credential.
-- What is not offered: exec, files, gateway, more than one operator at a time, and (unless `expose` is written) any access to the page's objects. With `expose`, what that adds is stated in
+- What is not offered: exec, files, gateway, more than one operator at a time (not planned: one approval prompt, one indicator and one Stop belong to one operator), and (unless `expose` is written) any access to the page's objects. With `expose`, what that adds is stated in
   [Remote objects](objects.md#remote-objects-johnhenrywshobjects-190); `createPageHost({ expose })` then also serves the `wsh-objects` channel, under its own capability (`rpc:wsh-objects`),
   with the same sealing, indicator, Stop and window guard.
 

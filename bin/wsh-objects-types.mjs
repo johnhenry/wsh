@@ -23,6 +23,7 @@ Usage: wsh-objects-types [options] [user@]<url>
   -i, --identity FILE     Ed25519 private key (default: ~/.wsh/keys/default.pem, the key \`wsh keygen\` makes)
       --root NAME         the root to describe (default: the only one the key may use; required when there are several)
       --name TYPE         the name of the exported type (default: the root's name, capitalised, plus Remote)
+      --strict            also refuse, in the types, \`set\` and \`on\` on paths this key may not set or listen to (default: only the host refuses)
   -o, --out FILE          write the declarations to FILE (default: standard output). An existing file is not overwritten without --force
       --force             overwrite --out
       --sealed            seal the whole session end to end and refuse a host that cannot (a host behind a relay, a page); key login only
@@ -47,6 +48,7 @@ try {
       identity: { type: 'string', short: 'i' },
       root: { type: 'string' },
       name: { type: 'string' },
+      strict: { type: 'boolean' },
       out: { type: 'string', short: 'o' },
       force: { type: 'boolean' },
       sealed: { type: 'boolean' },
@@ -83,7 +85,7 @@ try {
   const root = values.root ?? (roots.length === 1 ? roots[0] : undefined);
   if (root === undefined) throw new Error(`the host has several roots the key may use (${roots.join(', ')}): choose one with --root`);
   if (!roots.includes(root)) throw new Error(`no root ${JSON.stringify(root)} that this key may use (${roots.join(', ')})`);
-  const text = describeRootTypes(await rootDescription(page[root]), values.name === undefined ? {} : { name: values.name });
+  const text = describeRootTypes(await rootDescription(page[root]), { ...(values.name === undefined ? {} : { name: values.name }), strict: values.strict === true });
   if (values.out === undefined) process.stdout.write(text);
   else {
     await writeFile(values.out, text, { flag: values.force ? 'w' : 'wx', mode: 0o644 });

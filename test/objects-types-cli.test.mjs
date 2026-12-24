@@ -85,6 +85,14 @@ describe('wsh-objects-types: the declarations of what this key may do', () => {
     assert.doesNotMatch(body, /RemoteCall|WithSet|WithEvents|add|bus/);
   });
 
+  it('--strict prints the strict declarations', async () => {
+    const url = await host({ capabilities: 'objects:window:get' });
+    const r = await run(['--identity', identity, '--user', 'alice', '--strict', url]);
+    assert.equal(r.code, 0, r.stderr);
+    assert.equal(r.stdout, expected({ ops: ['get'], types: { 'window.document.title': { value: 'string' } } }, { strict: true }));
+    assert.match(r.stdout, /WithSet<\{\}>/);
+  });
+
   it('several roots need --root; an unknown one is refused; a bad name is refused; nothing is printed on failure', async () => {
     const url = await host({ roots: { window: {}, store: {} } });
     const many = await run(['--identity', identity, '--user', 'alice', url]);
