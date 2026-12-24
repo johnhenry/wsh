@@ -422,3 +422,36 @@ impl CapabilitySet<'_> {
         self.has(|c| matches!(c, Capability::Rpc(n) if n == name))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The `capability` class of the shared `host:port` vectors, over `gateway:tcp:HOST:PORT`.
+    #[test]
+    fn the_hostport_vectors_hold_for_gateway_capabilities() {
+        let v: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../spec/hostport.vectors.json"))
+                .expect("the vectors file is JSON");
+        let parse = |pattern: &str| parse_capability(&format!("gateway:tcp:{pattern}"));
+        for case in v["patterns"].as_array().unwrap() {
+            let pattern = case["pattern"].as_str().unwrap();
+            let want = &case["accepted"]["capability"];
+            assert_eq!(parse(pattern).is_ok(), *want, "{pattern:?}");
+        }
+        for case in v["matches"].as_array().unwrap() {
+            let Some(want) = case["matches"]["capability"].as_bool() else {
+                continue; // this class does not accept the pattern
+            };
+            let pattern = case["pattern"].as_str().unwrap();
+            let host = case["host"].as_str().unwrap();
+            let port = u16::try_from(case["port"].as_u64().unwrap()).unwrap();
+            let caps = [parse(pattern).unwrap()];
+            assert_eq!(
+                CapabilitySet(&caps).tcp(host, port),
+                want,
+                "{pattern:?} against {host}:{port}"
+            );
+        }
+    }
+}

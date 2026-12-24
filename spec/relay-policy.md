@@ -98,8 +98,8 @@ client by `allowedKeys`. An origin never admits a peer, and a key never admits a
 Optional. Absent, a stream may name any host that the address and port rules admit. Present, a stream must match an entry
 **and** the `ports` list **and** the address rule; a destination entry never widens `ports` or `addresses`.
 
-An entry is the `hostport` of [`capabilities.md`](capabilities.md#grammar) (`host ":" port`), the notation #358 makes one
-parser and one set of vectors for, restricted to this format's host class:
+An entry is the `hostport` of [`capabilities.md`](capabilities.md#grammar) (`host ":" port`), the notation written in
+[`hostport.md`](hostport.md), restricted to this format's class (`relay-destination`):
 
 | Host | Matches | Notes |
 | --- | --- | --- |

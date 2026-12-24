@@ -122,7 +122,7 @@ wsh -N -R 1080 --dynamic-allow 192.168.1.0/24 alice@host        # a reverse DYNA
 **A reverse dynamic forward** (`-R [bind:]PORT` with no destination, OpenSSH's `ssh -R port`, #355): the host listens on
 PORT, and each connection it hands back starts with a SOCKS5 request that **this** machine answers and dials. It is how a
 host lends its guests this machine's network. What may be reached is only what `--dynamic-allow RULE` names (repeatable,
-required; the `--relay-gateway-allow` rule syntax: `HOST`, `HOST:PORT`, `CIDR[:PORT]`, `*`), checked like the gateway's
+required; the `--relay-gateway-allow` rule syntax: `HOST`, `HOST:PORT`, `*.DOMAIN[:PORT]`, `CIDR[:PORT]`, `*`, a port or a range `LOW-HIGH`; see [`spec/hostport.md`](../../spec/hostport.md)), checked like the gateway's
 destinations: a loopback, private, link-local or metadata address only when a rule names it (`*` never does), and a name
 is resolved once here and connected to as resolved. `CONNECT` with no authentication only; `BIND` and `UDP ASSOCIATE` get
 "command not supported" (0x07), a refused destination 0x02. No wire change: it is an ordinary `-R` whose local end is a

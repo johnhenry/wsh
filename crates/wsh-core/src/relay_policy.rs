@@ -1667,6 +1667,39 @@ mod tests {
         assert_eq!(key_fingerprint(&"A".repeat(64)), None);
     }
 
+    /// The `relay-destination` class of the shared `host:port` vectors.
+    #[test]
+    fn the_hostport_vectors_hold_for_destinations() {
+        let v: Value = serde_json::from_str(include_str!("../../../spec/hostport.vectors.json"))
+            .expect("the vectors file is JSON");
+        let with = |pattern: &str| {
+            parse_relay_policy_value(&json!({
+                "version": 1,
+                "allowedOrigins": ["https://a.example"],
+                "destinations": [pattern],
+            }))
+        };
+        for case in v["patterns"].as_array().unwrap() {
+            let pattern = case["pattern"].as_str().unwrap();
+            let want = &case["accepted"]["relay-destination"];
+            assert_eq!(with(pattern).is_ok(), *want, "{pattern:?}");
+        }
+        for case in v["matches"].as_array().unwrap() {
+            let Some(want) = case["matches"]["relay-destination"].as_bool() else {
+                continue; // this class does not accept the pattern
+            };
+            let pattern = case["pattern"].as_str().unwrap();
+            let host = case["host"].as_str().unwrap();
+            let port = u16::try_from(case["port"].as_u64().unwrap()).unwrap();
+            let policy = with(pattern).unwrap();
+            assert_eq!(
+                policy.destination_allowed(host, port),
+                want,
+                "{pattern:?} against {host}:{port}"
+            );
+        }
+    }
+
     #[test]
     fn destinations_match_as_written() {
         let any = ok(json!({ "allowedOrigins": ["https://a.example"] }));

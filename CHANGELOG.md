@@ -13,6 +13,14 @@
   carries, with the reason `embedded-ipv4` and its class as before. Rust: `check_address` in
   `wsh_core::gateway::address_class`. Vectors for both: `spec/address-class-strict.vectors.json`. Off by default, and an option of the
   guard only: no gateway, relay policy or command-line setting turns it on. The type of `AddressCheck.reason` has one more word.
+- Rust: `--relay-gateway-allow`, `--dynamic-allow` and `[gateway] allowed_destinations` take `*.example.com` (any name below that
+  domain, not the domain itself, at a public address) and port ranges (`example.com:8000-8100`), alone or together (#358). Every rule
+  accepted before still is, and a rule without a port still means every port. **Check your rules for one that starts with `*.`:** it
+  was accepted and matched nothing, and now it matches. A rule with a port range was ignored by `wsh-server` with a warning, and
+  refused by the command line.
+- `spec/hostport.md` and `spec/hostport.vectors.json` (#358): the `host:port` notation of capabilities, of the relay policy's
+  `destinations` and of the Rust gateway rules, written once, with what each of the three accepts and matches as data. A class that
+  makes the port optional says so; the other two keep requiring one.
 - `spec/address-class.vectors.json` has a group for the legacy IPv4 spellings (#360): decimal (`2130706433`), octal (`0177.0.0.1`), hex
   (`0x7f.1`), fewer than four parts (`127.1`), and a trailing dot on an address or a name. Each is `invalid` to the classifier, in the Node
   host and in the Rust `wsh-server` alike, and carries `means`, the address `inet_aton` reads it as, for a checker that normalizes

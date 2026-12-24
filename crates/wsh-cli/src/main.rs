@@ -90,8 +90,8 @@ struct Cli {
     remote_forwards: Vec<String>,
 
     /// What a dynamic forward (`-R [bind:]PORT`, no destination: the host's connections carry SOCKS5 requests) may reach
-    /// from THIS machine, as `--relay-gateway-allow`'s rules: `HOST`, `HOST:PORT`, `CIDR[:PORT]`, `*`. Repeatable; at least
-    /// one is needed. A loopback, private or link-local address is reachable only when a rule names it (`*` never does).
+    /// from THIS machine, as `--relay-gateway-allow`'s rules: `HOST`, `HOST:PORT`, `*.DOMAIN[:PORT]`, `CIDR[:PORT]`, `*`; a port
+    /// may be a range `LOW-HIGH`. Repeatable; at least one is needed. A loopback, private or link-local address is reachable only when a rule names it (`*` never does).
     #[arg(long = "dynamic-allow", value_name = "RULE", action = clap::ArgAction::Append)]
     dynamic_allow: Vec<String>,
 
@@ -175,7 +175,8 @@ struct Cli {
     max_operators: u64,
 
     /// Reverse host (`wsh reverse`, `wsh agent run`): let an operator behind the relay use THIS machine's network, to the
-    /// destinations this rule names (`host`, `host:port`, `10.0.0.0/8:5432`, `*`). Repeatable. A rule written `FINGERPRINT=RULE` (at least
+    /// destinations this rule names (`host`, `host:port`, `*.example.com:443`, `10.0.0.0/8:5432`, `*`; a port may be a range
+    /// `8000-8100`). Repeatable. A rule written `FINGERPRINT=RULE` (at least
     /// 8 hex digits of the operator's fingerprint, one of those `--allow-operator` lets in) is that operator's only; a rule without it is
     /// every allowed operator's. An operator no rule reaches gets no gateway. OFF without it, and then the host does not
     /// say `relay-gateway`. Needs `--capability gateway`. Nothing is reachable that no rule names, and no loopback, private or
