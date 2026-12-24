@@ -21,7 +21,7 @@
  * embedder passes its own `lookup` and `dial`.
  */
 
-import { parseIp, classifyAddress } from '../address-class.mjs';
+import { parseIp, classifyAddress, canonicalAddress, destinationKey, peerAddressKey } from '../address-class.mjs';
 import { resolveChecked, dialChecked, AddressGuardError } from '../address-guard.mjs';
 import {
   parseRelayPolicy, refuseAllPolicy, isCompiledRelayPolicy, portAllowed, originAllowed, keyAllowed, keyFingerprint,
@@ -100,8 +100,8 @@ const closeCodeOr = (code, fallback) => (Number.isInteger(code) && code >= 0 && 
 const refusal = (reason, detail) => new RelayRefusal(reason, STREAM_REFUSALS[reason] ?? WISP_CLOSE.hostBlocked, detail);
 
 /**
- * A host as a CONNECT names it, normalized: an IPv4 address in canonical dotted decimal, an IPv6 address (brackets allowed),
- * or a DNS name (RFC 1123 labels, lower-cased, one trailing dot dropped). Anything else is null: a legacy IPv4 spelling
+ * A host as a CONNECT names it, normalized: an IPv4 address in canonical dotted decimal, an IPv6 address (brackets allowed) in its
+ * one RFC 5952 text, whichever way it was written, and an IPv4-mapped one as the IPv4 address it wraps; or a DNS name (RFC 1123 labels, lower-cased, one trailing dot dropped). Anything else is null: a legacy IPv4 spelling
  * (`127.1`, `0x7f.1`, `017.0.0.1`, `2130706433`), which a resolver might still turn into an address, is refused rather than
  * resolved (#360).
  */
@@ -110,10 +110,9 @@ export function normalizeHost(raw) {
   let h = raw.trim();
   if (h.startsWith('[') && h.endsWith(']')) {
     const inner = h.slice(1, -1);
-    return parseIp(inner)?.v === 6 ? inner.toLowerCase() : null;
+    return parseIp(inner)?.v === 6 ? canonicalAddress(inner) : null;
   }
-  const ip = parseIp(h);
-  if (ip) return ip.v === 6 ? h.toLowerCase() : h;
+  if (parseIp(h)) return canonicalAddress(h);
   h = h.toLowerCase();
   if (h.endsWith('.')) h = h.slice(0, -1);
   if (h.length === 0 || h.length > 253) return null;
@@ -127,7 +126,7 @@ export function normalizeHost(raw) {
 /** The identity a transport verified, as the key caps are counted by. Null when it is not one. */
 function clientKey(client) {
   if (!client || typeof client !== 'object') return null;
-  if (client.kind === 'origin') return `origin ${client.origin} ${client.remoteAddress ?? ''}`.trimEnd();
+  if (client.kind === 'origin') return `origin ${client.origin} ${peerAddressKey(client.remoteAddress)}`.trimEnd();
   if (client.kind === 'key') {
     const fp = keyFingerprint(client.fingerprint);
     return fp ? `key ${fp}` : null;
@@ -245,7 +244,7 @@ export function createRelayGuard(policy, options = {}) {
   if (typeof clock.now !== 'function') throw new TypeError('createRelayGuard: clock must have a now() method');
 
   let current = compile(policy, 'createRelayGuard');
-  let killed = null;
+  let killed = false; // a flag of its own: the reason is the caller's text, and may be empty
   let sweepTimer = null;
 
   const connections = new Set();
@@ -376,7 +375,7 @@ export function createRelayGuard(policy, options = {}) {
       /** The transport is gone: release everything it held. */
       close(reason = 'closed') {
         if (c.ended) { finish(); return; }
-        c.ended = reason;
+        c.ended = String(reason) || 'closed'; // never '': `ended` is also the flag
         for (const lease of [...c.streams]) lease.release(reason);
         finish();
       },
@@ -454,7 +453,8 @@ export function createRelayGuard(policy, options = {}) {
       if (hosts && hosts.size === 0) hostsOf.delete(c.key);
       claimed = null;
     };
-    const claim = (addr) => {
+    const claim = (address) => {
+      const addr = destinationKey(address); // not the text: one address has many spellings
       const hosts = hostsOf.get(c.key) ?? new Map();
       if ((hosts.get(addr) ?? 0) >= current.caps.perHost) return false;
       hosts.set(addr, (hosts.get(addr) ?? 0) + 1);
@@ -476,7 +476,7 @@ export function createRelayGuard(policy, options = {}) {
         try {
           if (killed || c.ended) throw refusal('killed');
           if (judged !== 'public') throw addressRefusal({ refused: [{ address: d.address, class: judged }] });
-          if (!claim(d.address.toLowerCase())) throw refusal('cap-per-host');
+          if (!claim(d.address)) throw refusal('cap-per-host');
         } catch (e) { destroySocket(d.socket); throw e; }
         return makeLease(c, { socket: d.socket, address: d.address, family: parseIp(d.address).v, class: judged, type, host, port }, unreserve, unclaim, reservation);
       }
@@ -499,8 +499,7 @@ export function createRelayGuard(policy, options = {}) {
       let last = null;
       let throttled = false;
       for (const cand of candidates) {
-        const addr = cand.address.toLowerCase();
-        if (!claim(addr)) { throttled = true; continue; }
+        if (!claim(cand.address)) { throttled = true; continue; }
         const remaining = deadlineMs - (clock.now() - started);
         if (remaining <= 0) { last = refusal('timeout'); break; }
         let socket;
@@ -600,8 +599,10 @@ export function createRelayGuard(policy, options = {}) {
   /** The kill switch: end every connection and stream now; refuse everything afterwards. It cannot be undone. */
   function kill(reason = 'killed') {
     if (killed) return;
-    killed = String(reason);
-    emit({ type: 'killed', why: killed });
+    killed = true; // first: nothing below may leave the guard serving
+    let why = '';
+    try { why = String(reason); } catch { /* a reason that has no text */ }
+    emit({ type: 'killed', why: why || 'killed' });
     if (sweepTimer) { clearInterval(sweepTimer); sweepTimer = null; }
     for (const c of [...connections]) c.end('killed', 1001);
   }
@@ -635,7 +636,7 @@ export function createRelayGuard(policy, options = {}) {
     for (const l of leases) if (l.type === 'tcp') tcp++;
     return {
       policy: { version: current.version, refuseAll: current.refuseAll, admitsNobody: current.admitsNobody },
-      killed: killed !== null,
+      killed,
       clients: new Set([...connections].map((c) => c.key)).size,
       connections: connections.size,
       connectionsOpened: totals.connectionsOpened,
@@ -649,7 +650,7 @@ export function createRelayGuard(policy, options = {}) {
 
   return {
     get policy() { return current; },
-    get killed() { return killed !== null; },
+    get killed() { return killed; },
     get udpAvailable() { return !killed && !current.refuseAll && current.udp && hasUdp; },
     admit,
     check,

@@ -157,7 +157,8 @@ address of the WebSocket (so on a loopback relay, one origin), or one peer key.
 | `idleTimeout` | 300 (seconds) | a stream with no byte either way; a connection with no open stream and no frame | that stream, or that connection, ends |
 
 `perHost` counts by the dialled address rather than the name a client wrote, because names are free to invent (any number of
-names can point at one address) and the address is what is being protected.
+names can point at one address) and the address is what is being protected. It counts the address, not its text: every spelling of
+an IPv6 address is one address, and an IPv4-mapped, NAT64 or 6to4 address is the IPv4 address it carries.
 
 ### `registryProxy`
 

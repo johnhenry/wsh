@@ -69,6 +69,15 @@
   unknown fields at every level and the Rust reader already refused these. Such a document is now refused, with the field named:
   a policy file that carries one, which a relay loaded until now, makes the relay refuse everything until the field is removed.
   The vectors have the cases, for `caps`, the top level, `registryProxy` and an embedded block.
+- Wisp relay guard (`createRelayGuard`, `createWispRelay`, `wsh-wisp`; Rust `wsh_core::relay_guard`): `perHost` counts the address that is
+  dialled, not its text, so every spelling of an IPv6 address shares one count, and an IPv4-mapped, NAT64 or 6to4 address shares it with the
+  IPv4 address it carries. The remote address in a client's identity (`perClient`, `clientKey`, the `perClient` counters) is compared
+  the same way, without a zone id; only an IPv4-mapped one is taken as IPv4 there.
+- `normalizeHost`, and with it the `host` that `authorizeDestination`, `reserve`, `dialHost` and the guard's events get, gives an IPv6 address in
+  its one text (RFC 5952) and an IPv4-mapped one as the IPv4 address it wraps. It used to be the client's own spelling in lower case. An
+  embedder's rule that refuses IPv4-mapped addresses as a form no longer sees one here: it sees the IPv4 address.
+- `guard.kill(reason)` and `connection.close(reason)` are final whatever the reason is, an empty text included. The `killed` event then says
+  `killed`.
 
 ### Fixed
 
