@@ -361,7 +361,7 @@ destinationAllowed(live.policy, 'api.example.com', 443); // `destinations` only;
 
 The Rust crates have the same reader, `wsh_core::relay_policy` (`crates/wsh-core/src/relay_policy.rs`; #368): `parse_relay_policy`,
 `parse_stream_rules`, `combine_stream_rules`, `RelayPolicy::refuse_all`, `load_relay_policy`, the same questions as methods of
-`RelayPolicy`, and `describe`. It runs every vector in this directory's file. No command applies it yet. It is stricter in two
+`RelayPolicy`, and `describe`. It runs every vector in this directory's file. `wsh_core::relay_guard` applies it; no command does yet. It is stricter in two
 places: a file that is not UTF-8, and an escaped lone surrogate in a string, are refused as not JSON. The wording of an error can
 differ from the JavaScript reader's; for a document with one mistake the path is the same.
 

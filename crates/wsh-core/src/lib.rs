@@ -26,6 +26,7 @@ pub mod peer_record;
 pub mod peer_watch;
 pub mod qmux;
 pub mod qmux_connection;
+pub mod relay_guard;
 pub mod relay_policy;
 pub mod remote_runtime;
 pub mod rpc_codec;

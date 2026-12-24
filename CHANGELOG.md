@@ -24,6 +24,8 @@
 - `spec/fetch-form.md` and `spec/fetch-form.vectors.json` (#356): the contract of an HTTP request somebody else makes for you (what may be
   asked, the header allow-lists both ways, redirects, budgets, refusal codes), lifted from browsermesh-egress, and the wire shape of the
   rpc protocol `http-fetch`. It is a contract only: nothing in this release asks or answers `http-fetch`.
+- Rust: `wsh_core::relay_guard`, the guard of a Wisp relay (#368): the checks, caps, refusal names and CLOSE reasons of `createRelayGuard`,
+  over `wsh_core::relay_policy`. It is a library module for the `wsh wisp` to come; no command uses it yet.
 - `spec/hostport.md` and `spec/hostport.vectors.json` (#358): the `host:port` notation of capabilities, of the relay policy's
   `destinations` and of the Rust gateway rules, written once, with what each of the three accepts and matches as data. A class that
   makes the port optional says so; the other two keep requiring one.

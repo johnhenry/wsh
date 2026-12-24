@@ -6,7 +6,7 @@
 //! optional `registryProxy`. This is the same reader as `src/relay-policy.mjs`
 //! (`@johnhenry/wsh/relay-policy`), and both run the vectors file, so the two agree document by
 //! document on what is valid and on the effective policy. It is the first part of `wsh wisp`
-//! (wsh #368): nothing in the crates applies a policy yet.
+//! (wsh #368); [`crate::relay_guard`] is the second, and no command uses either yet.
 //!
 //! - [`parse_relay_policy`] / [`parse_relay_policy_value`]: a document to a [`RelayPolicy`], or a
 //!   [`PolicyError`] naming the field. Never a partly understood policy.
@@ -484,6 +484,14 @@ fn parse_v6(text: &str) -> Option<[u8; 16]> {
 fn parse_ip(text: &str) -> Option<Ip> {
     let t = js_trim(text);
     parse_v4(t).map(Ip::V4).or_else(|| parse_v6(t).map(Ip::V6))
+}
+
+/// An IP address in a spelling both readers take: canonical IPv4, any IPv6 without a zone.
+pub(crate) fn parse_address(text: &str) -> Option<std::net::IpAddr> {
+    Some(match parse_ip(text)? {
+        Ip::V4(b) => std::net::IpAddr::from(b),
+        Ip::V6(b) => std::net::IpAddr::from(b),
+    })
 }
 
 /// `String.prototype.trim`: Unicode white space, the line terminators and U+FEFF.
