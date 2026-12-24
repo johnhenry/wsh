@@ -12,7 +12,13 @@ connections and resolve names from the host. Default deny; `allow` takes `"*"`, 
 every dial through a SOCKS5 proxy (Tor) with the name unresolved. `OpenUdp` and TCP reverse tunnels are served too, each
 with its own bounds; both are described below.
 
-**Half-close (#271).** `GatewayClose` means "I will send no more"; the sender goes on receiving. A client that has nothing
+**The rules, numbered.** What a connection promises the code at each end is written as numbered rules in
+[`spec/stream.md`](../../spec/stream.md): order (S1), half-close (S2), what a finished connection delivers (S3), discard (S4), and, only where
+stated, release (S5), the idle bound (S6) and credit (S7). This page has the options, the limits and how each kind of socket keeps them.
+`runStreamConformance` of `@johnhenry/wsh/testing` runs a case for each rule against any pair of ends with this shape (your own adapter or
+carrier); it runs here over a memory host's endpoint, a sealed session and a TCP connection.
+
+**Half-close (#271; rules S2, S6).** `GatewayClose` means "I will send no more"; the sender goes on receiving. A client that has nothing
 to send half-closes at once (`duplex.close()`, or a local socket's `end()` through a forward) and gets everything the
 origin sends later, however late, with backpressure; an origin that finishes first (its FIN) is passed on to the client
 as a half-close and what the client sends afterwards still reaches the origin. A connection is over when both sides have
@@ -33,7 +39,7 @@ connection that is not half-closed has no idle bound of this kind; a reverse lis
 its `udpIdleMs`. Not covered: an origin that closed its socket completely, without the client having closed, stays open
 (until the client closes or the idle bound) because the host cannot tell a full close from a half-close.
 
-**What a finished connection delivers (#285).** When both sides have finished by themselves (each sent its `GatewayClose`; no
+**What a finished connection delivers (#285; rules S3).** When both sides have finished by themselves (each sent its `GatewayClose`; no
 discard, error or idle timeout) the host ends its socket's write side and closes it only once the socket's peer has taken
 everything that was handed to it: a caller that half-closed first and reads a long answer slowly gets the whole answer, also
 when the service or origin sent it and closed completely at once (a reverse forward's local service, a TCP or unix origin).
@@ -47,7 +53,7 @@ unless something ends it, so know what does and what does not:
 - Frees a never-bounded connection: both sides have finished (each has sent its `GatewayClose`); an error on the
   connection (a failed write, a reset, a buffer or credit violation); the discard signal; the session ending (the transport
   closing frees every connection of it).
-- The discard signal is this: a side that stops being able or willing to READ (a `destroy()` or a cancelled stream, a local
+- The discard signal is this (rules S4): a side that stops being able or willing to READ (a `destroy()` or a cancelled stream, a local
   socket that errored or was reset, an origin that is gone) sends `GatewayClose` with the reason `"discarded"`, and the peer
   ends its own direction at once and sends nothing back. That holds also for a side that had ALREADY half-closed: it then
   sends a second `GatewayClose` with that reason (in the JS client and host, the Rust `wsh-client` / `wsh` CLI forwards and
@@ -219,7 +225,7 @@ Mail ports (25, 465, 587) are refused whatever `ports` says, and the address cla
 `{ ok, policy }` or `{ ok: false, error, path }`; `parseStreamRules` and `combineStreamRules` read the `streamRules` block a
 system that already knows who (an egress grant) embeds.
 
-**Flow control.** Gateway data is metered in both directions when both ends offer the `gateway-credit` feature: each
+**Flow control (rules S7).** Gateway data is metered in both directions when both ends offer the `gateway-credit` feature: each
 direction of each connection starts with 256 KiB of credit that the receiver tops up (`GatewayCredit`) as its
 application consumes data, so a slow reader stops its peer (the origin socket is paused, `write()` results and `drain`
 are honoured) instead of making the host buffer. Against a peer without the feature the host still holds the origin back
@@ -453,7 +459,7 @@ for a client), which also half-closed and went away.
   answer off. Without the feature the connection of such a peer stays until the other end closes, the idle bound, or the session ends,
   as it always did.
 
-**The answering side, watched losslessly: `gateway-lossless-close` (#286).** A side can say "I will read nothing more and send nothing
+**The answering side, watched losslessly: `gateway-lossless-close` (#286; rules S5).** A side can say "I will read nothing more and send nothing
 more; deliver what you already sent, in order, then finish" with a `GatewayClose` whose reason is `released` (no message or field is
 added: the reason is the existing optional text). It is used only between two sides that both state the feature `gateway-lossless-close`
 (a client in `Hello.features`, a host in `ServerHello.features`; behind a relay the operator in `ReverseConnect.features` and the host in

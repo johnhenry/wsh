@@ -26,6 +26,9 @@ export { createInProcessPipeRelay, createMemoryPair } from './testing-doubles.mj
 // The Wisp relay guard conformance kit (#363): the same cases for every relay built on the Wisp core, over its own transport.
 export { runRelayGuardConformance, createFakeNetwork, wispTestClient, CONFORMANCE_ORIGIN, CONFORMANCE_KEY } from './wisp/conformance.mjs';
 
+// The byte-stream conformance kit (#359): the rules of spec/stream.md for anything that has the shape of a gateway connection.
+export { runStreamConformance } from './stream-conformance.mjs';
+
 /** Machine-readable form of the notice above, so a test (or a reader) can check what it imported. */
 export const QMUX_TESTING_API = Object.freeze({
   stable: false,

@@ -133,5 +133,35 @@ export function runRelayGuardConformance(options: {
   versions?: Array<1 | 2>;
 }): void;
 
+/** One end of a byte stream, as the kit drives it: a `WshGatewayDuplex`, an endpoint handler's duplex, or your own adapter. */
+export interface StreamConformanceEnd {
+  readable: ReadableStream<Uint8Array>;
+  writable: WritableStream<Uint8Array>;
+  close(reason?: string): void;
+  destroy(reason?: string): void;
+  closed: Promise<unknown>;
+  /** Needed on end `a` when the carrier states `lossless`. */
+  lossless?: boolean;
+  release?(): void;
+}
+
+/**
+ * The byte-stream conformance kit (#359): the numbered rules of `spec/stream.md` for one carrier. `makePair` makes one fresh connection and returns its
+ * two ends; `halfCloseIdleMs` is `undefined` (use your default, which must be long) except in the cases of S6, and `close` is called after each case. The rules
+ * that hold only when stated run only when stated: `window` in bytes (S7), `halfCloseIdleMs`, the short bound those cases ask `makePair` for (S6), and
+ * `lossless`, end `a` can release (S5).
+ */
+export function runStreamConformance(
+  makePair: (ask: { halfCloseIdleMs?: number }) => Promise<{ a: StreamConformanceEnd; b: StreamConformanceEnd; close?(): unknown }>,
+  options: {
+    describe: (name: string, fn: () => void) => unknown;
+    it: (name: string, fn: () => Promise<void> | void) => unknown;
+    name: string;
+    window?: number;
+    halfCloseIdleMs?: number;
+    lossless?: boolean;
+  },
+): void;
+
 /** Machine-readable form of the notice: `stable` is `false`. */
 export const QMUX_TESTING_API: Readonly<{ stable: false; notice: string }>;

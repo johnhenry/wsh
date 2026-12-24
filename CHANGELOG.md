@@ -18,6 +18,12 @@
   accepted before still is, and a rule without a port still means every port. **Check your rules for one that starts with `*.`:** it
   was accepted and matched nothing, and now it matches. A rule with a port range was ignored by `wsh-server` with a warning, and
   refused by the command line.
+- `spec/stream.md` and `runStreamConformance` in `@johnhenry/wsh/testing` (#359): what one gateway connection promises (order, half-close,
+  what a finished connection delivers, discard, and where stated release, the idle bound and credit) as numbered rules, and a kit with a
+  case for each that runs against any pair of ends with the same shape. Nothing about a connection changed.
+- `spec/fetch-form.md` and `spec/fetch-form.vectors.json` (#356): the contract of an HTTP request somebody else makes for you (what may be
+  asked, the header allow-lists both ways, redirects, budgets, refusal codes), lifted from browsermesh-egress, and the wire shape of the
+  rpc protocol `http-fetch`. It is a contract only: nothing in this release asks or answers `http-fetch`.
 - `spec/hostport.md` and `spec/hostport.vectors.json` (#358): the `host:port` notation of capabilities, of the relay policy's
   `destinations` and of the Rust gateway rules, written once, with what each of the three accepts and matches as data. A class that
   makes the port optional says so; the other two keep requiring one.
