@@ -32,6 +32,13 @@ describe('the bytes of each frame', () => {
   });
 });
 
+it('bytes given as an ArrayBuffer or another view are the bytes sent, never zeros', () => {
+  assert.deepEqual(encodeWispData(1, u8(7, 8).buffer), u8(2, 1, 0, 0, 0, 7, 8));
+  assert.deepEqual(encodeWispData(1, new DataView(u8(6, 7, 8).buffer, 1)), u8(2, 1, 0, 0, 0, 7, 8));
+  assert.deepEqual(encodeWispInfo({ extensions: [{ id: 9, payload: u8(5).buffer }] }), encodeWispInfo({ extensions: [{ id: 9, payload: u8(5) }] }));
+  assert.throws(() => encodeWispData(1, { byteLength: 3 }), TypeError);
+});
+
 describe('reading', () => {
   it('reads a frame anywhere in a larger buffer; DATA is a view, not a copy', () => {
     const buffer = Buffer.concat([Buffer.from([99, 99]), encodeWispData(3, u8(1, 2, 3)), Buffer.from([99])]);

@@ -44,7 +44,8 @@ export class RelayRefusal extends Error {
   readonly detail?: string;
   /** With `address-refused`: the addresses that were refused, and their classes. */
   readonly refused?: ReadonlyArray<{ address: string; class: string }>;
-  constructor(reason: string, closeCode: number, detail?: string);
+  /** A `closeCode` that is missing or is not a byte becomes the reason's own, or 0x48. */
+  constructor(reason: string, closeCode?: number, detail?: string);
 }
 
 /** A host as a CONNECT names it, normalized; null for anything else (legacy IPv4 spellings included). */
@@ -249,10 +250,10 @@ export class WispFrameError extends Error {}
 /** One frame, read; throws a WispFrameError. `data` and an extension's `payload` are views into the bytes given. */
 export function parseWispFrame(frame: Uint8Array | ArrayBuffer): WispFrame;
 export function encodeWispConnect(streamId: number, streamType: number, port: number, host: string): Uint8Array;
-export function encodeWispData(streamId: number, bytes: Uint8Array): Uint8Array;
+export function encodeWispData(streamId: number, bytes: Uint8Array | ArrayBuffer): Uint8Array;
 export function encodeWispContinue(streamId: number, remaining: number): Uint8Array;
 export function encodeWispClose(streamId: number, reason: number): Uint8Array;
-export function encodeWispInfo(info?: { major?: number; minor?: number; extensions?: Array<{ id: number; payload?: Uint8Array }> }): Uint8Array;
+export function encodeWispInfo(info?: { major?: number; minor?: number; extensions?: Array<{ id: number; payload?: Uint8Array | ArrayBuffer }> }): Uint8Array;
 
 // ── The session ─────────────────────────────────────────────────────
 

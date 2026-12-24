@@ -75,13 +75,16 @@ export const END_REASONS = Object.freeze(['idle', 'cap-bytes-per-connection', 'k
 const DEFAULT_CONNECT_TIMEOUT_MS = 15_000;
 const PER_CLIENT_TRACKED = 10_000;
 
-/** A stream the guard refused: `reason` (a STREAM_REFUSALS key, or the embedder's), `closeCode` (the Wisp CLOSE reason). */
+/**
+ * A stream the guard refused: `reason` (a STREAM_REFUSALS key, or the embedder's), `closeCode` (the Wisp CLOSE reason).
+ * A `closeCode` that is missing or is not a byte becomes the reason's own, or 0x48, so that the client is always told.
+ */
 export class RelayRefusal extends Error {
   constructor(reason, closeCode, detail) {
     super(detail ? `${reason}: ${detail}` : reason);
     this.name = 'RelayRefusal';
     this.reason = reason;
-    this.closeCode = closeCode;
+    this.closeCode = closeCodeOr(closeCode, STREAM_REFUSALS[reason] ?? WISP_CLOSE.hostBlocked);
     if (detail) this.detail = detail;
   }
 }
@@ -205,7 +208,7 @@ function dialByHost(own, { host, port, signal, context }, ms) {
       if (!done && d?.socket && typeof d.address === 'string') { finish(resolve, d); return; }
       destroySocket(d?.socket);
       finish(reject, refusal('unreachable', 'the dialler gave no socket or no address'));
-    }, (e) => finish(reject, dialRefusal(e)));
+    }).catch((e) => finish(reject, dialRefusal(e))).catch(() => finish(reject, refusal('unreachable'))); // the last: an error that cannot be read
   });
 }
 
@@ -368,7 +371,7 @@ export function createRelayGuard(policy, options = {}) {
        * An embedder ends this connection for its own reason (a revoked grant): every stream is told (CLOSE 0x48), then the
        * session closes the carrier with `code`.
        */
-      end(reason = 'ended', code = 1008) { c.end(String(reason), code); },
+      end(reason = 'ended', code = 1008) { c.end(String(reason) || 'ended', code); }, // never '': `ended` is also the flag
       openStream: (req) => openStream(c, req),
       /** The transport is gone: release everything it held. */
       close(reason = 'closed') {
@@ -423,6 +426,7 @@ export function createRelayGuard(policy, options = {}) {
     if (reserve) {
       let r;
       try { r = reserve({ client: c.client, type, host, port, context }); } catch (e) { r = { reason: 'not-reserved', why: String(e?.message ?? e) }; }
+      quiet(r);
       if (typeof r?.release !== 'function') refuse(embedderRefusal(r, 'not-reserved'));
       reservation = r;
       // The embedder may have killed the guard or ended the connection from inside reserve: what it holds goes back.
@@ -551,7 +555,7 @@ export function createRelayGuard(policy, options = {}) {
         if (c.bytes + n > current.caps.bytesPerConnection) { c.end('cap-bytes-per-connection', 1008); return false; }
         if (reservation?.account) {
           let ok;
-          try { ok = reservation.account(direction, n); } catch { ok = false; }
+          try { ok = reservation.account(direction, n); quiet(ok); } catch { ok = false; }
           if (ok !== true) { lease.end(typeof ok === 'string' && ok ? ok : 'not-reserved', WISP_CLOSE.throttled); return false; }
           if (released || c.ended) return false; // the embedder ended it from inside account
         }
@@ -589,7 +593,7 @@ export function createRelayGuard(policy, options = {}) {
     c.streams.add(lease);
     leases.add(lease);
     emit({ type: 'opened', client: who, stream: info.type, host: info.host, port: info.port, address: info.address, class: info.class });
-    if (reservation?.opened) { try { reservation.opened(lease); } catch { /* the embedder's */ } }
+    if (reservation?.opened) { try { quiet(reservation.opened(lease)); } catch { /* the embedder's */ } }
     return lease;
   }
 
@@ -658,7 +662,12 @@ export function createRelayGuard(policy, options = {}) {
 }
 
 function releaseReservation(reservation, reason) {
-  try { reservation.release(reason); } catch { /* the embedder's */ }
+  try { quiet(reservation.release(reason)); } catch { /* the embedder's */ }
+}
+
+/** A hook that answers at once answered with a promise: its rejection is the embedder's, not an unhandled one that ends the process. */
+function quiet(answer) {
+  if (typeof answer?.then === 'function') Promise.resolve(answer).catch(() => {});
 }
 
 /** A client as an event carries it: the verified identity, never anything the client wrote in a frame. */

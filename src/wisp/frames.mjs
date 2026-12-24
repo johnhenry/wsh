@@ -43,6 +43,13 @@ function uint(value, max, what) {
   return value;
 }
 
+/** The bytes of a view or an ArrayBuffer; `Uint8Array.set` would take an ArrayBuffer for an empty list and leave zeros. */
+function bytesOf(data, who) {
+  if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  if (data instanceof ArrayBuffer) return new Uint8Array(data);
+  throw new TypeError(`${who}: a Uint8Array (or an ArrayBuffer) is required`);
+}
+
 function start(type, streamId, size) {
   const out = new Uint8Array(WISP_HEADER_BYTES + size);
   const view = new DataView(out.buffer);
@@ -64,7 +71,7 @@ export function encodeWispConnect(streamId, streamType, port, host) {
 /** A DATA frame; `bytes` are copied into it. */
 export function encodeWispData(streamId, bytes) {
   const { out } = start(WISP_FRAME.DATA, streamId, bytes.byteLength);
-  out.set(bytes, WISP_HEADER_BYTES);
+  out.set(bytesOf(bytes, 'encodeWispData'), WISP_HEADER_BYTES);
   return out;
 }
 
@@ -96,7 +103,7 @@ export function encodeWispInfo({ major = 2, minor = 0, extensions = [] } = {}) {
     const length = payload?.byteLength ?? 0;
     view.setUint8(at, uint(id, 0xff, 'an extension id'));
     view.setUint32(at + 1, length, true);
-    if (length) out.set(payload, at + EXTENSION_HEAD);
+    if (length) out.set(bytesOf(payload, 'encodeWispInfo'), at + EXTENSION_HEAD);
     at += EXTENSION_HEAD + length;
   }
   return out;
@@ -108,8 +115,7 @@ export function encodeWispInfo({ major = 2, minor = 0, extensions = [] } = {}) {
  * into `frame`: copy what you keep past this call if the carrier reuses its buffer.
  */
 export function parseWispFrame(frame) {
-  const bytes = ArrayBuffer.isView(frame) ? new Uint8Array(frame.buffer, frame.byteOffset, frame.byteLength) : frame instanceof ArrayBuffer ? new Uint8Array(frame) : null;
-  if (!bytes) throw new TypeError('parseWispFrame: a Uint8Array (or an ArrayBuffer) is required');
+  const bytes = bytesOf(frame, 'parseWispFrame');
   if (bytes.byteLength < WISP_HEADER_BYTES) throw new WispFrameError('shorter than its header');
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const type = view.getUint8(0);

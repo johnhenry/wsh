@@ -302,6 +302,64 @@ describe('revocation', () => {
   });
 });
 
+describe('an embedder that answers badly', () => {
+  /** What `fn` leaves unhandled: any of it would end a real relay's process. */
+  async function unhandledIn(fn) {
+    const seen = [];
+    const was = process.listeners('unhandledRejection');
+    process.removeAllListeners('unhandledRejection');
+    process.on('unhandledRejection', (e) => seen.push(e));
+    try { await fn(); await tick(20); } finally {
+      process.removeAllListeners('unhandledRejection');
+      for (const l of was) process.on('unhandledRejection', l);
+    }
+    return seen;
+  }
+
+  it('a dialler\'s RelayRefusal without a close code, or with one that is no byte, still tells the client', async () => {
+    for (const kind of ['dial', 'dialHost']) {
+      for (const [error, code] of [[new RelayRefusal('veto'), 0x48], [new RelayRefusal('veto', 300), 0x48], [new RelayRefusal('timeout'), 0x43], [new RelayRefusal('veto', 0x49), 0x49]]) {
+        assert.deepEqual(await unhandledIn(async () => {
+          const network = createFakeNetwork();
+          const { c, cli } = await session(kind === 'dial' ? guardOn(network, doc(), { dial: async () => { throw error; } }) : createRelayGuard(doc(), { dialHost: async () => { throw error; } }));
+          c.connect(1, 'public.test', 443);
+          assert.equal((await c.closeOf(1)).reason, code, `${kind} ${error.reason}`);
+          cli.close();
+        }), []);
+      }
+    }
+  });
+
+  it('a dialHost error that cannot be read is unreachable, at once', async () => {
+    for (const error of [Object.create(null), Object.assign(new Error('x'), { code: 'ADDRESS_REFUSED', refused: [null] })]) {
+      assert.deepEqual(await unhandledIn(async () => {
+        const guard = createRelayGuard(doc(), { dialHost: async () => { throw error; }, connectTimeoutMs: 1000 });
+        await refused(guard.connect(who(KEY)).connection.openStream(req()), 'unreachable', 0x42);
+      }), []);
+    }
+  });
+
+  it('a reservation hook that is async and rejects refuses or ends the stream, and leaves nothing unhandled', async () => {
+    const no = async () => { throw new Error('later'); };
+    assert.deepEqual(await unhandledIn(async () => {
+      await refused(guardOn(createFakeNetwork(), doc(), { reserve: no }).connect(who(KEY)).connection.openStream(req()), 'not-reserved', 0x49);
+      const lease = await guardOn(createFakeNetwork(), doc(), { reserve: () => ({ release: no, opened: no, account: no }) }).connect(who(KEY)).connection.openStream(req());
+      assert.equal(lease.account('up', 1), false);
+    }), []);
+  });
+
+  it('ending a connection with an empty reason ends it once, and for good', async () => {
+    const guard = guardOn(createFakeNetwork());
+    let connection;
+    const own = { get udpAvailable() { return guard.udpAvailable; }, connect: (client) => { const r = guard.connect(client); connection = r.connection; return r; } };
+    const { ended, server } = await session(own);
+    connection.end('');
+    assert.deepEqual(await ended, { reason: 'ended' });
+    assert.equal(server.counters().connections, 0);
+    await refused(connection.openStream(req()), 'killed', 0x48);
+  });
+});
+
 describe('requireUdpExtension', () => {
   const connectUdp = Uint8Array.from([0x01, 1, 0, 0, 0, 0x02, 0xbb, 0x01, ...new TextEncoder().encode('public.test')]);
   it('refuses UDP from a v2 client that did not list the extension, and only then', async () => {
