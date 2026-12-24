@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.69.0 (2026-12-24; the Rust side is in the next `rust-v*` release after `rust-v0.33.0`)
 
 ### Added
 
@@ -81,9 +81,6 @@
 - The password throttle of `createWshServer` counts a WebTransport peer by its address without the port, as it always did for a
   WebSocket; `who.address` in `onRefused`, and the `address` that `rateLimit.key` gets, have no port there any more. An IPv4-mapped
   address counts as the IPv4 address it wraps (`createMemoryHost` and the auth limit of the Rust `wsh-server` too).
-
-### Fixed
-
 - Rust `wsh-server`: `[server] port` in the config file was never used, because `--port` always carried its default. The listen port is
   now `--port` when given, else `[server] port`, else 4422 (#379). A config file that already sets `port` starts listening there.
 
@@ -97,18 +94,6 @@
 - Guide: "Recipes for a host in a page" under the gateway (#357): a network that only listens needs no `allow`, seal a session a relay
   carries, `true` from `authorize` includes listening so list `gateway:listen:tcp:<port>` when `reverse` is on, `who`, `end(reason)` for
   one listener, `close(reason)` for a deliberate end. One runnable example covers all six.
-
-### Tests
-
-- Remote objects, two of the "not verified" items of #219, with no change to the code. Credit on a real sealed channel: a page host
-  behind a WebSocket relay, an operator that stops reading, and a burst of 130 events (and, separately, callback calls) of 12 KiB each.
-  The host put 265.5 kB on the wire for its 262144-byte window and then nothing; 26 arrived when the operator read again (21 the
-  window carried, the one waiting for credit, and `maxQueuedEvents: 4`), and the next one reported the other 104 as dropped. And
-  the Rust client against a host whose entry says `(callback:returns)`: the host states `callback-returns`, never asks the Rust
-  client for an answer, the page's promise settles with `undefined` at once, and the call arrives one-way.
-- The browser check that a sealed session's endpoint name is not in the relay's recording looked for `echo` in 12 MiB of sealed bytes,
-  and found it by chance about once in 300 runs (#342). It now uses an endpoint name with 16 random bytes in it, and a second case
-  shows that the same lookup finds the name and the data when the session is not sealed.
 
 ## 0.68.0 (2026-12-22; the Rust side is in the next `rust-v*` release after `rust-v0.33.0`)
 
