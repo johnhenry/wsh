@@ -37,6 +37,7 @@ import { createConnectionFactory, DEFAULT_SEAL_TIMEOUT_MS, assertSealTimeoutMs, 
 import { resolveUsernamePattern } from './server/username.mjs';
 import { buildAuthorizer, authMethods, FailureLimiter } from './server/auth.mjs';
 import { assertEd25519HostKey } from './host-key.mjs';
+import { peerAddressKey } from './address-class.mjs';
 import { resolveBackends, resolveHostKey, createRpcTable } from './host-backends.mjs';
 import { bindSocket } from './server/socket.mjs';
 import { normalizeEndpointGateway, createEndpointGatewaySession } from './server/gateway-core.mjs';
@@ -241,7 +242,7 @@ export function createMemoryHost({ auth, exec, pty, fs, hostKey, mcp, extensions
   const rl = auth?.rateLimit ?? {};
   const rateLimit = {
     limiter: new FailureLimiter(rl),
-    key: typeof rl.key === 'function' ? rl.key : ({ address }) => String(address ?? 'unknown'),
+    key: typeof rl.key === 'function' ? rl.key : ({ address }) => peerAddressKey(address) || 'unknown',
     failureDelayMs: rl.failureDelayMs ?? 250,
   };
   const methods = authMethods(auth);

@@ -36,7 +36,7 @@ format says. The caps (defaults from the format):
 | `total` | 128 | Streams open at once over the whole relay. Past it: CLOSE `0x49`. |
 | `streamsPerConnection` | 32 | Streams open at once on one Wisp connection. Past it: CLOSE `0x49`. |
 | `bytesPerConnection` | 1073741824 | Bytes carried over one connection in its life, both directions (stream payload). Past it: every stream of the connection is closed with `0x49`, then the WebSocket with 1008. |
-| `perHost` | 8 | Streams open at once of one client to one dialled address (so two names for one address share it). Past it: CLOSE `0x49`. |
+| `perHost` | 8 | Streams open at once of one client to one dialled address (so two names for one address share it, and so do two spellings of one address, an IPv4-mapped, NAT64 or 6to4 address being the IPv4 address it carries). Past it: CLOSE `0x49`. |
 | `idleTimeout` | 300 | Seconds. A stream that carried no byte either way for this long is closed with `0x47`; a connection left with no stream is then closed. |
 
 ## 4. Admission (who)

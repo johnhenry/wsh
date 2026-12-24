@@ -214,6 +214,65 @@ export function sameAddress(a, b) {
   return nx.v === ny.v && samePrefix(nx.bytes, ny.bytes, nx.v === 4 ? 32 : 128);
 }
 
+/** RFC 5952: lower-case hex without leading zeros, the longest run of two or more zero groups (the first, when two tie) as `::`. */
+function v6Text(b) {
+  const words = Array.from({ length: 8 }, (_, i) => (b[2 * i] << 8) | b[2 * i + 1]);
+  let at = -1;
+  let len = 1;
+  for (let i = 0; i < 8; i++) {
+    let n = 0;
+    while (i + n < 8 && words[i + n] === 0) n++;
+    if (n > len) { at = i; len = n; }
+    i += n;
+  }
+  const hex = (w) => w.map((x) => x.toString(16)).join(':');
+  return at === -1 ? hex(words) : `${hex(words.slice(0, at))}::${hex(words.slice(at + len))}`;
+}
+
+const ipText = (ip) => (ip.v === 4 ? [...ip.bytes].join('.') : v6Text(ip.bytes));
+
+/**
+ * The one text of an address, for a key or a count: every spelling of an IPv6 address (compressed or not, either case, a dotted
+ * tail, brackets) gives the same one, an IPv4-mapped address gives the IPv4 address it wraps, and a zone id is left out. Null
+ * when `text` is not an address.
+ * @param {unknown} text
+ * @returns {string | null}
+ */
+export function canonicalAddress(text) {
+  if (typeof text !== 'string') return null;
+  const t = text.trim();
+  const bare = t.startsWith('[') && t.endsWith(']') ? t.slice(1, -1) : t;
+  const zone = bare.indexOf('%');
+  const ip = parseIp(zone === -1 ? bare : bare.slice(0, zone));
+  if (!ip || (ip.v === 4 && bare !== t) || (ip.v === 4 && zone !== -1)) return null;
+  return ipText(normalized(ip));
+}
+
+/**
+ * What a cap on streams to one destination counts an address by: its one text, and for a NAT64 or 6to4 address the IPv4 address
+ * it carries, because that is where the packets go (as `classifyAddress` judges it). Null when `text` is not an address.
+ * @param {unknown} text
+ * @returns {string | null}
+ */
+export function destinationKey(text) {
+  const canonical = canonicalAddress(text);
+  if (canonical === null) return null;
+  const ip = parseIp(canonical);
+  const inner = ip.v === 6 ? embeddedV4(ip.bytes) : null;
+  return inner ? ipText({ v: 4, bytes: inner }) : canonical;
+}
+
+/**
+ * What a cap or a throttle counts a peer by, from the address its host reports: the one text of an address, and anything else
+ * (a name, an embedder's own label) trimmed, in lower case and without one trailing dot. `''` when there is none.
+ * @param {unknown} address
+ * @returns {string}
+ */
+export function peerAddressKey(address) {
+  const text = String(address ?? '').trim();
+  return canonicalAddress(text) ?? text.toLowerCase().replace(/\.$/, '');
+}
+
 // ── The policy ──────────────────────────────────────────────────────
 
 /** The classes `allowPrivate: true` lets through: private-network space. Everything else needs an `allow` entry. */

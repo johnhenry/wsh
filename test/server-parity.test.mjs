@@ -6,10 +6,11 @@ import { mkdtemp, rm, writeFile, readFile, mkdir, symlink, stat, readdir } from 
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createWshServer } from '@johnhenry/wsh/server';
+import { createMemoryHost, createSocketPair } from '@johnhenry/wsh/memory';
 import { FailureLimiter } from '../src/server/auth.mjs';
 import {
   WshClient, WshKnownHosts, HostKeyError, generateKeyPair, exportPublicKeySSH, exportPublicKeyRaw,
-  fingerprint, sign, MSG, WshTransport,
+  fingerprint, sign, MSG, WshTransport, WebSocketTransport,
 } from '@johnhenry/wsh';
 import { hostKeyProofMessage, newHostKeyNonce, toHex } from '../src/host-key.mjs';
 
@@ -267,6 +268,27 @@ describe('password auth', () => {
       assert.match(locked.message, /too many failed attempts/);
       assert.equal(calls, 3, 'the callback was not called while locked out');
     } finally { await server.close(); }
+  });
+
+  it('the throttle counts a peer by its address, however that is written', async () => {
+    let calls = 0;
+    const password = async () => { calls++; return false; };
+    const rateLimit = { maxFailures: 2, lockoutMs: 60_000, failureDelayMs: 0 };
+    for (const make of [() => createWshServer({ auth: { password, rateLimit } }), () => createMemoryHost({ auth: { password, rateLimit } })]) {
+      calls = 0;
+      const host = make();
+      try {
+        const seen = [];
+        for (const address of ['192.0.2.7', '::ffff:192.0.2.7', '::FFFF:c000:207', '192.0.2.8']) {
+          const WebSocket = class { constructor() { const [c, s] = createSocketPair(); void host.accept(s, { remote: { address } }); return c; } };
+          const client = new WshClient({ transportFactories: { ws: () => new WebSocketTransport({ WebSocket }) } });
+          const err = await refusal(client.connect('ws://unused/', { username: 'alice', password: 'wrong', transport: 'ws' }));
+          seen.push(/too many failed attempts/.test(err.message));
+        }
+        assert.deepEqual(seen, [false, false, true, false]);
+        assert.equal(calls, 3);
+      } finally { await host.close(); }
+    }
   });
 
   it('a success clears the failure count; a custom key separates callers', async () => {

@@ -494,6 +494,27 @@ pub(crate) fn parse_address(text: &str) -> Option<std::net::IpAddr> {
     })
 }
 
+/// What a cap counts a peer by, from the address its host reports: an address as an address (any
+/// spelling, brackets allowed, an IPv4-mapped one as the IPv4 address it wraps, no zone), and
+/// anything else trimmed, in lower case and without one trailing dot. The counterpart of
+/// `peerAddressKey` in the Node host.
+pub(crate) fn peer_address_key(text: &str) -> String {
+    let t = js_trim(text);
+    let bracketed = t.strip_prefix('[').and_then(|r| r.strip_suffix(']'));
+    let bare = bracketed.unwrap_or(t);
+    let (address, zone) = match bare.split_once('%') {
+        Some((a, _)) => (a, true),
+        None => (bare, false),
+    };
+    match parse_address(address) {
+        Some(ip) if ip.is_ipv6() || (bracketed.is_none() && !zone) => ip.to_canonical().to_string(),
+        _ => {
+            let lower = t.to_lowercase();
+            lower.strip_suffix('.').unwrap_or(&lower).to_string()
+        }
+    }
+}
+
 /// `String.prototype.trim`: Unicode white space, the line terminators and U+FEFF.
 fn js_trim(text: &str) -> &str {
     text.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')

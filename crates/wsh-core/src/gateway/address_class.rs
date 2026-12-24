@@ -158,6 +158,16 @@ fn embedded_v4(b: &[u8; 16]) -> Option<[u8; 4]> {
     None
 }
 
+/// What a cap on streams to one destination counts `ip` by: an IPv6 address that carries an IPv4 one
+/// (IPv4-mapped, NAT64, 6to4) is that IPv4 address, because that is where the packets go, as
+/// [`classify_address`] judges it. The counterpart of `destinationKey` in the Node host.
+pub fn destination_key(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(a) => embedded_v4(&a.octets()).map_or(ip, IpAddr::from),
+    }
+}
+
 fn v6_class(ip: Ipv6Addr) -> AddressClass {
     let b = ip.octets();
     if let Some(inner) = embedded_v4(&b) {

@@ -40,7 +40,7 @@ Every runtime export of `@johnhenry/wsh/wisp`: 43 names (41 with a doc comment, 
 | `keyAllowed` | function | `keyAllowed(policy, key)` | Is this key (a wsh fingerprint or a pod id: either spelling) listed? | `src/relay-policy.mjs` |
 | `loadRelayPolicy` | function | `async loadRelayPolicy(file)` | Read a policy file once. | `src/relay-policy.mjs` |
 | `loadWispCodec` | function | `loadWispCodec()` | wisp-js's packet codec and extension classes; a clear error when the optional package `@mercuryworkshop/wisp-js` is not installed. | `src/wisp/wisp-js.mjs` |
-| `normalizeHost` | function | `normalizeHost(raw)` | A host as a CONNECT names it, normalized: an IPv4 address in canonical dotted decimal, an IPv6 address (brackets allowed), or a DNS name (RFC 1123 labels, lower-cased, one trailing dot dropped). | `src/wisp/guard.mjs` |
+| `normalizeHost` | function | `normalizeHost(raw)` | A host as a CONNECT names it, normalized: an IPv4 address in canonical dotted decimal, an IPv6 address (brackets allowed) in its one RFC 5952 text, whichever way it was written, and an IPv4-mapped one as the IPv4… | `src/wisp/guard.mjs` |
 | `openRelayPolicy` | function | `async openRelayPolicy(file)` | A policy file that can be read again. | `src/relay-policy.mjs` |
 | `originAllowed` | function | `originAllowed(policy, origin)` | Is this `Origin` header listed, byte for byte? | `src/relay-policy.mjs` |
 | `parseRelayPolicy` | function | `parseRelayPolicy(input)` | Validate a relay policy document. | `src/relay-policy.mjs` |

@@ -62,6 +62,16 @@ function adaptStream({ readable, writable }, onGone) {
 }
 
 /**
+ * The library names a peer with its port (`192.0.2.1:5000`, `[2001:db8::1]:5000`); `remote.address` is the address alone, as for a
+ * WebSocket, because the password throttle counts by it and every connection has a port of its own.
+ */
+export function withoutPort(peer) {
+  if (typeof peer !== 'string') return undefined;
+  const m = /^(?:\[([^\]]+)\]|([^:]+)):\d+$/.exec(peer);
+  return m ? m[1] ?? m[2] : peer;
+}
+
+/**
  * @param {object} opts
  * @param {object} opts.options - `createWshServer`'s `webTransport` option
  * @param {string} opts.host
@@ -135,7 +145,7 @@ export async function startWebTransport({ options, host, attach, log }) {
     conn = attach({
       datagrams,
       sendMessage: (msg) => (controlWriter ? controlWriter.write(frameEncode(msg)) : undefined),
-      remote: { address: session.peerAddress, headers: session.header ?? {} },
+      remote: { address: withoutPort(session.peerAddress), headers: session.header ?? {} },
       closeTransport: () => { try { session.close(); } catch { /* already closed */ } },
       // A client that pinned this self-signed certificate can bind its login signature to it (#119).
       channelBinding: current?.hash ? { 'cert-hash': [current.hash] } : null,

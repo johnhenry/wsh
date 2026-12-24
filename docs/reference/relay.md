@@ -532,7 +532,7 @@ Name only origins you trust with that, and stop the relay when you are done. Wha
 - **TCP only** unless `"udp": true` (only then is Wisp v2's UDP extension offered).
 - **Caps:** `perClient` (streams of one origin from one address, over all its connections), `total` (streams over the whole
   relay), `streamsPerConnection`, `bytesPerConnection` (both directions; the streams are closed with `0x49` and the connection
-  with 1008 rather than carry more), `perHost` (streams to one dialled address, whatever name reached it), each refused with
+  with 1008 rather than carry more), `perHost` (streams to one dialled address, whatever name reached it and however the address is written), each refused with
   Wisp CLOSE `0x49` past it; and `idleTimeout` in seconds (a quiet stream is closed with `0x47`; a connection left with no
   stream is closed).
 - **Counters and the kill switch.** `SIGUSR2` prints the counters on stderr (open connections and streams, bytes each way,

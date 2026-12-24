@@ -268,22 +268,26 @@ While the stream is open: `account()` adds to the connection's bytes and ends th
 ### 6.2 Addresses, rebinding, and the IPv6 forms
 
 The guard resolves a name **once** and dials an address it checked; it never hands the name to a socket. An IP literal is
-checked as written. The class of every address comes from `src/address-class.mjs`, whose answers are pinned by
-`spec/address-class.vectors.json`: IPv4-mapped (`::ffff:0:0/96`), NAT64 (`64:ff9b::/96`) and 6to4 (`2002::/16`) by the IPv4
-address they carry; Teredo (`2001::/32`) never public; `64:ff9b:1::/48` and the IPv4-compatible form reserved; only
-`2000::/3` global unicast. A re-resolution (the second lookup a rebinding attack relies on) never happens; the test proves it
-with a resolver that answers differently the second time and asserting it was asked once.
+checked as written. `perHost` counts the address, not its text: every spelling of an IPv6 address is one address, and a
+mapped, NAT64 or 6to4 one is the IPv4 address it carries. The host that `authorizeDestination` and `reserve` are given is an
+address in its one text (RFC 5952; a mapped one as the IPv4 address it wraps). The class of every address comes from
+`src/address-class.mjs`, whose answers are pinned by `spec/address-class.vectors.json`: IPv4-mapped (`::ffff:0:0/96`), NAT64
+(`64:ff9b::/96`) and 6to4 (`2002::/16`) by the IPv4 address they carry; Teredo (`2001::/32`) never public; `64:ff9b:1::/48`
+and the IPv4-compatible form reserved; only `2000::/3` global unicast. A re-resolution (the second lookup a rebinding attack
+relies on) never happens; the test proves it with a resolver that answers differently the second time and asserting it was
+asked once.
 
 ### 6.3 Who
 
 `admit()` takes the transport's verified identity: an `origin` client is admitted when its origin is in `allowedOrigins`; a
 `key` client when its fingerprint (or the same hash as a pod id) is in `allowedKeys`. Nothing else admits: an origin never
 admits a key client and the reverse. A **client**, for the caps, is the origin together with the remote address, or the key.
+The remote address is compared as an address: an IPv4-mapped one is the IPv4 address it wraps, and a zone id is left out.
 
 ### 6.4 Kill switch and counters
 
-- `guard.kill()` ends every stream (`0x01`) and every transport (WebSocket close 1001, reason `killed`), and from then on
-  `admit()` refuses. An embedder wires it to a signal or a control command (#362 chooses which), and to a page's stop button.
+- `guard.kill(reason)`, whatever the reason (an empty one too), ends every stream (`0x01`) and every transport (WebSocket close
+  1001, reason `killed`), and from then on `admit()` refuses. An embedder wires it to a signal or a control command (#362 chooses which), and to a page's stop button.
 - `guard.counters()` is a plain object: `{ policy: { version, admitsNobody }, killed, clients, connections, streams: { open,
   opened, tcp, udp }, bytes: { up, down }, refused: { [reason]: n }, ended: { [reason]: n }, perClient: { [client]: {
   connections, streams, bytesUp, bytesDown, refused } } }`. `perClient` is bounded (10 000 tracked, oldest idle first).

@@ -35,8 +35,10 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::watch;
 
-use crate::gateway::address_class::{classify_address, AddressClass};
-use crate::relay_policy::{key_fingerprint, parse_address, RelayPolicy, MAIL_PORTS};
+use crate::gateway::address_class::{classify_address, destination_key, AddressClass};
+use crate::relay_policy::{
+    key_fingerprint, parse_address, peer_address_key, RelayPolicy, MAIL_PORTS,
+};
 
 /// The Wisp CLOSE reasons a relay sends (wisp-protocol, "Close reasons").
 pub mod close_reason {
@@ -113,7 +115,8 @@ pub enum Client {
     Origin {
         /// The origin, as the header has it.
         origin: String,
-        /// Where the connection came from: two addresses with one origin are two clients.
+        /// Where the connection came from: two addresses with one origin are two clients, two
+        /// spellings of one address are one.
         remote_address: Option<String>,
     },
     /// A key a session was authenticated with.
@@ -130,10 +133,12 @@ impl Client {
             Client::Origin {
                 origin,
                 remote_address,
-            } => Some(match remote_address.as_deref() {
-                Some(a) if !a.is_empty() => format!("origin {origin} {a}"),
-                _ => format!("origin {origin}"),
-            }),
+            } => Some(
+                match remote_address.as_deref().map(peer_address_key).as_deref() {
+                    Some(a) if !a.is_empty() => format!("origin {origin} {a}"),
+                    _ => format!("origin {origin}"),
+                },
+            ),
             Client::Key { fingerprint } => key_fingerprint(fingerprint).map(|f| format!("key {f}")),
         }
     }
@@ -486,7 +491,7 @@ struct State {
     streams: HashMap<u64, StreamState>,
     /// Streams of a client, opening and open (`perClient`).
     streams_of: HashMap<String, u64>,
-    /// Streams of a client to an address, dialling and open (`perHost`).
+    /// Streams of a client to an address ([`destination_key`]), dialling and open (`perHost`).
     hosts_of: HashMap<(String, IpAddr), u64>,
     /// Streams opening and open (`total`).
     reserved: u64,
@@ -558,7 +563,10 @@ impl State {
             c.streams = c.streams.saturating_sub(1);
         }
         self.unreserve(&s.client);
-        decrement(&mut self.hosts_of, &(s.client.clone(), s.address));
+        decrement(
+            &mut self.hosts_of,
+            &(s.client.clone(), destination_key(s.address)),
+        );
         let counters = self.client(&s.client);
         counters.streams = counters.streams.saturating_sub(1);
         Some(s)
@@ -1079,7 +1087,10 @@ impl<D: Dialer> Connection<D> {
                     return Err(refused(StreamRefusal::Killed));
                 }
                 let per_host = s.policy.caps().per_host;
-                let n = s.hosts_of.entry((self.key.clone(), address)).or_default();
+                let n = s
+                    .hosts_of
+                    .entry((self.key.clone(), destination_key(address)))
+                    .or_default();
                 if *n >= per_host {
                     last.get_or_insert_with(|| refused(StreamRefusal::CapPerHost));
                     continue;
@@ -1284,29 +1295,32 @@ impl<D: Dialer> Stream<D> {
 /// A host as a CONNECT names it, normalized.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Host {
-    /// Lower case, no brackets, no trailing dot.
+    /// A name in lower case with no trailing dot, or an address in its one text (RFC 5952, no
+    /// brackets).
     pub text: String,
     /// The address, when it is one.
     pub address: Option<IpAddr>,
 }
 
 /// A host as a CONNECT names it: an IPv4 address in canonical dotted decimal, an IPv6 address
-/// (brackets allowed), or a DNS name. `None` for anything else, a legacy IPv4 spelling among it
+/// (brackets allowed) in any spelling, an IPv4-mapped one being the IPv4 address it wraps, or a DNS
+/// name. `None` for anything else, a legacy IPv4 spelling among it
 /// (`127.1`, `0x7f.1`, `017.0.0.1`, `2130706433`): a resolver might still turn one into an address,
 /// so it is refused, not resolved (#360).
 pub fn normalize_host(raw: &str) -> Option<Host> {
     let h = raw.trim().to_lowercase();
     let bracketed = h.strip_prefix('[').and_then(|r| r.strip_suffix(']'));
     if let Some(inner) = bracketed {
-        let address = parse_address(inner).filter(IpAddr::is_ipv6)?;
+        let address = parse_address(inner).filter(IpAddr::is_ipv6)?.to_canonical();
         return Some(Host {
-            text: inner.trim().to_string(),
+            text: address.to_string(),
             address: Some(address),
         });
     }
     if let Some(address) = parse_address(&h) {
+        let address = address.to_canonical();
         return Some(Host {
-            text: h,
+            text: address.to_string(),
             address: Some(address),
         });
     }
@@ -1760,6 +1774,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn per_host_counts_an_address_however_it_is_written() {
+        let v6 = "2606:4700::1111";
+        for (first, others) in [
+            (
+                v6,
+                vec![
+                    "2606:4700:0:0:0:0:0:1111",
+                    "[2606:4700::0:1111]",
+                    "2606:4700::0.0.17.17",
+                ],
+            ),
+            (
+                PUBLIC,
+                vec![
+                    "::ffff:93.184.216.34",
+                    "::FFFF:5db8:d822",
+                    "[0:0:0:0:0:ffff:5db8:d822]",
+                    "64:ff9b::5db8:d822",
+                    "2002:5db8:d822::1",
+                    "2002:5db8:d822:1::2",
+                ],
+            ),
+        ] {
+            let (g, net) = guard(json!({ "caps": { "perHost": 1 } }));
+            let c = g.connect(page()).unwrap();
+            for other in others {
+                let ip: IpAddr = other.trim_matches(['[', ']']).parse().unwrap();
+                net.names
+                    .lock()
+                    .unwrap()
+                    .insert("other.test".into(), vec![vec![ip]]);
+                let one = c.open_stream(StreamKind::Tcp, first, 443).await.unwrap();
+                assert_eq!(reason(&c, other, 443).await, StreamRefusal::CapPerHost);
+                assert_eq!(
+                    reason(&c, "other.test", 443).await,
+                    StreamRefusal::CapPerHost,
+                    "{other}"
+                );
+                drop(one);
+                let two = c.open_stream(StreamKind::Tcp, other, 443).await.unwrap();
+                assert_eq!(reason(&c, first, 443).await, StreamRefusal::CapPerHost);
+                drop(two);
+            }
+            for apart in ["2606:4700::1112", PUBLIC_2, "2606:4700::5db8:d822"] {
+                assert!(c.open_stream(StreamKind::Tcp, apart, 443).await.is_ok());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_client_is_one_client_however_its_address_is_written() {
+        let (g, _) = guard(json!({ "caps": { "perClient": 1 } }));
+        let from = |a: &str| Client::Origin {
+            origin: ORIGIN.into(),
+            remote_address: Some(a.into()),
+        };
+        let a = g.connect(from("127.0.0.1")).unwrap();
+        let b = g.connect(from("::ffff:127.0.0.1")).unwrap();
+        let _one = a
+            .open_stream(StreamKind::Tcp, "public.test", 443)
+            .await
+            .unwrap();
+        assert_eq!(
+            reason(&b, "other-public.test", 443).await,
+            StreamRefusal::CapPerClient
+        );
+        assert_eq!(g.counters().clients, 1);
+        for same in [
+            "2001:DB8::1",
+            "2001:db8:0:0:0:0:0:1",
+            "[2001:db8::1]",
+            "2001:db8::1%eth0",
+        ] {
+            assert_eq!(from(same).key(), from("2001:db8::1").key(), "{same}");
+        }
+        assert_eq!(from("Host.Example.").key(), from("host.example").key());
+        assert_ne!(from("127.0.0.2").key(), from("127.0.0.1").key());
+        assert_eq!(from(" ").key(), page().key());
+    }
+
+    #[tokio::test]
     async fn a_dropped_open_gives_back_what_it_reserved() {
         let (g, _) = guard(json!({ "caps": { "streamsPerConnection": 1, "perHost": 1 } }));
         let c = g.connect(page()).unwrap();
@@ -1908,6 +2003,16 @@ mod tests {
         assert_eq!(text("93.184.216.34"), Some(PUBLIC.into()));
         assert_eq!(text("[2606:4700::1111]"), Some("2606:4700::1111".into()));
         assert_eq!(text("2606:4700::ABCD"), Some("2606:4700::abcd".into()));
+        assert_eq!(
+            text("[2606:4700:0:0::0:1111]"),
+            Some("2606:4700::1111".into())
+        );
+        assert_eq!(text("::ffff:93.184.216.34"), Some(PUBLIC.into()));
+        assert_eq!(text("[::ffff:5DB8:d822]"), Some(PUBLIC.into()));
+        assert_eq!(
+            text("64:ff9b::93.184.216.34"),
+            Some("64:ff9b::5db8:d822".into())
+        );
         for bad in [
             "",
             ".",

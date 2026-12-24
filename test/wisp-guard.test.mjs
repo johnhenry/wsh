@@ -224,9 +224,130 @@ describe('guard: while open', () => {
   });
 });
 
+describe('guard: one address, however it is written', () => {
+  const same = [
+    ['2606:4700::1111', ['2606:4700:0:0:0:0:0:1111', '2606:4700:0000:0000:0000:0000:0000:1111', '[2606:4700::0:1111]', '2606:4700::0.0.17.17']],
+    ['2606:4700::abcd:1111', ['2606:4700::ABCD:1111', '2606:4700:0:0:0:0:abcd:1111']],
+    ['93.184.216.34', ['::ffff:93.184.216.34', '::FFFF:5db8:d822', '0:0:0:0:0:ffff:5db8:d822', '[::ffff:93.184.216.34]', '64:ff9b::5db8:d822', '64:ff9b::93.184.216.34', '2002:5db8:d822::1', '2002:5db8:d822:1::2']],
+  ];
+
+  it('perHost counts every spelling of an address as that address, named or resolved', async () => {
+    for (const [first, others] of same) {
+      const names = Object.fromEntries(others.map((a, i) => [`other-${i}.test`, [a.replace(/^\[|\]$/g, '')]]));
+      const { conn, guard } = setup(doc({ caps: { perHost: 1 } }), { names });
+      const lease = await conn.openStream({ type: 'tcp', host: first, port: 443 });
+      for (const [i, host] of others.entries()) {
+        await refusedWith(conn.openStream({ type: 'tcp', host, port: 443 }), 'cap-per-host', WISP_CLOSE.throttled);
+        await refusedWith(conn.openStream({ type: 'tcp', host: `other-${i}.test`, port: 443 }), 'cap-per-host', WISP_CLOSE.throttled);
+      }
+      lease.release();
+      const again = await conn.openStream({ type: 'tcp', host: others[0], port: 443 }); // the place given back is the one that was taken
+      await refusedWith(conn.openStream({ type: 'tcp', host: first, port: 443 }), 'cap-per-host');
+      again.release();
+      assert.equal(guard.counters().streams.opening, 0);
+      (await conn.openStream({ type: 'tcp', host: first, port: 443 })).release();
+    }
+  });
+
+  it('other addresses keep their own count', async () => {
+    const { conn } = setup(doc({ caps: { perHost: 1 } }));
+    for (const host of ['2606:4700::1111', '2606:4700::1112', '2606:4700:0:1::1111', '93.184.216.34', '93.184.216.35', '2606:4700::5db8:d822']) {
+      await conn.openStream({ type: 'tcp', host, port: 443 });
+    }
+  });
+
+  it('perHost over a dialler that takes a name: the address it reports, however it is written', async () => {
+    const answers = ['2606:4700::1111', '2606:4700:0:0::1111', ' 2606:4700::1111 ', '2606:4700::0:1111'];
+    const guard = createRelayGuard(doc({ caps: { perHost: 1 } }), { dialHost: async () => ({ socket: { destroy() {} }, address: answers.shift() }) });
+    const { connection } = guard.connect(who);
+    await connection.openStream({ type: 'tcp', host: 'a.test', port: 443 });
+    for (const host of ['b.test', 'c.test', 'd.test']) await refusedWith(connection.openStream({ type: 'tcp', host, port: 443 }), 'cap-per-host');
+  });
+
+  it('an address with a zone id is never dialled', async () => {
+    const { conn, network } = setup(doc(), { names: { 'zone.test': ['2606:4700::1111%eth0'] } });
+    await refusedWith(conn.openStream({ type: 'tcp', host: '2606:4700::1111%eth0', port: 443 }), 'invalid-host');
+    await refusedWith(conn.openStream({ type: 'tcp', host: 'zone.test', port: 443 }), 'address-refused');
+    assert.equal(network.dials.length, 0);
+  });
+
+  it('a client is one client, however its remote address is written', async () => {
+    const { conn, guard } = setup(doc({ caps: { perClient: 1 } }), { client: { ...who, remoteAddress: '127.0.0.1' } });
+    await conn.openStream({ type: 'tcp', host: 'public.test', port: 443 });
+    const b = guard.connect({ ...who, remoteAddress: '::ffff:127.0.0.1' }).connection;
+    assert.equal(b.clientKey, conn.clientKey);
+    await refusedWith(b.openStream({ type: 'tcp', host: 'other-public.test', port: 443 }), 'cap-per-client');
+    assert.equal(guard.counters().clients, 1);
+    const key = (remoteAddress) => guard.admit({ ...who, remoteAddress }).key;
+    for (const a of ['2001:DB8::1', '2001:db8:0:0:0:0:0:1', '[2001:db8::1]', '2001:db8::1%eth0']) assert.equal(key(a), key('2001:db8::1'), a);
+    assert.equal(key('Host.Example.'), key('host.example'));
+    assert.notEqual(key('127.0.0.2'), key('127.0.0.1'));
+    assert.equal(key(undefined), `origin ${ORIGIN}`);
+  });
+
+  it('an embedder\'s rule and reservation get one text for one address', async () => {
+    const asked = [];
+    const { conn } = setup(doc(), { options: { authorizeDestination: (d) => { asked.push(d.host); return { reason: 'no' }; } } });
+    for (const host of ['[2606:4700:0:0::1111]', '2606:4700::0:1111', '::ffff:93.184.216.34', '::ffff:5db8:d822', 'Public.TEST.']) await conn.openStream({ type: 'tcp', host, port: 443 }).catch(() => {});
+    assert.deepEqual(asked, ['2606:4700::1111', '2606:4700::1111', '93.184.216.34', '93.184.216.34', 'public.test']);
+  });
+});
+
+describe('guard: a reason is only text', () => {
+  it('kill() with an empty reason, or one that has no text, is as final as any other', async () => {
+    for (const reason of ['', null, 0, false, Object.create(null)]) {
+      const { conn, guard, events } = setup(doc({ udp: true }));
+      const lease = await conn.openStream({ type: 'tcp', host: 'public.test', port: 443 });
+      const ends = [];
+      lease.onEnd((e) => ends.push(e.reason));
+      assert.equal(guard.udpAvailable, true);
+      guard.kill(reason);
+      assert.deepEqual(ends, ['killed']);
+      assert.equal(guard.killed, true);
+      assert.equal(guard.counters().killed, true);
+      assert.equal(guard.udpAvailable, false);
+      assert.equal(guard.admit(who).reason, 'killed');
+      assert.equal(guard.connect(who).reason, 'killed');
+      await refusedWith(conn.openStream({ type: 'tcp', host: 'public.test', port: 443 }), 'killed');
+      guard.replacePolicy(doc());
+      assert.equal(guard.connect(who).reason, 'killed');
+      guard.kill('again');
+      assert.equal(events.filter((e) => e.type === 'killed').length, 1);
+      assert.ok(events.find((e) => e.type === 'killed').why);
+    }
+  });
+
+  it('a stream that is opening when kill(\'\') comes is not served', async () => {
+    let answer;
+    const { conn, guard, network } = setup(doc(), { options: { lookup: () => new Promise((r) => { answer = r; }) } });
+    const opening = conn.openStream({ type: 'tcp', host: 'public.test', port: 443 });
+    guard.kill('');
+    answer(['93.184.216.34']);
+    await refusedWith(opening, 'killed');
+    assert.equal(network.dials.length, 0);
+  });
+
+  it('a connection closed with an empty reason opens no more streams', async () => {
+    const { conn } = setup();
+    conn.close('');
+    await refusedWith(conn.openStream({ type: 'tcp', host: 'public.test', port: 443 }), 'killed');
+  });
+
+  it('a connection closed or ended with a reason that has no text gives back all it held', async () => {
+    for (const how of ['close', 'end']) {
+      const { conn, guard } = setup();
+      await conn.openStream({ type: 'tcp', host: 'public.test', port: 443 });
+      conn[how](Object.create(null));
+      const { connections, streams } = guard.counters();
+      assert.deepEqual([connections, streams.open, streams.opening], [0, 0, 0], how);
+      await refusedWith(conn.openStream({ type: 'tcp', host: 'public.test', port: 443 }), 'killed');
+    }
+  });
+});
+
 describe('normalizeHost', () => {
   it('names, canonical IPv4 and IPv6 pass (lower-cased); legacy IPv4 spellings and junk do not', () => {
-    const yes = { 'Example.COM.': 'example.com', '93.184.216.34': '93.184.216.34', '[2001:DB8::1]': '2001:db8::1', '::1': '::1', 'a_b.example.com': 'a_b.example.com' };
+    const yes = { 'Example.COM.': 'example.com', '93.184.216.34': '93.184.216.34', '[2001:DB8::1]': '2001:db8::1', '::1': '::1', '[2001:DB8:0:0:0:0:0:1]': '2001:db8::1', '2001:db8::1:0:0:1': '2001:db8::1:0:0:1', '2001:0:0:1:0:0:0:1': '2001:0:0:1::1', '2001:db8:0:1:1:1:1:1': '2001:db8:0:1:1:1:1:1', '0::0': '::', '::ffff:93.184.216.34': '93.184.216.34', '64:ff9b::5DB8:d822': '64:ff9b::5db8:d822', 'a_b.example.com': 'a_b.example.com' };
     for (const [input, out] of Object.entries(yes)) assert.equal(normalizeHost(input), out, input);
     for (const bad of ['127.1', '0x7f.0.0.1', '2130706433', '017.0.0.1', '1.2.3.4.5', 'a..b', '', ' ', 'bad host', `${'a'.repeat(64)}.test`, '[1.2.3.4]', '[nope]', 'example.123', '_srv.example.com', null, 7]) {
       assert.equal(normalizeHost(bad), null, String(bad));

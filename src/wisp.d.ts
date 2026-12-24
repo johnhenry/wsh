@@ -48,7 +48,7 @@ export class RelayRefusal extends Error {
   constructor(reason: string, closeCode?: number, detail?: string);
 }
 
-/** A host as a CONNECT names it, normalized; null for anything else (legacy IPv4 spellings included). */
+/** A host as a CONNECT names it, normalized (an IPv6 address in its one RFC 5952 text, an IPv4-mapped one as the IPv4 address it wraps); null for anything else (legacy IPv4 spellings included). */
 export function normalizeHost(raw: unknown): string | null;
 
 /** A destination socket: Node's `net.Socket` shape for TCP (data, end, close, error; write, pause, resume, end, destroy), a connected dgram socket's for UDP. */
