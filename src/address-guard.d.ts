@@ -40,13 +40,18 @@ export interface AddressPolicy {
   allow?: readonly string[];
   /** CIDR blocks or addresses that are always refused, public ones included. Wins over `allow` and `allowPrivate`; also refuses the mapped, NAT64 and 6to4 forms of an IPv4 block. */
   deny?: readonly string[];
+  /**
+   * Refuse every IPv6 address that carries an IPv4 one, whatever that one is: IPv4-mapped (`::ffff:0:0/96`), NAT64 (`64:ff9b::/96`) and 6to4 (`2002::/16`). For a host that
+   * cannot vouch for the translator or tunnel on its path. Wins over `allow` and `allowPrivate`. Default false: such an address is judged as the IPv4 address it carries.
+   */
+  refuseEmbeddedIPv4?: boolean;
 }
 
 export interface AddressCheck {
   permitted: boolean;
   class: AddressClass;
-  /** Present when `permitted` is false: refused by its class, or by the `deny` list. */
-  reason?: 'class' | 'deny';
+  /** Present when `permitted` is false: refused by its class, by the `deny` list, or by `refuseEmbeddedIPv4` (only with that option; `class` is still that of the IPv4 address it carries). */
+  reason?: 'class' | 'deny' | 'embedded-ipv4';
 }
 
 /** May an address be dialled under a policy? A bad policy entry throws a `TypeError`. */
@@ -65,8 +70,8 @@ export type AddressGuardErrorCode =
 export class AddressGuardError extends Error {
   readonly name: 'AddressGuardError';
   readonly code: AddressGuardErrorCode;
-  /** The addresses the policy refused, with their class (for `ADDRESS_REFUSED`). */
-  readonly refused?: ReadonlyArray<{ address: string; class: AddressClass }>;
+  /** The addresses the policy refused, with their class (for `ADDRESS_REFUSED`). `reason` is there only for one that `refuseEmbeddedIPv4` refused. */
+  readonly refused?: ReadonlyArray<{ address: string; class: AddressClass; reason?: 'embedded-ipv4' }>;
   readonly refusedAddresses?: readonly string[];
   readonly cause?: unknown;
 }

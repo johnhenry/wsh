@@ -8,7 +8,7 @@
  *
  *  - `classifyAddress(ip)` and `isPublicAddress(ip)`: what kind of address is this (pure; also fine in a browser, and a
  *    bundler can take them alone: they come from `address-class.mjs`, which imports nothing).
- *  - `checkAddress(ip, policy)`: may it be dialled under a policy (`allowPrivate`, `allow`, `deny`).
+ *  - `checkAddress(ip, policy)`: may it be dialled under a policy (`allowPrivate`, `allow`, `deny`, `refuseEmbeddedIPv4`).
  *  - `resolveChecked(name, options)`: resolve a name ONCE and return the addresses that pass.
  *  - `dialChecked(host, port, options)`: resolve once, check, and connect a TCP socket to an address that passed (never to
  *    the name, so it is never resolved a second time). Returns the socket and the address actually dialled.
@@ -39,14 +39,14 @@ const DEFAULT_TIMEOUT_MS = 15_000;
 
 /**
  * What went wrong, in `code`: `ADDRESS_REFUSED` (every answer, or with `refuseMixed` any answer, is refused by the policy;
- * `refused` lists `{ address, class }`), `NAME_NOT_FOUND`, `LOOKUP_FAILED`, `CONNECTION_REFUSED`, `UNREACHABLE`, `TIMEOUT`,
+ * `refused` lists `{ address, class }`, with `reason: 'embedded-ipv4'` for one that `refuseEmbeddedIPv4` refused), `NAME_NOT_FOUND`, `LOOKUP_FAILED`, `CONNECTION_REFUSED`, `UNREACHABLE`, `TIMEOUT`,
  * `ABORTED`. The error that caused it, when there is one, is `cause`.
  */
 export class AddressGuardError extends Error {
   /**
    * @param {string} code
    * @param {string} message
-   * @param {{ refused?: Array<{ address: string, class: string }>, cause?: unknown }} [extra]
+   * @param {{ refused?: Array<{ address: string, class: string, reason?: 'embedded-ipv4' }>, cause?: unknown }} [extra]
    */
   constructor(code, message, { refused, cause } = {}) {
     super(message, cause === undefined ? undefined : { cause });
@@ -127,10 +127,10 @@ async function resolveWith(name, o) {
   for (const address of wanted) {
     const c = checkCompiled(address, o.policy);
     if (c.permitted) permitted.push({ address, family: parseIp(address).v, class: c.class });
-    else refused.push({ address, class: c.class });
+    else refused.push({ address, class: c.class, ...(c.reason === 'embedded-ipv4' ? { reason: c.reason } : {}) });
   }
   if (permitted.length === 0 || (o.refuseMixed && refused.length)) {
-    const why = refused.map((r) => `${r.address} (${r.class})`).join(', ');
+    const why = refused.map((r) => `${r.address} (${r.class}${r.reason ? `, ${r.reason}` : ''})`).join(', ');
     throw new AddressGuardError('ADDRESS_REFUSED', `the address this name resolves to is not permitted by the address policy: ${why}`, { refused });
   }
   return permitted;
@@ -142,7 +142,7 @@ async function resolveWith(name, o) {
  *
  * @param {string} name
  * @param {{
- *   allowPrivate?: boolean, allow?: string[], deny?: string[], family?: 0 | 4 | 6, timeoutMs?: number, signal?: AbortSignal,
+ *   allowPrivate?: boolean, allow?: string[], deny?: string[], refuseEmbeddedIPv4?: boolean, family?: 0 | 4 | 6, timeoutMs?: number, signal?: AbortSignal,
  *   refuseMixed?: boolean, lookup?: (name: string, options: { family: 0 | 4 | 6 }) => Promise<Array<string | { address: string }>>,
  * }} [options]
  * @returns {Promise<Array<{ address: string, family: 4 | 6, class: string }>>}

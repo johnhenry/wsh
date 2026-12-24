@@ -177,6 +177,13 @@ const { socket: udp } = await dialUdpChecked('example.com', 53);
   is `private`; `64:ff9b::808:808` is `public`. Teredo (`2001::/32`) hides the addresses it carries and is refused whatever
   they are (`teredo`). The deprecated IPv4-compatible form (`::127.0.0.1`) and the local-use NAT64 prefix (`64:ff9b:1::/48`)
   are `reserved`.
+- **Refusing those forms altogether (#381)**: `refuseEmbeddedIPv4: true`, on `checkAddress`, `resolveChecked` and the two dials,
+  refuses an IPv4-mapped, NAT64 or 6to4 address whatever IPv4 address it carries. It is for a host that cannot vouch for the
+  translator or tunnel on its path. The refused address keeps its class and the reason is `embedded-ipv4` (in `refused` too:
+  `{ address, class, reason }`); it wins over `allow` and `allowPrivate`. Off by default. `deny` cannot do this for the mapped range:
+  a mapped address is compared as the IPv4 one it carries, so `::ffff:0:0/96` there refuses all of IPv4. It is an option of the
+  guard only: the gateway of `createWshServer`, the relay policy file and the Rust command lines have no such setting. In Rust it is
+  `wsh_core::gateway::address_class::check_address`; both run `spec/address-class-strict.vectors.json`.
 - **The policy**: `allowPrivate: true` lets the private-network classes through (`private`, `loopback`, `link-local`,
   `unique-local`, `carrier-nat`) and nothing else: not `metadata`, `unspecified`, `multicast`, `reserved`, `documentation`,
   `benchmarking` or `teredo`. `allow` is a list of CIDR blocks or addresses permitted whatever their class (this is what the

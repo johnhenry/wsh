@@ -7,7 +7,7 @@ Every runtime export of `@johnhenry/wsh/address-guard`: 8 names (8 with a doc co
 | Name | Kind | Signature | Summary | Source |
 | --- | --- | --- | --- | --- |
 | `ADDRESS_CLASSES` | constant | `[…]` | Every class `classifyAddress` can return. | `src/address-class.mjs` |
-| `AddressGuardError` | class | `new AddressGuardError(code, message, { refused, cause } = {}) extends Error` | What went wrong, in `code`: `ADDRESS_REFUSED` (every answer, or with `refuseMixed` any answer, is refused by the policy; `refused` lists `{ address, class }`), `NAME_NOT_FOUND`, `LOOKUP_FAILED`, `CONNECTION_REFUSED`,… | `src/address-guard.mjs` |
+| `AddressGuardError` | class | `new AddressGuardError(code, message, { refused, cause } = {}) extends Error` | What went wrong, in `code`: `ADDRESS_REFUSED` (every answer, or with `refuseMixed` any answer, is refused by the policy; `refused` lists `{ address, class }`, with `reason: 'embedded-ipv4'` for one that… | `src/address-guard.mjs` |
 | `checkAddress` | function | `checkAddress(address, policy)` | May a host dial this address? | `src/address-class.mjs` |
 | `classifyAddress` | function | `classifyAddress(text)` | What kind of address is `text` (as a resolver returns it)? | `src/address-class.mjs` |
 | `dialChecked` | function | `async dialChecked(host, port, options)` | Resolve `host` once, keep only the addresses the policy permits, and connect a TCP socket to the first that answers: the connection is made to the address that was checked, never to the name. | `src/address-guard.mjs` |

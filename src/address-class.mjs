@@ -224,17 +224,19 @@ const PRIVATE_NETWORK_CLASSES = new Set(['private', 'loopback', 'link-local', 'u
  * @property {boolean} [allowPrivate=false]  let the private-network classes through (`private`, `loopback`, `link-local`, `unique-local`, `carrier-nat`); never `metadata`, `unspecified`, `multicast`, `reserved`, `documentation`, `benchmarking`, `teredo`
  * @property {Array<string | { v: 4 | 6, bytes: Uint8Array, bits: number }>} [allow=[]]  CIDR blocks or addresses that are permitted whatever their class
  * @property {Array<string | { v: 4 | 6, bytes: Uint8Array, bits: number }>} [deny=[]]  CIDR blocks or addresses that are always refused, public ones included; wins over `allow` and `allowPrivate`
+ * @property {boolean} [refuseEmbeddedIPv4=false]  refuse every IPv4-mapped (`::ffff:0:0/96`), NAT64 (`64:ff9b::/96`) and 6to4 (`2002::/16`) address, whatever IPv4 address it carries; wins over `allow` and `allowPrivate`
  */
 
 /**
  * Validate a policy once. A bad entry is a TypeError, never a silently open check.
  * @param {AddressPolicy | undefined} policy
- * @returns {{ allowPrivate: boolean, allow: object[], deny: object[] }}
+ * @returns {{ allowPrivate: boolean, allow: object[], deny: object[], refuseEmbeddedIPv4: boolean }}
  */
 export function compileAddressPolicy(policy) {
   if (policy === undefined || policy === null) policy = {};
   if (typeof policy !== 'object') throw new TypeError('the address policy must be an options object');
   if (policy.allowPrivate !== undefined && typeof policy.allowPrivate !== 'boolean') throw new TypeError('allowPrivate must be a boolean (list CIDR blocks in `allow`)');
+  if (policy.refuseEmbeddedIPv4 !== undefined && typeof policy.refuseEmbeddedIPv4 !== 'boolean') throw new TypeError('refuseEmbeddedIPv4 must be a boolean');
   const list = (v, what) => {
     if (v === undefined) return [];
     if (!Array.isArray(v)) throw new TypeError(`${what} must be an array of CIDR blocks or addresses`);
@@ -244,23 +246,24 @@ export function compileAddressPolicy(policy) {
       return c;
     });
   };
-  return { allowPrivate: policy.allowPrivate === true, allow: list(policy.allow, 'allow'), deny: list(policy.deny, 'deny') };
+  return { allowPrivate: policy.allowPrivate === true, allow: list(policy.allow, 'allow'), deny: list(policy.deny, 'deny'), refuseEmbeddedIPv4: policy.refuseEmbeddedIPv4 === true };
 }
 
 /**
  * The check on one address with an already compiled policy.
- * @returns {{ permitted: boolean, class: string, reason?: 'class' | 'deny' }}
+ * @returns {{ permitted: boolean, class: string, reason?: 'class' | 'deny' | 'embedded-ipv4' }}
  */
 export function checkCompiled(address, compiled) {
   const ip = parseIp(address);
   if (!ip) return { permitted: false, class: 'invalid', reason: 'class' };
   const cls = ip.v === 4 ? v4Class(ip.bytes) : v6Class(ip.bytes);
-  if (compiled.deny.length) {
-    const wrapped = ip.v === 6 ? embeddedV4(ip.bytes) : null; // a denied IPv4 block is denied in its wrapped forms too
+  const wrapped = ip.v === 6 ? embeddedV4(ip.bytes) : null;
+  if (compiled.deny.length) { // a denied IPv4 block is denied in its wrapped forms too
     for (const c of compiled.deny) {
       if (ipInCidr(ip, c) || (wrapped && ipInCidr({ v: 4, bytes: wrapped }, c))) return { permitted: false, class: cls, reason: 'deny' };
     }
   }
+  if (wrapped && compiled.refuseEmbeddedIPv4) return { permitted: false, class: cls, reason: 'embedded-ipv4' };
   if (cls === 'public') return { permitted: true, class: cls };
   if (compiled.allow.some((c) => ipInCidr(ip, c))) return { permitted: true, class: cls };
   if (compiled.allowPrivate && PRIVATE_NETWORK_CLASSES.has(cls)) return { permitted: true, class: cls };
@@ -268,10 +271,11 @@ export function checkCompiled(address, compiled) {
 }
 
 /**
- * May a host dial this address? Public addresses, the classes `allowPrivate` names, and `allow` entries; never a `deny` entry.
+ * May a host dial this address? Public addresses, the classes `allowPrivate` names, and `allow` entries; never a `deny` entry,
+ * and with `refuseEmbeddedIPv4` never an IPv6 address that carries an IPv4 one.
  * @param {unknown} address
  * @param {AddressPolicy} [policy]
- * @returns {{ permitted: boolean, class: string, reason?: 'class' | 'deny' }}
+ * @returns {{ permitted: boolean, class: string, reason?: 'class' | 'deny' | 'embedded-ipv4' }}
  */
 export function checkAddress(address, policy) {
   return checkCompiled(address, compileAddressPolicy(policy));

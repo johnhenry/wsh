@@ -335,7 +335,8 @@ position. From the Rust release after `rust-v0.6.0` the server's defaults are:
   range (`"10.1.0.0/16:5432"`, `"127.0.0.1:8080"`; a literal address is matched when a
   client asks for that address, a range also when a name resolves into it). An IPv6
   address that wraps an IPv4 one (IPv4-mapped, NAT64 `64:ff9b::/96`, 6to4 `2002::/16`) is
-  judged by the IPv4 address it carries. This is the classifier the Node host uses
+  judged by the IPv4 address it carries (a program that uses the guard itself can refuse all three forms with
+  [`refuseEmbeddedIPv4`](gateway.md); the hosts have no such setting). This is the classifier the Node host uses
   (`@johnhenry/wsh/address-guard`); both run `spec/address-class.vectors.json`. The
   server connects to the address it checked, so a name cannot pass the check as one
   address and connect as another. `ResolveDns` follows the same rule and does not return

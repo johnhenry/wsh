@@ -170,6 +170,68 @@ describe('legacy IPv4 spellings (#360): refused by the classifier, judged by the
   });
 });
 
+// #381: the opt-in mode for a host that cannot vouch for the translator or tunnel on its path. The Rust classifier runs the same file.
+const STRICT = JSON.parse(readFileSync(new URL('../spec/address-class-strict.vectors.json', import.meta.url), 'utf8'));
+
+describe('refuseEmbeddedIPv4 (#381): an IPv4 address carried inside an IPv6 one is refused, whatever it is', () => {
+  for (const group of STRICT.groups) {
+    for (const v of group.vectors) {
+      it(`${group.name}: ${JSON.stringify(v.address)}`, () => {
+        assert.equal(classifyAddress(v.address), v.class, 'the class is the same in both modes');
+        const plain = v.default ? { permitted: true, class: v.class } : { permitted: false, class: v.class, reason: 'class' };
+        assert.deepEqual(checkAddress(v.address), plain);
+        assert.deepEqual(checkAddress(v.address, { refuseEmbeddedIPv4: false }), plain);
+        const strict = v.strict ? { permitted: true, class: v.class } : { permitted: false, class: v.class, reason: v.reason };
+        assert.deepEqual(checkAddress(v.address, { refuseEmbeddedIPv4: true }), strict);
+      });
+    }
+  }
+
+  it('off by default: every address of the shared table is judged as before, and only the three ranges differ with it on', () => {
+    for (const v of VECTORS.groups.flatMap((g) => g.vectors)) {
+      const plain = checkAddress(v.address);
+      assert.deepEqual(plain, v.public ? { permitted: true, class: v.class } : { permitted: false, class: v.class, reason: 'class' }, v.address);
+      const strict = checkAddress(v.address, { refuseEmbeddedIPv4: true });
+      if (strict.reason === 'embedded-ipv4') assert.match(v.address, /^(::ffff:|0:0:0:0:0:ffff:|64:ff9b::|2002:)/i);
+      else assert.deepEqual(strict, plain, v.address);
+    }
+  });
+
+  it('wins over allow and allowPrivate; a deny entry is reported first; a plain IPv4 address is not touched', () => {
+    const on = { refuseEmbeddedIPv4: true };
+    assert.deepEqual(checkAddress('::ffff:10.0.0.1', { ...on, allowPrivate: true }), { permitted: false, class: 'private', reason: 'embedded-ipv4' });
+    assert.deepEqual(checkAddress('64:ff9b::a00:1', { ...on, allow: ['64:ff9b::/96', '::ffff:10.0.0.0/104'] }), { permitted: false, class: 'private', reason: 'embedded-ipv4' });
+    assert.deepEqual(checkAddress('::ffff:8.8.8.8', { ...on, deny: ['8.8.8.0/24'] }), { permitted: false, class: 'public', reason: 'deny' });
+    assert.deepEqual(checkAddress('10.0.0.1', { ...on, allowPrivate: true }), { permitted: true, class: 'private' });
+    for (const bad of ['yes', 1, null]) assert.throws(() => checkAddress('8.8.8.8', { refuseEmbeddedIPv4: bad }), /refuseEmbeddedIPv4 must be a boolean/);
+  });
+
+  it('resolveChecked and the dials take it: the refusal names the address, its class and the reason, and nothing is dialled', async () => {
+    const lookup = async () => ['64:ff9b::808:808', '2606:4700:4700::1111'];
+    assert.deepEqual((await resolveChecked('mixed.test', { lookup })).map((a) => a.address), ['64:ff9b::808:808', '2606:4700:4700::1111'], 'as before without it');
+    assert.deepEqual(await resolveChecked('mixed.test', { lookup, refuseEmbeddedIPv4: true }), [{ address: '2606:4700:4700::1111', family: 6, class: 'public' }]);
+    const refused = (e) => {
+      assert.equal(e.code, 'ADDRESS_REFUSED');
+      assert.deepEqual(e.refused, [{ address: '64:ff9b::808:808', class: 'public', reason: 'embedded-ipv4' }]);
+      assert.match(e.message, /64:ff9b::808:808 \(public, embedded-ipv4\)/);
+      return true;
+    };
+    const only = { lookup: async () => ['64:ff9b::808:808'], refuseEmbeddedIPv4: true };
+    await assert.rejects(resolveChecked('nat64.test', only), refused);
+    await assert.rejects(resolveChecked('mixed.test', { lookup, refuseEmbeddedIPv4: true, refuseMixed: true }), refused);
+    await assert.rejects(dialChecked('nat64.test', 443, only), refused);
+    await assert.rejects(dialUdpChecked('nat64.test', 53, only), refused);
+    const server = net.createServer((s) => s.destroy());
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    try {
+      const { port } = server.address();
+      const { socket } = await dialChecked('::ffff:127.0.0.1', port, { allowPrivate: true });
+      socket.destroy();
+      await assert.rejects(dialChecked('::ffff:127.0.0.1', port, { allowPrivate: true, refuseEmbeddedIPv4: true }), { code: 'ADDRESS_REFUSED' });
+    } finally { server.close(); }
+  });
+});
+
 describe('checkAddress: the policy (allowPrivate, allow, deny)', () => {
   it('a public address passes, a non-public one is refused with its class, by default', () => {
     assert.deepEqual(checkAddress('8.8.8.8'), { permitted: true, class: 'public' });

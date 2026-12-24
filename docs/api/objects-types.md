@@ -9,5 +9,5 @@ Every runtime export of `@johnhenry/wsh/objects-types`: 5 names (3 with a doc co
 | `OBJECTS_TYPES_LIMITS` | constant | `{…}` | _No doc comment._ | `src/objects-types.mjs` |
 | `TYPE_TEXT_LIMITS` | constant | `{…}` | _No doc comment._ | `src/objects-type-text.mjs` |
 | `checkTypeText` | function | `checkTypeText(text, what = 'a type text')` | Check one type text; returns it unchanged, or throws a `TypeError` that names the rule. | `src/objects-type-text.mjs` |
-| `describeRootTypes` | function | `describeRootTypes(description, { name } = {})` | Text of a `.d.ts` file for one root. | `src/objects-types.mjs` |
+| `describeRootTypes` | function | `describeRootTypes(description, { name, strict = false } = {})` | Text of a `.d.ts` file for one root. | `src/objects-types.mjs` |
 | `narrowTypes` | function | `narrowTypes({ root, ops, allow, types })` | The part of a host's type map that a key with `ops` may be told: a field is kept only if an entry of an operation the key holds allows its path. | `src/objects-types.mjs` |
