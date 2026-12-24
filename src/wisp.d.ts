@@ -1,5 +1,5 @@
-// `@johnhenry/wsh/wisp`: the Wisp core (wsh #363) and the loopback Wisp relay built on it (wsh #362). The core needs the
-// optional package `@mercuryworkshop/wisp-js` (its frame codec) when a session is served; the relay also needs `ws`.
+// `@johnhenry/wsh/wisp`: the Wisp core (wsh #363) and the loopback Wisp relay built on it (wsh #362). The core needs
+// no other package; the relay needs the optional package `ws`.
 
 import type { RelayPolicy, RelayPolicyDocument } from './relay-policy.js';
 
@@ -12,7 +12,7 @@ export type { RelayPolicy, RelayPolicyDocument, RelayCaps, StreamRules, StreamRu
 
 // ── The guard ───────────────────────────────────────────────────────
 
-/** Wisp CLOSE reasons (wisp-protocol), the same numbers as wisp-js's `close_reasons`. */
+/** Wisp CLOSE reasons, as the protocol numbers them. */
 export const WISP_CLOSE: Readonly<{
   unknown: 0x01; voluntary: 0x02; networkError: 0x03; invalidInfo: 0x41; unreachable: 0x42; noResponse: 0x43; connRefused: 0x44;
   transferTimeout: 0x47; hostBlocked: 0x48; throttled: 0x49;
@@ -26,10 +26,10 @@ export type WispClient =
 export type AdmitRefusal = 'killed' | 'no-policy' | 'origin-refused' | 'key-refused' | 'unknown-client';
 export const ADMIT_REFUSALS: readonly AdmitRefusal[];
 
-/** Why a stream is refused, in the order the checks run. An embedder's `authorizeDestination` may give its own reason. */
+/** Why a stream is refused, in the order the checks run. An embedder's `authorizeDestination` and `reserve` may give their own reason. */
 export type StreamRefusal =
   | 'killed' | 'no-policy' | 'udp-off' | 'mail-port' | 'port-refused' | 'invalid-host' | 'destination-refused' | 'not-authorized'
-  | 'cap-per-connection' | 'cap-per-client' | 'cap-total' | 'address-refused' | 'name-not-found' | 'lookup-failed' | 'cap-per-host'
+  | 'cap-per-connection' | 'cap-per-client' | 'cap-total' | 'not-reserved' | 'address-refused' | 'name-not-found' | 'lookup-failed' | 'cap-per-host'
   | 'connect-refused' | 'timeout' | 'unreachable' | 'aborted';
 /** Each stream refusal and the Wisp CLOSE reason it sends. */
 export const STREAM_REFUSALS: Readonly<Record<StreamRefusal, number>>;
@@ -42,6 +42,10 @@ export class RelayRefusal extends Error {
   readonly reason: StreamRefusal | string;
   readonly closeCode: number;
   readonly detail?: string;
+  /** With `address-refused`: the addresses that were refused, and their classes. */
+  readonly refused?: ReadonlyArray<{ address: string; class: string }>;
+  /** A `closeCode` that is missing or is not a byte becomes the reason's own, or 0x48. */
+  constructor(reason: string, closeCode?: number, detail?: string);
 }
 
 /** A host as a CONNECT names it, normalized; null for anything else (legacy IPv4 spellings included). */
@@ -52,6 +56,34 @@ export type DestinationSocket = any;
 
 export type RelayDialer = (target: { address: string; port: number; family: 4 | 6; signal?: AbortSignal }) => Promise<DestinationSocket>;
 
+/** A stream an embedder's rule is asked about. `context` is what `openStream` was given. */
+export interface StreamRequest {
+  client: Readonly<WispClient>;
+  type: 'tcp' | 'udp';
+  host: string;
+  port: number;
+  context?: unknown;
+}
+
+/** An embedder's no: its reason, and the Wisp CLOSE reason to send (default 0x48 from `authorizeDestination`, 0x49 from `reserve`). */
+export interface StreamVeto { reason?: string; closeCode?: number; why?: string }
+
+/** What an embedder holds for one stream, from `reserve`. */
+export interface StreamReservation {
+  /** Called exactly once, when the stream ends or fails to open. */
+  release(reason?: string): void;
+  /** Bytes about to move. Anything but true ends the stream (0x49) and drops them; a string is the reason. */
+  account?(direction: 'up' | 'down', bytes: number): boolean | string;
+  /** The stream is open. `lease.end(reason, closeCode)` ends it later (a time budget, a revoked grant). */
+  opened?(lease: StreamLease): void;
+}
+
+/**
+ * A dialler that takes a name: it resolves once, checks, connects to an address it checked and says which (address-guard's
+ * `dialChecked` and `dialUdpChecked` answer in this shape).
+ */
+export type HostDialer = (target: { host: string; port: number; signal: AbortSignal; timeoutMs: number; context?: unknown }) => Promise<{ socket: DestinationSocket; address: string; class?: string }>;
+
 export interface RelayGuardOptions {
   /** Every answer for a name. Default: the system resolver (Node). */
   lookup?: (name: string, options: { family: 0 | 4 | 6 }) => Promise<Array<string | { address: string }>>;
@@ -59,8 +91,20 @@ export interface RelayGuardOptions {
   dial?: RelayDialer;
   /** The same for UDP. Absent: UDP is refused whatever the policy says. */
   dialUdp?: RelayDialer;
+  /**
+   * Instead of `lookup` and `dial`: the embedder's own checked dial, from the name to a socket. The guard judges the address it
+   * reports; one that is not public is refused and its socket closed. The connection is made before the guard sees the address.
+   */
+  dialHost?: HostDialer;
+  /** The same for a datagram socket, instead of `dialUdp`. */
+  dialHostUdp?: HostDialer;
   /** An embedder's own rule; it can only narrow. */
-  authorizeDestination?: (d: { client: WispClient; type: 'tcp' | 'udp'; host: string; port: number }) => boolean | { reason?: string; why?: string } | Promise<boolean | { reason?: string; why?: string }>;
+  authorizeDestination?: (d: StreamRequest) => boolean | StreamVeto | Promise<boolean | StreamVeto>;
+  /**
+   * An embedder's own count of one more stream (a cap over several guards, a budget), asked after the guard's caps and before the
+   * lookup; it can only narrow. It answers at once: a promise is a refusal.
+   */
+  reserve?: (d: StreamRequest) => StreamReservation | StreamVeto;
   /** The lookup and connects of one stream, together. Default 15000. */
   connectTimeoutMs?: number;
   /** For the idle cut. */
@@ -94,7 +138,10 @@ export interface StreamLease {
   /** Count bytes moved ('up': client to destination). False when the connection's byte cap is reached (it is then ending). */
   account(direction: 'up' | 'down', bytes: number): boolean;
   touch(): void;
-  onEnd(cb: (e: { reason: EndReason; closeCode: number }) => void): void;
+  /** The guard or the embedder ended this stream; called at once if it already has. */
+  onEnd(cb: (e: { reason: EndReason | string; closeCode: number }) => void): void;
+  /** End this stream: the client gets CLOSE `closeCode` (default 0x01). */
+  end(reason?: string, closeCode?: number): void;
   release(reason?: string): void;
 }
 
@@ -105,9 +152,11 @@ export interface GuardConnection {
   readonly streams: number;
   readonly bytes: number;
   frame(): void;
-  onEnd(cb: (e: { reason: EndReason; code: number }) => void): void;
+  onEnd(cb: (e: { reason: EndReason | string; code: number }) => void): void;
+  /** End this connection for the embedder's own reason: every stream gets CLOSE 0x48, then the session closes the carrier with `code` (default 1008). */
+  end(reason?: string, code?: number): void;
   /** Runs the checks in order; rejects with a RelayRefusal. */
-  openStream(req: { type: 'tcp' | 'udp'; host: string; port: number; signal?: AbortSignal }): Promise<StreamLease>;
+  openStream(req: { type: 'tcp' | 'udp'; host: string; port: number; signal?: AbortSignal; context?: unknown }): Promise<StreamLease>;
   close(reason?: string): void;
 }
 
@@ -127,7 +176,7 @@ export interface GuardCounters {
 export interface RelayGuard {
   readonly policy: RelayPolicy;
   readonly killed: boolean;
-  /** UDP is on in the policy and a dialUdp exists. */
+  /** UDP is on in the policy and a `dialUdp` or `dialHostUdp` exists. */
   readonly udpAvailable: boolean;
   /** Would this client be admitted? Counts nothing. */
   admit(client: WispClient): { ok: true; key: string } | { ok: false; reason: AdmitRefusal; detail?: string };
@@ -175,6 +224,37 @@ export function websocketTransport(ws: any, options?: TransportSizes & { request
 export function dataChannelTransport(dc: any, options: TransportSizes & { client: WispClient; maxMessageSize?: number }): WispTransport;
 export function framedStreamTransport(stream: { readable: ReadableStream<Uint8Array>; writable: WritableStream<Uint8Array> } | any, options: TransportSizes & { client: WispClient }): WispTransport;
 
+// ── The frames ──────────────────────────────────────────────────────
+
+/** The frame types. */
+export const WISP_FRAME: Readonly<{ CONNECT: 0x01; DATA: 0x02; CONTINUE: 0x03; CLOSE: 0x04; INFO: 0x05 }>;
+/** The stream types a CONNECT names. */
+export const WISP_STREAM: Readonly<{ TCP: 0x01; UDP: 0x02 }>;
+/** The version 2 extension ids the protocol defines. The session offers UDP only. */
+export const WISP_EXTENSION: Readonly<{ UDP: 0x01; PASSWORD: 0x02; KEY: 0x03; MOTD: 0x04; STREAM_OPEN: 0x05 }>;
+/** Bytes before a frame's payload. */
+export const WISP_HEADER_BYTES: 5;
+
+export interface WispExtension { id: number; payload: Uint8Array }
+
+export type WispFrame =
+  | { type: 0x01; streamId: number; streamType: number; port: number; host: string }
+  | { type: 0x02; streamId: number; data: Uint8Array }
+  | { type: 0x03; streamId: number; remaining: number }
+  | { type: 0x04; streamId: number; reason: number }
+  | { type: 0x05; streamId: number; major: number; minor: number; extensions: WispExtension[] };
+
+/** Bytes that are not a Wisp frame. */
+export class WispFrameError extends Error {}
+
+/** One frame, read; throws a WispFrameError. `data` and an extension's `payload` are views into the bytes given. */
+export function parseWispFrame(frame: Uint8Array | ArrayBuffer): WispFrame;
+export function encodeWispConnect(streamId: number, streamType: number, port: number, host: string): Uint8Array;
+export function encodeWispData(streamId: number, bytes: Uint8Array | ArrayBuffer): Uint8Array;
+export function encodeWispContinue(streamId: number, remaining: number): Uint8Array;
+export function encodeWispClose(streamId: number, reason: number): Uint8Array;
+export function encodeWispInfo(info?: { major?: number; minor?: number; extensions?: Array<{ id: number; payload?: Uint8Array | ArrayBuffer }> }): Uint8Array;
+
 // ── The session ─────────────────────────────────────────────────────
 
 export interface WispServerOptions {
@@ -187,18 +267,23 @@ export interface WispServerOptions {
   handshakeTimeoutMs?: number;
   /** For transports that do not say. Default 2. */
   version?: 1 | 2;
+  /** v2: refuse UDP streams (0x48) from a client whose INFO did not list the UDP extension. Default false. */
+  requireUdpExtension?: boolean;
   onEvent?: (event: Readonly<{ type: 'connection' | 'connection-ended' | 'protocol-error'; client: Readonly<WispClient>; version?: 1 | 2; reason?: string; why?: string }>) => void;
 }
 
 export interface WispServer {
   /** Admit, handshake and serve until either side ends. Resolves with why it ended. */
   serve(transport: WispTransport, options?: { version?: 1 | 2 }): Promise<{ reason: string }>;
-  counters(): { connections: number; served: number; ignoredData: number; protocolErrors: number; droppedDatagrams: number; grantExceeded: number };
+  counters(): { connections: number; served: number; ignoredData: number; protocolErrors: number; droppedDatagrams: number; grantExceeded: number; udpNotNegotiated: number };
   readonly connections: number;
 }
 
 export function createWispServer(options: WispServerOptions): WispServer;
-/** wisp-js's codec, loaded on demand; rejects with a clear message when the optional package is missing. */
+/**
+ * wisp-js's codec, loaded on demand; rejects with a clear message when the optional package is missing.
+ * @deprecated the core no longer uses it: see `parseWispFrame` and the `encodeWisp*` functions.
+ */
 export function loadWispCodec(): Promise<{ packet: any; extensions: any }>;
 
 // ── The loopback relay (wsh-wisp) ───────────────────────────────────

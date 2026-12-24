@@ -21,8 +21,9 @@
 //! Dropping is releasing: a dropped [`Stream`] or [`Connection`] gives back what it held, and
 //! dropping the future of `open_stream` abandons the lookup or the dial and gives back the caps it
 //! had reserved. So there is no `aborted` refusal here, which the Node host has for its
-//! `AbortSignal`. Two more things of the Node guard are not here: `authorizeDestination` (step 6, an
-//! embedder's own rule) and `onEvent`.
+//! `AbortSignal`. Three more things of the Node guard are not here: what it offers an embedder
+//! (`authorizeDestination`, step 6; `reserve`, step 7b, with its refusal `not-reserved`; `dialHost`),
+//! ending one stream or one connection for the embedder's own reason, and `onEvent`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
@@ -1972,8 +1973,10 @@ mod tests {
                 let close = rest.split(',').next().unwrap();
                 (name.trim().trim_matches('\'').to_string(), code(close))
             })
-            // an embedder's rule and an AbortSignal, which this guard does not have (module docs)
-            .filter(|(name, _)| name != "not-authorized" && name != "aborted")
+            // an embedder's rule, its own count and an AbortSignal, which this guard does not have (module docs)
+            .filter(|(name, _)| {
+                !["not-authorized", "not-reserved", "aborted"].contains(&name.as_str())
+            })
             .collect();
         let ours = StreamRefusal::ALL.map(|r| (r.as_str().to_string(), r.close_code()));
         assert_eq!(theirs, ours);

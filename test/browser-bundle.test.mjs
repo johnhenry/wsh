@@ -17,7 +17,8 @@ describe('browser entry points (#115, #128)', () => {
     // ./server needs Node. ./pipe-relay IS bundled: its `listen()` (`ws`, `node:http`) is a separate module loaded by name
     // at call time, so a page can import `pipeUrl`, `newRendezvousId`, `watchPairing` or run `accept()` over sockets it holds.
     // ./mcp-stdio (#127) is the `wsh-mcp` bridge: it reads a key file and speaks stdio, so it is Node-only.
-    // ./wisp (#362) is the loopback Wisp relay: it listens on a socket and dials TCP and UDP, so it is Node-only.
+    // ./wisp (#362) has the loopback Wisp relay, which listens on a socket and dials TCP and UDP, so it is not bundled whole;
+    // the core in it is (an entry of its own in ENTRY_POINTS, and the next test).
     // ./spec/* are data files (the notation, its vectors, the wire spec), not code.
     const expected = Object.keys(pkg.exports).filter((k) => k !== './server' && k !== './mcp-stdio' && k !== './wisp' && !k.startsWith('./spec/'));
     assert.deepEqual([...bundled].sort(), expected.sort());
@@ -32,6 +33,12 @@ describe('browser entry points (#115, #128)', () => {
       assert.deepEqual(nodeOnly, [], 'a Node-only module is reachable');
     });
   }
+
+  it('the Wisp core bundles without the optional package wisp-js (browsermesh #490)', async () => {
+    const { inputs } = await bundle(ENTRY_POINTS.find((p) => p.name.startsWith('./wisp')));
+    assert.ok(inputs.includes('src/wisp/session.mjs'));
+    assert.deepEqual(inputs.filter((f) => /node_modules|wisp-js/.test(f)), []);
+  });
 
   it('#299: the gateway session is a chunk of its own behind a dynamic import: a host entry that is given no gateway does not ship it, and the explicit entry does', async () => {
     for (const name of ['./memory', './reverse', './testing', './page']) {

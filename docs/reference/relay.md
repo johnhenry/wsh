@@ -541,7 +541,7 @@ Name only origins you trust with that, and stop the relay when you are done. Wha
 **Stopping it.** Ctrl-C, `SIGTERM` or `SIGHUP` is the kill switch: every connection and destination socket is cut at once,
 the port is closed, the counters are printed and it exits 0. In code, `relay.kill()`.
 
-The same relay as a library, Node only, with the optional packages `@mercuryworkshop/wisp-js` (its Wisp frame codec) and `ws`:
+The same relay as a library, Node only, with the optional package `ws`:
 
 ```js
 import { createWispRelay, loadRelayPolicy } from '@johnhenry/wsh/wisp';
@@ -567,6 +567,27 @@ const guard = createRelayGuard(policy ?? refuseAllPolicy('no policy'), { dial, d
 const wisp = createWispServer({ guard });
 await wisp.serve(dataChannelTransport(channel, { client: { kind: 'key', fingerprint } }));  // the carrier says who it is
 ```
+
+The core imports no other package and no Node module, so a page can bundle it (and gives it a `lookup` and a `dial`: the defaults need Node); the frames are exported too
+(`parseWispFrame`, `encodeWispConnect` and the other `encodeWisp*`). `loadWispCodec()`, which loads
+`@mercuryworkshop/wisp-js` if it is installed, is deprecated: nothing here uses it.
+
+**An embedder with rules of its own** (per client, or over several relays) adds them to the guard; each can only narrow:
+
+- **Rules per client:** one guard per client, each with that client's policy, and one `createWispServer` per guard.
+- **`authorizeDestination({ client, type, host, port, context })`**, asked after the policy: `true`, or `{ reason, closeCode }` (default `0x48`).
+- **`reserve({ client, type, host, port, context })`**, asked after the guard's caps and before the lookup: its own count of one more
+  stream (a cap over all its guards, a budget). It answers at once with `{ release(reason), account(direction, bytes), opened(lease) }`,
+  of which only `release` is required and is called exactly once, or with `{ reason, closeCode }` (default `0x49`). Bytes for which
+  `account` does not return `true` are dropped and end that stream.
+- **`context`** is whatever was passed to `connection.openStream({ ..., context })`. `createWispServer` passes none: hand it an object
+  with `udpAvailable` and `connect(client)` that wraps the guard's connection to add one.
+- **Revocation:** `lease.end(reason, closeCode)` ends one stream, `connection.end(reason)` one client's connection.
+- **`dialHost({ host, port, signal, timeoutMs, context })`** (and `dialHostUdp`) instead of `lookup` and `dial`, for a dialler that goes from
+  the name to a socket and answers `{ socket, address }`, as address-guard's `dialChecked` does. An address named as
+  such is judged before the call; for a name the guard judges the address reported, so only after the connection is made and only as
+  truthfully as the dialler reports it: use `lookup` and `dial` when you can.
+- **`createWispServer({ guard, requireUdpExtension: true })`** refuses UDP streams from a v2 client whose INFO did not list the UDP extension.
 
 **Not in this release:** the relay in the Rust CLI (`wsh wisp`, a follow-up); admission by key for the WebSocket relay (a
 WebSocket upgrade carries no key; the core admits keys over carriers that verify one); any address class but public; Wisp

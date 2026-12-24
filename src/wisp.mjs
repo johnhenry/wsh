@@ -9,8 +9,8 @@
  *    a name with any non-public answer is refused, and the checked address is dialled, never the name; IPv4-mapped, NAT64
  *    and 6to4 judged by the IPv4 address they carry, Teredo never public), the caps, the idle cut, a kill switch and
  *    counters. Every refusal has a Wisp close reason (0x48 blocked, 0x49 throttled, ...).
- *  - `createWispServer({ guard })`: the session. wisp-js's frame codec and v2 extension classes (the optional peer
- *    dependency `@mercuryworkshop/wisp-js`, used unmodified); the handshake, stream table, CONTINUE and close reasons here.
+ *  - `createWispServer({ guard })`: the session: the handshake (v1 and v2), stream table, CONTINUE and close reasons.
+ *  - `parseWispFrame`, `encodeWispConnect` and the rest: the protocol's frames. The core needs no other package.
  *  - transports: `websocketTransport`, `dataChannelTransport` (RTCDataChannel, by `bufferedAmount`), `framedStreamTransport`
  *    (a length-prefixed byte stream: a wsh channel, a browsermesh stream pair, a TCP socket).
  *  - the policy is the shared relay policy format (#364, `@johnhenry/wsh/relay-policy`), re-exported here.
@@ -25,7 +25,7 @@ import { classifyAddress } from './address-class.mjs';
 import { dialUdpChecked } from './address-guard.mjs';
 import { parseRelayPolicy, refuseAllPolicy, describeRelayPolicy, isCompiledRelayPolicy } from './relay-policy.mjs';
 import { createRelayGuard } from './wisp/guard.mjs';
-import { createWispServer, loadWispCodec } from './wisp/session.mjs';
+import { createWispServer } from './wisp/session.mjs';
 import { websocketTransport } from './wisp/transports.mjs';
 
 export {
@@ -34,7 +34,12 @@ export {
   DEFAULT_CAPS, ADDRESS_MODES, RELAY_POLICY_VERSION,
 } from './relay-policy.mjs';
 export { createRelayGuard, RelayRefusal, WISP_CLOSE, STREAM_REFUSALS, ADMIT_REFUSALS, END_REASONS, normalizeHost } from './wisp/guard.mjs';
-export { createWispServer, loadWispCodec } from './wisp/session.mjs';
+export { createWispServer } from './wisp/session.mjs';
+export {
+  WISP_FRAME, WISP_STREAM, WISP_EXTENSION, WISP_HEADER_BYTES, WispFrameError, parseWispFrame, encodeWispConnect, encodeWispData,
+  encodeWispContinue, encodeWispClose, encodeWispInfo,
+} from './wisp/frames.mjs';
+export { loadWispCodec } from './wisp/wisp-js.mjs';
 export { websocketTransport, dataChannelTransport, framedStreamTransport } from './wisp/transports.mjs';
 
 // Held in variables so a bundler does not follow them: the listener needs Node.
@@ -173,9 +178,8 @@ export function createWispRelay(options = {}) {
       let WebSocketServer;
       try {
         ({ WebSocketServer } = await import(WS));
-        await loadWispCodec();
       } catch (e) {
-        throw new Error('the Wisp relay needs the optional packages @mercuryworkshop/wisp-js and ws (npm install @mercuryworkshop/wisp-js ws)', { cause: e });
+        throw new Error('the Wisp relay needs the optional package ws (npm install ws)', { cause: e });
       }
       const { createServer } = await import(HTTP);
       wss = new WebSocketServer({ noServer: true, maxPayload: maxMessageBytes });

@@ -398,8 +398,7 @@ trust with that, and stop the relay when done.
 - **Stopping it:** Ctrl-C, `SIGTERM` or `SIGHUP` cuts every connection at once
   and exits 0. `SIGUSR2` prints the counters.
 
-As a library it is Node only and needs the optional peers
-`@mercuryworkshop/wisp-js` and `ws`:
+As a library it is Node only and needs the optional peer `ws`:
 
 ```js
 import { createWispRelay, loadRelayPolicy } from '@johnhenry/wsh/wisp';

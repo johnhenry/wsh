@@ -5,7 +5,7 @@
  * document, read by `@johnhenry/wsh/relay-policy`; what enforces it is the transport-neutral Wisp core in `@johnhenry/wsh/wisp`
  * (a guard, a session and a carrier). Here the carrier is two function calls, the network is the test kit's fake one
  * (names resolve to fixed addresses and every destination is an echo), and the client is the kit's Wisp client. No socket opens.
- * Needs the optional peer `@mercuryworkshop/wisp-js` (the Wisp frame codec).
+ * Needs no optional package.
  */
 
 import assert from 'node:assert/strict';

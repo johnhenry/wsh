@@ -6,7 +6,9 @@ and `@mercuryworkshop/wisp-js` 0.5.4. The policy it applies is the relay policy 
 [#364](https://github.com/johnhenry/wsh/issues/364) (`spec/relay-policy.md`, `src/relay-policy.mjs`). Its first two users are
 the wsh local relay ([#362](https://github.com/johnhenry/wsh/issues/362), `wsh-wisp`, now built on this core) and Wisp over
 browsermesh egress ([johnhenry/browsermesh#487](https://github.com/johnhenry/browsermesh/issues/487), not moved yet).
-Section 11 lists the names the code settled on, where they differ from the design text below.
+Section 11 lists the names the code settled on, where they differ from the design text below. **Changed since:** the frame codec is
+wsh's own (`src/wisp/frames.mjs`), so wisp-js is no longer needed at runtime; where the text below takes the codec from wisp-js
+(sections 0, 2, 3, 4 and 9), section 11 has what the code does.
 
 ## 0. The short version
 
@@ -398,5 +400,10 @@ The design text above is kept as approved; where the code chose a name or a deta
 | Transports | `websocketTransport`, `dataChannelTransport`, `framedStreamTransport` in `src/wisp/transports.mjs`, as section 5. A message that arrives before the session listens is kept, in order. |
 | Flow control | A client's grant is exact: a stream that receives more DATA than the first grant plus the figures of every CONTINUE sent so far is closed with `0x49` (a CONTINUE can cross frames already sent, which this bound allows for). |
 | The conformance kit | `runRelayGuardConformance({ describe, it, name, makeRelay, clientKinds, versions })`, with `createFakeNetwork` and `wispTestClient`, exported from `@johnhenry/wsh/testing` (it has no Node imports, so it runs where the relay runs). `test/wisp-core.test.mjs` runs it over a WebSocket (`createWispRelay`), a data channel, length-prefixed web streams and a length-prefixed TCP socket. |
+| wisp-js's codec and extension classes, as an optional peer dependency (sections 0 and 3) | Its own codec, `src/wisp/frames.mjs`, written from the protocol's text (johnhenry/browsermesh#490: an embedder must not gain an LGPL runtime dependency). wisp-js is a development dependency for the interoperability tests: its client against the session, and each side's frames read by the other. It is still an optional peer for the deprecated `loadWispCodec()`. |
+| `authorizeDestination` (step 6 of section 6.1) | Also gets the `context` that `openStream` was given, and may answer with a `closeCode`. |
+| Not in the design: an embedder's own counts | `reserve`, step 7b of section 6.1 (after the guard's caps, before the lookup): refused as `not-reserved` (`0x49`) or with the embedder's own reason and code. A guard has one policy; an embedder with rules per client makes one guard per client and counts what they share here. `lease.end()` and `connection.end()` are its revocation. |
+| Not in the design: a dialler that takes a name | `dialHost` and `dialHostUdp`, in place of steps 8 to 10: the embedder resolves once, checks and connects, and reports the address; the guard classifies that address (refused as `address-refused`, the socket closed, unless public) and applies `perHost` to it. |
+| The UDP extension | A UDP stream from a v2 client that did not list the extension is served, as before; `requireUdpExtension: true` refuses it. |
 | Questions 5 and 6 (an `rpc:wisp` channel; Rust) | Not built; still follow-ups. |
 
