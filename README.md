@@ -48,10 +48,10 @@ use them:
 
 | Peer dependency | Needed by |
 |-----------------|-----------|
-| `ws` | `@johnhenry/wsh/server` (the WebSocket listener) and the Node side of `@johnhenry/wsh/pipe-relay` |
+| `ws` | `@johnhenry/wsh/server` (the WebSocket listener), the Node side of `@johnhenry/wsh/pipe-relay`, and `createWispRelay` / `wsh-wisp` |
 | `@fails-components/webtransport` and `@fails-components/webtransport-transport-http3-quiche` | WebTransport in `@johnhenry/wsh/server` (optional; WebSocket works without them) |
 | `@modelcontextprotocol/sdk` | MCP clients you pass to the `mcp` option of `@johnhenry/wsh/server` or wrap with the MCP transport over `openRpc('mcp')` (your code creates the `Client`) |
-| `@mercuryworkshop/wisp-js` | the Wisp client codec in `@johnhenry/wsh/wisp` |
+| `@mercuryworkshop/wisp-js` | only the deprecated `loadWispCodec()` of `@johnhenry/wsh/wisp`; the Wisp core and relay do not use it |
 
 Or via CDN:
 
@@ -132,7 +132,7 @@ Every import below is a subpath of `@johnhenry/wsh`. All of them are browser-saf
 | `@johnhenry/wsh/capabilities` | `permits()`: the key-capability notation as a pure function | [server](docs/reference/server.md) |
 | `@johnhenry/wsh/identity` | a key as fingerprint, pod id and `authorized_keys` line | [api](docs/reference/api.md#glossary) |
 | `@johnhenry/wsh/duplex` | a whole wsh session over a duplex of messages another library provides | [hosts](docs/reference/hosts.md) |
-| `@johnhenry/wsh/wisp` | the Wisp client codec and relay support | [relay](docs/reference/relay.md) |
+| `@johnhenry/wsh/wisp` | the Wisp frames, core (guard, session, transports) and relay | [relay](docs/reference/relay.md) |
 | `@johnhenry/wsh/testing` | QMux codec and in-process test doubles (experimental) | [browser](docs/reference/browser.md#browser-entry-points-the-connection-factory-and-bundle-size) |
 
 | Command | What it does | Reference |

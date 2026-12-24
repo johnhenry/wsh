@@ -4,7 +4,8 @@
  */
 import {
   createWispRelay, loadRelayPolicy, parseRelayPolicy, DEFAULT_CAPS, createRelayGuard, createWispServer, dataChannelTransport,
-  framedStreamTransport, refuseAllPolicy, WISP_CLOSE, RelayRefusal,
+  framedStreamTransport, refuseAllPolicy, WISP_CLOSE, RelayRefusal, parseWispFrame, encodeWispInfo, encodeWispConnect,
+  WISP_FRAME, WISP_STREAM, WISP_EXTENSION, type StreamReservation,
   type RelayCounters, type WispRelay, type WispTransport, type GuardCounters,
 } from '@johnhenry/wsh/wisp';
 
@@ -52,6 +53,21 @@ async function main(): Promise<void> {
   if (r.ok) {
     try { await r.connection.openStream({ type: 'tcp', host: 'example.com', port: 443 }); } catch (e) { if (e instanceof RelayRefusal) void e.closeCode; }
   }
+  // An embedder's own rules, dialler and counts (browsermesh #490).
+  const held: StreamReservation = { release() {}, account: (_d, n) => n < 10 || 'byte-budget', opened: (lease) => lease.end('revoked', WISP_CLOSE.hostBlocked) };
+  createRelayGuard(refuseAllPolicy('no file'), {
+    dialHost: async ({ host, port, signal, timeoutMs, context }) => { void [host, port, signal.aborted, timeoutMs, context]; return { socket: {}, address: '93.184.216.34' }; },
+    authorizeDestination: async ({ context }) => context !== undefined || { reason: 'budget', closeCode: 0x49 },
+    reserve: ({ client }) => (client.kind === 'key' ? held : { reason: 'cap-total' }),
+  });
+  // @ts-expect-error -- reserve answers at once
+  createRelayGuard(refuseAllPolicy('no file'), { reserve: async () => held });
+  createWispServer({ guard, requireUdpExtension: true });
+  const frame = parseWispFrame(encodeWispConnect(1, WISP_STREAM.TCP, 443, 'example.com'));
+  if (frame.type === WISP_FRAME.CONNECT) void frame.host.length;
+  if (frame.type === WISP_FRAME.INFO) void frame.extensions[0]?.payload.byteLength;
+  void encodeWispInfo({ extensions: [{ id: WISP_EXTENSION.UDP }] });
+  if (r.ok) r.connection.end('revoked');
   void [g.streams.open, ended.reason, blocked];
 }
 void main;

@@ -61,6 +61,10 @@
       "raw": 15740,
       "gzip": 6209
     },
+    "./wisp (createRelayGuard, createWispServer only)": {
+      "raw": 40825,
+      "gzip": 14869
+    },
     "./testing (encodeRecord only)": {
       "raw": 1887,
       "gzip": 938

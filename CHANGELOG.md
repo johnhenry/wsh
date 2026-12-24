@@ -4,6 +4,19 @@
 
 ### Added
 
+- **The Wisp core and `wsh-wisp` no longer need `@mercuryworkshop/wisp-js`** (johnhenry/browsermesh#490). `createWispServer` and
+  `createWispRelay` read and write the protocol's frames themselves, so an install without that package (LGPL-3.0-or-later) serves
+  Wisp v1 and v2; the relay still needs `ws`. The same clients are served, with one difference for malformed input: an INFO whose last extension
+  claims more bytes than the frame has now ends the connection. `loadWispCodec()` still loads the package when it is installed (it stays an optional peer) and is deprecated.
+- `parseWispFrame`, `encodeWispConnect`, `encodeWispData`, `encodeWispContinue`, `encodeWispClose`, `encodeWispInfo`, `WispFrameError`,
+  `WISP_FRAME`, `WISP_STREAM`, `WISP_EXTENSION` and `WISP_HEADER_BYTES` in `@johnhenry/wsh/wisp`: those frames.
+- For an embedder of the Wisp core with rules of its own (johnhenry/browsermesh#490), all optional and each only able to narrow:
+  `reserve` on `createRelayGuard` (its own count of one more stream, asked after the guard's caps: a cap over several guards, byte and
+  time budgets); `context` on `connection.openStream`, handed to `authorizeDestination` and `reserve`; a `closeCode` in
+  `authorizeDestination`'s answer; `lease.end(reason, closeCode)` and `connection.end(reason)` to revoke; `dialHost` and `dialHostUdp` for a dialler that
+  goes from a name to a socket itself, whose reported address the guard still judges; `refused` (the addresses and their classes) on an
+  `address-refused` `RelayRefusal`; and `requireUdpExtension` on `createWispServer`. A guard still has one policy: rules per client
+  are one guard per client. The Rust guard has none of these.
 - `describeRootTypes(description, { strict: true })` and `wsh-objects-types --strict` (#219): the generated declarations also say
   what this key may **not** set or listen to, so `set(ref, ...)` and `on(ref, ...)` on such a path no longer type-check. Until now
   they did, and only the host refused. A path a wildcard `set` entry may reach stays permissive. Off by default: the text without the
@@ -43,6 +56,8 @@
 
 ### Fixed
 
+- A `dial` given to `createRelayGuard` or `createWispRelay` that refuses an address itself (address-guard's `ADDRESS_REFUSED`, or a
+  `RelayRefusal`) is now reported to the Wisp client as that refusal (`0x48`, or the refusal's own code), not as an unreachable host (`0x42`).
 - A page host listed no tool from the browser's own `document.modelContext` (#219). A browser's tool object has its fields as accessors,
   and they were copied in a way that copies none, so every such tool was dropped as nameless. They are now read by name. This path had
   only run against a fake: it now runs in Chromium 161 with `--enable-experimental-web-platform-features`, where a tool registered

@@ -4,10 +4,9 @@
  *   const server = createWispServer({ guard });
  *   const { reason } = await server.serve(transport);   // admits, handshakes, serves until either side ends
  *
- * The frames are wisp-js's (`@mercuryworkshop/wisp-js`, an optional peer dependency, loaded on the first serve): its
- * packet codec and its v2 extension classes, used unmodified. Everything else is here: the handshake, the stream table,
- * flow control, close reasons, and the calls into the guard. The session never decides policy: every stream goes through
- * `connection.openStream`, every byte through `lease.account`.
+ * The frames are frames.mjs's: no package is needed. Here are the handshake, the stream table, flow control, close reasons, and
+ * the calls into the guard. The session never decides policy: every stream goes through `connection.openStream`, every byte
+ * through `lease.account`.
  *
  * Flow control. Relay to client: destination sockets are read only while the transport's `bufferedAmount` is at or below
  * its `highWater`; above it every TCP socket of the connection is paused until the transport drains. Client to relay: Wisp
@@ -19,22 +18,12 @@
  */
 
 import { WISP_CLOSE, RelayRefusal } from './guard.mjs';
+import {
+  WISP_FRAME, WISP_STREAM, WISP_EXTENSION, WISP_HEADER_BYTES, parseWispFrame,
+  encodeWispClose, encodeWispContinue, encodeWispData, encodeWispInfo,
+} from './frames.mjs';
 
-let codecPromise = null;
-
-/** wisp-js's frame codec and extensions; a clear error when the optional package is not installed. */
-export function loadWispCodec() {
-  codecPromise ??= import('@mercuryworkshop/wisp-js/client').then(
-    (m) => ({ packet: m.packet, extensions: m.extensions }),
-    (e) => {
-      codecPromise = null;
-      throw new Error('the Wisp core needs the optional package @mercuryworkshop/wisp-js (npm install @mercuryworkshop/wisp-js)', { cause: e });
-    },
-  );
-  return codecPromise;
-}
-
-const TYPES = { 0x01: 'tcp', 0x02: 'udp' };
+const TYPES = { [WISP_STREAM.TCP]: 'tcp', [WISP_STREAM.UDP]: 'udp' };
 
 /**
  * @param {object} options
@@ -43,20 +32,22 @@ const TYPES = { 0x01: 'tcp', 0x02: 'udp' };
  * @param {number} [options.maxQueuedBytes=8388608] bytes waiting for destinations over a whole connection
  * @param {number} [options.handshakeTimeoutMs=10000] how long a v2 client has to answer INFO
  * @param {number} [options.version] 2 or 1 for every transport that does not say (a WebSocket says, by its subprotocol); default 2
+ * @param {boolean} [options.requireUdpExtension=false] v2: refuse UDP streams (0x48, counted as `udpNotNegotiated`) from a client whose INFO did not list the UDP extension
  * @param {(event: object) => void} [options.onEvent] connections and protocol errors (the guard reports streams)
  */
 export function createWispServer(options = {}) {
   if (options === null || typeof options !== 'object') throw new TypeError('createWispServer: options must be an object');
-  const { guard, bufferFrames = 32, maxQueuedBytes = 8 * 1024 * 1024, handshakeTimeoutMs = 10_000, version: defaultVersion = 2, onEvent } = options;
+  const { guard, bufferFrames = 32, maxQueuedBytes = 8 * 1024 * 1024, handshakeTimeoutMs = 10_000, version: defaultVersion = 2, requireUdpExtension = false, onEvent } = options;
   if (!guard || typeof guard.connect !== 'function') throw new TypeError('createWispServer: a guard (createRelayGuard) is required');
   if (!Number.isInteger(bufferFrames) || bufferFrames < 2 || bufferFrames > 65535) throw new TypeError('createWispServer: bufferFrames must be an integer from 2 to 65535');
   if (!Number.isInteger(maxQueuedBytes) || maxQueuedBytes < 1024) throw new TypeError('createWispServer: maxQueuedBytes must be an integer of at least 1024');
   if (!Number.isFinite(handshakeTimeoutMs) || handshakeTimeoutMs <= 0) throw new TypeError('createWispServer: handshakeTimeoutMs must be a positive number');
   if (defaultVersion !== 1 && defaultVersion !== 2) throw new TypeError('createWispServer: version must be 1 or 2');
+  if (typeof requireUdpExtension !== 'boolean') throw new TypeError('createWispServer: requireUdpExtension must be true or false');
   if (onEvent !== undefined && typeof onEvent !== 'function') throw new TypeError('createWispServer: onEvent must be a function');
 
   const live = new Set();
-  const stats = { connections: 0, served: 0, ignoredData: 0, protocolErrors: 0, droppedDatagrams: 0, grantExceeded: 0 };
+  const stats = { connections: 0, served: 0, ignoredData: 0, protocolErrors: 0, droppedDatagrams: 0, grantExceeded: 0, udpNotNegotiated: 0 };
   const emit = (event) => {
     if (!onEvent) return;
     try { onEvent(Object.freeze(event)); } catch { /* an observer's error is not the server's */ }
@@ -73,24 +64,16 @@ export function createWispServer(options = {}) {
       transport.close({ code: 1008, reason: admitted.reason });
       return { reason: admitted.reason };
     }
-    const conn = admitted.connection;
-    let codec;
-    try { codec = await loadWispCodec(); } catch (e) {
-      conn.close('error');
-      transport.close({ code: 1011, reason: 'server error' });
-      throw e;
-    }
     stats.served++;
-    return run(transport, conn, codec, v);
+    return run(transport, admitted.connection, v);
   }
 
-  function run(transport, conn, codec, version) {
-    const { WispPacket, WispBuffer, DataPayload, ContinuePayload, ClosePayload, InfoPayload, packet_types: T } = codec.packet;
-    const { UDPExtension, parse_extensions, serialize_extensions } = codec.extensions;
-    const maxData = Math.max(1, transport.maxMessageBytes - 5);
+  function run(transport, conn, version) {
+    const maxData = Math.max(1, transport.maxMessageBytes - WISP_HEADER_BYTES);
     const highWater = transport.highWater ?? 1024 * 1024;
     const streams = new Map();
     let phase = version === 2 ? 'info' : 'open';
+    let udpRefused = false; // v2 with requireUdpExtension: the client's INFO did not list UDP
     let ended = null;
     let queuedBytes = 0;
     let readingPaused = false;
@@ -103,13 +86,12 @@ export function createWispServer(options = {}) {
     stats.connections++;
     emit({ type: 'connection', client: conn.client, version });
 
-    const encode = (type, id, payload) => new WispPacket({ type, stream_id: id, payload }).serialize().bytes;
     const send = (bytes) => { if (!ended) transport.send(bytes); };
-    const sendClose = (id, reason) => send(encode(T.CLOSE, id, new ClosePayload({ reason })));
-    const sendContinue = (id, n) => send(encode(T.CONTINUE, id, new ContinuePayload({ buffer_remaining: n })));
+    const sendClose = (id, reason) => send(encodeWispClose(id, reason));
+    const sendContinue = (id, n) => send(encodeWispContinue(id, n));
     const sendData = (id, bytes) => {
       for (let at = 0; at < bytes.byteLength; at += maxData) {
-        send(encode(T.DATA, id, new DataPayload({ data: new WispBuffer(bytes.subarray(at, Math.min(at + maxData, bytes.byteLength))) })));
+        send(encodeWispData(id, bytes.subarray(at, Math.min(at + maxData, bytes.byteLength))));
       }
       if (!readingPaused && transport.bufferedAmount > highWater) pauseReading();
     };
@@ -201,6 +183,7 @@ export function createWispServer(options = {}) {
       s.socket = lease.socket;
       s.state = 'open';
       lease.onEnd(({ reason, closeCode }) => closeStream(s, closeCode, reason));
+      if (s.state === 'closed') return; // the guard or the embedder ended it before it got here
       const sock = s.socket;
       if (s.type === 'tcp') {
         sock.on('data', (chunk) => {
@@ -224,14 +207,14 @@ export function createWispServer(options = {}) {
         sock.on('close', () => closeStream(s, WISP_CLOSE.voluntary, 'remote-closed'));
         sock.on('error', () => { /* 'close' follows */ });
       }
-      for (const bytes of s.pending.splice(0)) write(s, bytes);
+      for (const bytes of s.pending.splice(0)) { if (s.state === 'closed') return; write(s, bytes); }
     }
 
-    function connect(id, payload) {
-      const type = TYPES[payload.stream_type] ?? `type-${payload.stream_type}`;
+    function connect(id, frame) {
+      const type = TYPES[frame.streamType] ?? `type-${frame.streamType}`;
       const s = { id, type, state: 'opening', lease: null, socket: null, pending: [], queuedFrames: 0, queuedBytes: 0, consumed: 0, received: 0, limit: bufferFrames };
       streams.set(id, s);
-      conn.openStream({ type, host: payload.hostname, port: payload.port }).then((lease) => {
+      conn.openStream({ type, host: frame.host, port: frame.port }).then((lease) => {
         if (s.state === 'closed' || ended) { destroy(lease.socket); lease.release('closed'); return; }
         attach(s, lease);
       }, (e) => {
@@ -260,35 +243,36 @@ export function createWispServer(options = {}) {
       if (ended) return;
       conn.frame();
       if (bytes.byteLength > transport.maxMessageBytes) { protocolError('message too large'); return; }
-      let p;
-      try { p = WispPacket.parse_all(new WispBuffer(bytes)); } catch { protocolError('malformed frame'); return; }
+      let f;
+      try { f = parseWispFrame(bytes); } catch { protocolError(phase === 'info' && bytes[0] === WISP_FRAME.INFO ? 'malformed INFO' : 'malformed frame'); return; }
       if (phase === 'info') {
-        if (p.type !== T.INFO) { protocolError('expected INFO'); return; }
+        if (f.type !== WISP_FRAME.INFO) { protocolError('expected INFO'); return; }
         clearTimeout(handshakeTimer);
-        try { parse_extensions(p.payload.extensions, serverExtensions, 'client'); } catch { protocolError('malformed INFO'); return; }
+        udpRefused = requireUdpExtension && !f.extensions.some((e) => e.id === WISP_EXTENSION.UDP);
         phase = 'open';
         sendContinue(0, bufferFrames);
         return;
       }
-      if (p.stream_id === 0) { protocolError(`frame type ${p.type} on stream 0`); return; }
-      const s = streams.get(p.stream_id);
-      switch (p.type) {
-        case T.CONNECT:
+      if (f.streamId === 0) { protocolError(`frame type ${f.type} on stream 0`); return; }
+      const s = streams.get(f.streamId);
+      switch (f.type) {
+        case WISP_FRAME.CONNECT:
           if (s) { protocolError('CONNECT for an open stream'); return; }
-          connect(p.stream_id, p.payload);
+          if (udpRefused && f.streamType === WISP_STREAM.UDP) { stats.udpNotNegotiated++; sendClose(f.streamId, WISP_CLOSE.hostBlocked); return; }
+          connect(f.streamId, f);
           return;
-        case T.DATA:
+        case WISP_FRAME.DATA:
           if (!s) { stats.ignoredData++; return; }
-          data(s, p.payload.data.bytes);
+          data(s, new Uint8Array(f.data)); // a copy: it waits for its destination, and the carrier may reuse its buffer
           return;
-        case T.CLOSE:
+        case WISP_FRAME.CLOSE:
           if (s) closeStream(s, null, 'client-closed');
           return;
-        case T.CONTINUE:
+        case WISP_FRAME.CONTINUE:
           protocolError('CONTINUE from the client');
           return;
         default:
-          protocolError(`frame type ${p.type}`);
+          protocolError(`frame type ${f.type}`);
       }
     }
 
@@ -309,9 +293,8 @@ export function createWispServer(options = {}) {
     conn.onEnd(({ reason, code }) => end(reason, code ?? 1000));
     transport.onClose((info) => end(ended ?? 'transport-closed', info?.code));
 
-    const serverExtensions = version === 2 && guard.udpAvailable ? [new UDPExtension({ server_config: {} })] : [];
     if (version === 2) {
-      send(encode(T.INFO, 0, new InfoPayload({ major_ver: 2, minor_ver: 0, extensions: serialize_extensions(serverExtensions) })));
+      send(encodeWispInfo({ extensions: guard.udpAvailable ? [{ id: WISP_EXTENSION.UDP }] : [] }));
       handshakeTimer = setTimeout(() => protocolError('handshake timed out'), handshakeTimeoutMs);
       handshakeTimer.unref?.();
     } else {

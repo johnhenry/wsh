@@ -42,7 +42,7 @@ export const README_END = '<!-- bundle-size:end -->';
 
 export function renderReadmeTable(budget) {
   const rows = Object.entries(budget.entries ?? {}).map(([name, b]) => {
-    const probe = name.match(/^(\.\S*) \((\w+) only\)$/);
+    const probe = name.match(/^(\.\S*) \((\w+(?:, \w+)*) only\)$/);
     const spec = (sub) => `@johnhenry/wsh${sub === '.' ? '' : sub.slice(1)}`;
     const label = probe ? `\`import { ${probe[2]} } from '${spec(probe[1])}'\`` : `\`${spec(name)}\` (whole entry point)`;
     return `| ${label} | ${kb(b.raw)} kB | ${kb(b.gzip)} kB |`;

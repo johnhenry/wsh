@@ -2,7 +2,7 @@
  * The Wisp core's guard (wsh #363, spec/wisp-core.md section 6): every check a relay makes, in one place, for every
  * transport. The session (session.mjs) never decides policy; this module never parses a frame.
  *
- *   const guard = createRelayGuard(policy, { lookup, dial, dialUdp, authorizeDestination, connectTimeoutMs, clock, onEvent });
+ *   const guard = createRelayGuard(policy, { lookup, dial, dialUdp, authorizeDestination, reserve, connectTimeoutMs, clock, onEvent });
  *   const r = guard.connect(transport.client);         // { ok: true, connection } | { ok: false, reason }
  *   const lease = await r.connection.openStream({ type: 'tcp', host, port });   // or throws RelayRefusal { reason, closeCode }
  *   lease.account('up', n); lease.release('closed');
@@ -10,18 +10,25 @@
  *
  * The order of the checks for one stream is the design's (section 6.1); each refuses before the next runs, so a refused
  * request costs no lookup and no dial. A name is resolved once and the address that was checked is dialled, never the name.
+ * A guard has one policy. An embedder whose clients each have their own rules makes one guard per client, and counts what they
+ * share (a cap over all of them, its own budgets) in `reserve`, which every guard of its can be given.
+ *
+ * An embedder whose own dialler takes a name (it resolves, checks and connects in one step, as address-guard's `dialChecked`
+ * does) gives it as `dialHost` / `dialHostUdp` instead of `lookup` / `dial` / `dialUdp`. The guard then judges the address that
+ * dialler says it connected to: not public, and the socket is closed and the stream refused.
+ *
  * Pure apart from the default resolver and dialler, which are address-guard's (Node, loaded when first used); a browser
  * embedder passes its own `lookup` and `dial`.
  */
 
-import { parseIp } from '../address-class.mjs';
+import { parseIp, classifyAddress } from '../address-class.mjs';
 import { resolveChecked, dialChecked, AddressGuardError } from '../address-guard.mjs';
 import {
   parseRelayPolicy, refuseAllPolicy, isCompiledRelayPolicy, portAllowed, originAllowed, keyAllowed, keyFingerprint,
   destinationAllowed, MAIL_PORTS,
 } from '../relay-policy.mjs';
 
-/** Wisp CLOSE reasons (wisp-protocol, "Close reasons"); the same numbers as wisp-js's `close_reasons`. */
+/** Wisp CLOSE reasons, as the protocol numbers them (wisp-protocol, "Close reasons"). */
 export const WISP_CLOSE = Object.freeze({
   unknown: 0x01,
   voluntary: 0x02,
@@ -51,6 +58,7 @@ export const STREAM_REFUSALS = Object.freeze({
   'cap-per-connection': WISP_CLOSE.throttled,
   'cap-per-client': WISP_CLOSE.throttled,
   'cap-total': WISP_CLOSE.throttled,
+  'not-reserved': WISP_CLOSE.throttled, // the embedder's reserve said no without a reason of its own
   'address-refused': WISP_CLOSE.hostBlocked,
   'name-not-found': WISP_CLOSE.unreachable,
   'lookup-failed': WISP_CLOSE.unreachable,
@@ -61,7 +69,7 @@ export const STREAM_REFUSALS = Object.freeze({
   aborted: WISP_CLOSE.unknown,
 });
 
-/** Why the guard ends a stream or a connection that is open. */
+/** Why the guard ends a stream or a connection that is open (an embedder that ends one gives its own reason). */
 export const END_REASONS = Object.freeze(['idle', 'cap-bytes-per-connection', 'killed', 'policy-invalid']);
 
 const DEFAULT_CONNECT_TIMEOUT_MS = 15_000;
@@ -77,6 +85,14 @@ export class RelayRefusal extends Error {
     if (detail) this.detail = detail;
   }
 }
+
+/** An embedder's no (`{ reason, closeCode, why }`, anything else is a no without a reason) as a refusal. */
+function embedderRefusal(verdict, fallback) {
+  const reason = typeof verdict?.reason === 'string' && verdict.reason ? verdict.reason : fallback;
+  return new RelayRefusal(reason, closeCodeOr(verdict?.closeCode, STREAM_REFUSALS[fallback]), verdict?.why);
+}
+
+const closeCodeOr = (code, fallback) => (Number.isInteger(code) && code >= 0 && code <= 0xff ? code : fallback);
 
 const refusal = (reason, detail) => new RelayRefusal(reason, STREAM_REFUSALS[reason] ?? WISP_CLOSE.hostBlocked, detail);
 
@@ -147,13 +163,50 @@ function destroySocket(sock) {
   try { if (typeof sock?.destroy === 'function') sock.destroy(); else sock?.close?.(); } catch { /* gone */ }
 }
 
-/** A dial error as the guard's refusal. */
+/** `resolveChecked`'s answer for an address that may not be reached, with the addresses and their classes. */
+function addressRefusal(e) {
+  const r = refusal('address-refused', e.refused?.map((a) => `${a.address} (${a.class})`).join(', '));
+  if (e.refused) r.refused = e.refused;
+  return r;
+}
+
+/** A dial error as the guard's refusal. A dialler that judges too may throw a RelayRefusal or address-guard's ADDRESS_REFUSED. */
 function dialRefusal(e) {
+  if (e instanceof RelayRefusal) return e;
   const code = e?.code;
+  if (code === 'ADDRESS_REFUSED') return addressRefusal(e);
   if (code === 'ECONNREFUSED' || code === 'CONNECTION_REFUSED') return refusal('connect-refused', code);
   if (code === 'TIMEOUT' || code === 'ETIMEDOUT') return refusal('timeout', code);
   if (code === 'ABORTED') return refusal('aborted');
+  if (code === 'NAME_NOT_FOUND' || code === 'ENOTFOUND') return refusal('name-not-found', code);
+  if (code === 'LOOKUP_FAILED' || code === 'EAI_AGAIN') return refusal('lookup-failed', code);
   return refusal('unreachable', String(code ?? e?.message ?? e));
+}
+
+/** Run an embedder's own dialler (`dialHost`): its answer, or a RelayRefusal. A socket that comes after the deadline or an abort is closed. */
+function dialByHost(own, { host, port, signal, context }, ms) {
+  return new Promise((resolve, reject) => {
+    const ac = new AbortController();
+    let done = false;
+    const finish = (settle, value) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      settle(value);
+    };
+    const giveUp = (reason) => { finish(reject, refusal(reason)); ac.abort(); };
+    const onAbort = () => giveUp('aborted');
+    const timer = setTimeout(() => giveUp('timeout'), ms);
+    timer.unref?.();
+    if (signal?.aborted) { onAbort(); return; }
+    signal?.addEventListener('abort', onAbort, { once: true });
+    Promise.resolve().then(() => own({ host, port, signal: ac.signal, timeoutMs: ms, context })).then((d) => {
+      if (!done && d?.socket && typeof d.address === 'string') { finish(resolve, d); return; }
+      destroySocket(d?.socket);
+      finish(reject, refusal('unreachable', 'the dialler gave no socket or no address'));
+    }, (e) => finish(reject, dialRefusal(e)));
+  });
 }
 
 /**
@@ -163,17 +216,27 @@ function dialRefusal(e) {
  * @param {(name: string, o: { family: 0 | 4 | 6 }) => Promise<Array<string | { address: string }>>} [options.lookup] every answer for a name; default: the system resolver (Node)
  * @param {(t: { address: string, port: number, family: 4 | 6, signal?: AbortSignal }) => Promise<object>} [options.dial] connect a TCP socket to THIS address; default: Node's net, through address-guard
  * @param {(t: { address: string, port: number, family: 4 | 6, signal?: AbortSignal }) => Promise<object>} [options.dialUdp] the same for a datagram socket; absent: UDP is refused whatever the policy says
- * @param {(d: { client: object, type: 'tcp' | 'udp', host: string, port: number }) => boolean | { reason: string } | Promise<boolean | { reason: string }>} [options.authorizeDestination] an embedder's own rule; it can only narrow
+ * @param {(t: { host: string, port: number, signal: AbortSignal, timeoutMs: number, context?: unknown }) => Promise<{ socket: object, address: string, class?: string }>} [options.dialHost]
+ *   instead of `lookup` and `dial`: resolve `host` once, check, connect over TCP to an address that was checked, and say which. The guard judges that address again
+ * @param {(t: { host: string, port: number, signal: AbortSignal, timeoutMs: number, context?: unknown }) => Promise<{ socket: object, address: string, class?: string }>} [options.dialHostUdp] the same for a datagram socket, instead of `dialUdp`
+ * @param {(d: { client: object, type: 'tcp' | 'udp', host: string, port: number, context?: unknown }) => boolean | { reason: string, closeCode?: number } | Promise<boolean | { reason: string, closeCode?: number }>} [options.authorizeDestination] an embedder's own rule; it can only narrow. `context` is what `openStream` was given
+ * @param {(d: { client: object, type: 'tcp' | 'udp', host: string, port: number, context?: unknown }) => { release(reason?: string): void, account?(direction: 'up' | 'down', bytes: number): boolean | string, opened?(lease: object): void } | { reason: string, closeCode?: number }} [options.reserve]
+ *   an embedder's own count of one more stream, asked after the guard's caps and before the lookup; it can only narrow. It answers at
+ *   once (never a promise), with what it holds: `release` is called exactly once, when the stream ends or fails to open; `account`
+ *   may end the stream by not returning true (a string is the reason); `opened` gets the lease, whose `end(reason, closeCode)` ends it
  * @param {number} [options.connectTimeoutMs=15000] the lookup and the connects of one stream, together
  * @param {{ now(): number }} [options.clock] for the idle cut; tests pass one they move by hand and call `sweep()`
  * @param {(event: object) => void} [options.onEvent] one record per admit, refusal, open, end; never contents
  */
 export function createRelayGuard(policy, options = {}) {
   if (options === null || typeof options !== 'object') throw new TypeError('createRelayGuard: options must be an object');
-  const { lookup, dial, dialUdp, authorizeDestination, onEvent, connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT_MS } = options;
-  for (const [name, fn] of [['lookup', lookup], ['dial', dial], ['dialUdp', dialUdp], ['authorizeDestination', authorizeDestination], ['onEvent', onEvent]]) {
+  const { lookup, dial, dialUdp, dialHost, dialHostUdp, authorizeDestination, reserve, onEvent, connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT_MS } = options;
+  for (const [name, fn] of [['lookup', lookup], ['dial', dial], ['dialUdp', dialUdp], ['dialHost', dialHost], ['dialHostUdp', dialHostUdp], ['authorizeDestination', authorizeDestination], ['reserve', reserve], ['onEvent', onEvent]]) {
     if (fn !== undefined && typeof fn !== 'function') throw new TypeError(`createRelayGuard: ${name} must be a function`);
   }
+  if (dialHost && (lookup || dial)) throw new TypeError('createRelayGuard: give dialHost, or lookup and dial, not both');
+  if (dialHostUdp && dialUdp) throw new TypeError('createRelayGuard: give dialHostUdp or dialUdp, not both');
+  const hasUdp = Boolean(dialUdp ?? dialHostUdp);
   if (!Number.isFinite(connectTimeoutMs) || connectTimeoutMs <= 0) throw new TypeError('createRelayGuard: connectTimeoutMs must be a positive number');
   const clock = options.clock ?? { now: () => Date.now() };
   if (typeof clock.now !== 'function') throw new TypeError('createRelayGuard: clock must have a now() method');
@@ -301,6 +364,11 @@ export function createRelayGuard(policy, options = {}) {
       frame() { c.lastFrame = clock.now(); },
       /** The guard ends this connection (kill, the byte cap, the idle cut, a broken reload): `cb({ reason, code })`. */
       onEnd(cb) { endHandlers.push(cb); },
+      /**
+       * An embedder ends this connection for its own reason (a revoked grant): every stream is told (CLOSE 0x48), then the
+       * session closes the carrier with `code`.
+       */
+      end(reason = 'ended', code = 1008) { c.end(String(reason), code); },
       openStream: (req) => openStream(c, req),
       /** The transport is gone: release everything it held. */
       close(reason = 'closed') {
@@ -314,7 +382,7 @@ export function createRelayGuard(policy, options = {}) {
   }
 
   async function openStream(c, req) {
-    const { type, port, signal } = req ?? {};
+    const { type, port, signal, context } = req ?? {};
     const detail = { client: c.client, stream: type, host: req?.host, port };
     const refuse = (reason, why) => {
       const e = reason instanceof RelayRefusal ? reason : refusal(reason, why);
@@ -327,7 +395,7 @@ export function createRelayGuard(policy, options = {}) {
     if (p.refuseAll) refuse('no-policy', p.reason);
     if (type !== 'tcp' && type !== 'udp') refuse('invalid-host', `stream type ${JSON.stringify(type)}`);
     // 1. UDP off
-    if (type === 'udp' && (!p.udp || !dialUdp)) refuse('udp-off');
+    if (type === 'udp' && (!p.udp || !hasUdp)) refuse('udp-off');
     // 2. mail ports, whatever the policy lists
     if (!Number.isInteger(port) || port < 1 || port > 65535) refuse('port-refused', String(port));
     if (MAIL_PORTS.includes(port)) refuse('mail-port');
@@ -342,25 +410,32 @@ export function createRelayGuard(policy, options = {}) {
     // 6. the embedder's own rule
     if (authorizeDestination) {
       let verdict;
-      try { verdict = await authorizeDestination({ client: c.client, type, host, port }); } catch (e) { verdict = { reason: 'not-authorized', why: String(e?.message ?? e) }; }
+      try { verdict = await authorizeDestination({ client: c.client, type, host, port, context }); } catch (e) { verdict = { reason: 'not-authorized', why: String(e?.message ?? e) }; }
       if (killed || c.ended) refuse('killed');
-      if (verdict !== true) {
-        const reason = typeof verdict?.reason === 'string' && verdict.reason ? verdict.reason : 'not-authorized';
-        refuse(new RelayRefusal(reason, WISP_CLOSE.hostBlocked, verdict?.why));
-      }
+      if (verdict !== true) refuse(embedderRefusal(verdict, 'not-authorized'));
     }
     // 7. stream caps, reserved now so that streams opening at once cannot pass them together
     const caps = p.caps;
     if (c.streams.size + c.opening >= caps.streamsPerConnection) refuse('cap-per-connection');
     if ((streamsOf.get(c.key) ?? 0) >= caps.perClient) refuse('cap-per-client');
     if (reserved >= caps.total) refuse('cap-total');
+    let reservation = null;
+    if (reserve) {
+      let r;
+      try { r = reserve({ client: c.client, type, host, port, context }); } catch (e) { r = { reason: 'not-reserved', why: String(e?.message ?? e) }; }
+      if (typeof r?.release !== 'function') refuse(embedderRefusal(r, 'not-reserved'));
+      reservation = r;
+      // The embedder may have killed the guard or ended the connection from inside reserve: what it holds goes back.
+      if (killed || c.ended) { releaseReservation(reservation, 'killed'); refuse('killed'); }
+    }
     c.opening++;
     reserved++;
     streamsOf.set(c.key, (streamsOf.get(c.key) ?? 0) + 1);
     let held = true;
-    const unreserve = () => {
+    const unreserve = (reason) => {
       if (!held) return;
       held = false;
+      if (reservation) releaseReservation(reservation, reason);
       c.opening--;
       reserved--;
       const n = (streamsOf.get(c.key) ?? 1) - 1;
@@ -375,16 +450,39 @@ export function createRelayGuard(policy, options = {}) {
       if (hosts && hosts.size === 0) hostsOf.delete(c.key);
       claimed = null;
     };
+    const claim = (addr) => {
+      const hosts = hostsOf.get(c.key) ?? new Map();
+      if ((hosts.get(addr) ?? 0) >= current.caps.perHost) return false;
+      hosts.set(addr, (hosts.get(addr) ?? 0) + 1);
+      hostsOf.set(c.key, hosts);
+      claimed = addr;
+      return true;
+    };
     const started = clock.now();
     const deadlineMs = connectTimeoutMs;
     try {
+      const own = type === 'udp' ? dialHostUdp : dialHost;
+      if (own) {
+        // 8-10 in the embedder's hands: one step from the name to a socket. An address that was named is judged before it is
+        // dialled; for a name, what the dialler connected to is judged after.
+        if (parseIp(host) && classifyAddress(host) !== 'public') throw addressRefusal({ refused: [{ address: host, class: classifyAddress(host) }] });
+        const d = await dialByHost(own, { host, port, signal, context }, deadlineMs);
+        const cls = classifyAddress(d.address);
+        const judged = cls !== 'public' ? cls : d.class ?? cls;
+        try {
+          if (killed || c.ended) throw refusal('killed');
+          if (judged !== 'public') throw addressRefusal({ refused: [{ address: d.address, class: judged }] });
+          if (!claim(d.address.toLowerCase())) throw refusal('cap-per-host');
+        } catch (e) { destroySocket(d.socket); throw e; }
+        return makeLease(c, { socket: d.socket, address: d.address, family: parseIp(d.address).v, class: judged, type, host, port }, unreserve, unclaim, reservation);
+      }
       // 8. resolve once; every answer must be public (refuseMixed)
       let candidates;
       try {
         candidates = await resolveChecked(host, { lookup, timeoutMs: deadlineMs, refuseMixed: true, signal });
       } catch (e) {
         if (e instanceof AddressGuardError) {
-          if (e.code === 'ADDRESS_REFUSED') throw refusal('address-refused', e.refused?.map((r) => `${r.address} (${r.class})`).join(', '));
+          if (e.code === 'ADDRESS_REFUSED') throw addressRefusal(e);
           if (e.code === 'NAME_NOT_FOUND') throw refusal('name-not-found');
           if (e.code === 'TIMEOUT') throw refusal('timeout', 'name lookup');
           if (e.code === 'ABORTED') throw refusal('aborted');
@@ -398,11 +496,7 @@ export function createRelayGuard(policy, options = {}) {
       let throttled = false;
       for (const cand of candidates) {
         const addr = cand.address.toLowerCase();
-        const hosts = hostsOf.get(c.key) ?? new Map();
-        if ((hosts.get(addr) ?? 0) >= current.caps.perHost) { throttled = true; continue; }
-        hosts.set(addr, (hosts.get(addr) ?? 0) + 1);
-        hostsOf.set(c.key, hosts);
-        claimed = addr;
+        if (!claim(addr)) { throttled = true; continue; }
         const remaining = deadlineMs - (clock.now() - started);
         if (remaining <= 0) { last = refusal('timeout'); break; }
         let socket;
@@ -415,24 +509,24 @@ export function createRelayGuard(policy, options = {}) {
         } catch (e) {
           unclaim();
           last = dialRefusal(e);
-          if (last.reason === 'aborted') break;
+          if (last.reason === 'aborted' || e instanceof RelayRefusal) break; // given up, or the dialler's own no: no other answer is tried
           continue;
         }
         if (killed || c.ended) { destroySocket(socket); unclaim(); throw refusal('killed'); }
-        return makeLease(c, { socket, address: cand.address, family: cand.family, class: cand.class, type, host, port }, unreserve, unclaim);
+        return makeLease(c, { socket, address: cand.address, family: cand.family, class: cand.class, type, host, port }, unreserve, unclaim, reservation);
       }
       if (last) throw last;
       if (throttled) throw refusal('cap-per-host');
       throw refusal('unreachable');
     } catch (e) {
       unclaim();
-      unreserve();
+      unreserve(e?.reason ?? 'error');
       if (e instanceof RelayRefusal) refuse(e);
       throw e;
     }
   }
 
-  function makeLease(c, info, unreserve, unclaim) {
+  function makeLease(c, info, unreserve, unclaim, reservation) {
     c.opening--;
     totals.opened++;
     totals[info.type]++;
@@ -440,6 +534,8 @@ export function createRelayGuard(policy, options = {}) {
     stats.streams++;
     const endHandlers = [];
     let released = false;
+    let endedAs = null; // { reason, closeCode }, once the guard or the embedder has ended it
+    const tell = (h) => { try { h(endedAs); } catch { /* the session's */ } };
     const who = c.client;
     const lease = {
       ...info,
@@ -448,10 +544,17 @@ export function createRelayGuard(policy, options = {}) {
       /**
        * Count `n` bytes moved in `direction` ('up': client to destination, 'down': back). False when that would pass the
        * connection's `bytesPerConnection`: the connection is then ended (every stream 0x49) and the bytes must be dropped.
+       * False too when the embedder's reservation does not take them: this stream is then ended (0x49).
        */
       account(direction, n) {
         if (released || c.ended) return false;
         if (c.bytes + n > current.caps.bytesPerConnection) { c.end('cap-bytes-per-connection', 1008); return false; }
+        if (reservation?.account) {
+          let ok;
+          try { ok = reservation.account(direction, n); } catch { ok = false; }
+          if (ok !== true) { lease.end(typeof ok === 'string' && ok ? ok : 'not-reserved', WISP_CLOSE.throttled); return false; }
+          if (released || c.ended) return false; // the embedder ended it from inside account
+        }
         c.bytes += n;
         lease.lastActivity = clock.now();
         c.lastFrame = lease.lastActivity;
@@ -460,31 +563,33 @@ export function createRelayGuard(policy, options = {}) {
       },
       /** Activity without bytes (a CONTINUE sent, a datagram dropped): not idle. */
       touch() { lease.lastActivity = clock.now(); },
-      /** The guard ends this stream: `cb({ reason, closeCode })`. */
-      onEnd(cb) { endHandlers.push(cb); },
-      /** Called by the guard: tell the session, then release. */
-      end(reason, closeCode) {
-        if (released) return;
+      /** The guard or the embedder ends this stream: `cb({ reason, closeCode })`, at once if it already has. */
+      onEnd(cb) { endHandlers.push(cb); if (endedAs) tell(cb); },
+      /** End this stream: tell the session (which sends CLOSE `closeCode` and closes the socket), then release. */
+      end(reason = 'ended', closeCode = WISP_CLOSE.unknown) {
+        if (released || endedAs) return;
+        endedAs = { reason, closeCode: closeCodeOr(closeCode, WISP_CLOSE.unknown) };
         countEnd('streams', reason);
         emit({ type: 'ended', scope: 'stream', reason, client: who, stream: info.type, host: info.host, port: info.port, address: info.address });
-        for (const h of endHandlers) { try { h({ reason, closeCode }); } catch { /* the session's */ } }
+        for (const h of [...endHandlers]) tell(h);
         lease.release(reason);
       },
       /** The stream is over (either side closed it, or the guard ended it). Idempotent. */
-      release() {
+      release(reason = 'closed') {
         if (released) return;
         released = true;
         c.streams.delete(lease);
         leases.delete(lease);
         stats.streams--;
         c.opening++; // unreserve() takes it back off
-        unreserve();
+        unreserve(reason);
         unclaim();
       },
     };
     c.streams.add(lease);
     leases.add(lease);
     emit({ type: 'opened', client: who, stream: info.type, host: info.host, port: info.port, address: info.address, class: info.class });
+    if (reservation?.opened) { try { reservation.opened(lease); } catch { /* the embedder's */ } }
     return lease;
   }
 
@@ -541,7 +646,7 @@ export function createRelayGuard(policy, options = {}) {
   return {
     get policy() { return current; },
     get killed() { return killed !== null; },
-    get udpAvailable() { return !killed && !current.refuseAll && current.udp && typeof dialUdp === 'function'; },
+    get udpAvailable() { return !killed && !current.refuseAll && current.udp && hasUdp; },
     admit,
     check,
     connect,
@@ -550,6 +655,10 @@ export function createRelayGuard(policy, options = {}) {
     counters,
     sweep,
   };
+}
+
+function releaseReservation(reservation, reason) {
+  try { reservation.release(reason); } catch { /* the embedder's */ }
 }
 
 /** A client as an event carries it: the verified identity, never anything the client wrote in a frame. */

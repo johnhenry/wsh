@@ -1,6 +1,6 @@
 # wsh examples
 
-Small, self-contained, runnable demonstrations of wsh behavior. Every example runs headless under plain Node (>= 26, as `package.json` `engines` says) and contacts no other machine. Most simulate the protocol peers in-process, exchanging the same wire bytes a real transport would carry. Three use an optional peer package that `npm install` provides in a clone: examples 10 and 12 start a real server on loopback (`ws`), and example 13 uses the Wisp frame codec (`@mercuryworkshop/wisp-js`).
+Small, self-contained, runnable demonstrations of wsh behavior. Every example runs headless under plain Node (>= 26, as `package.json` `engines` says) and contacts no other machine. Most simulate the protocol peers in-process, exchanging the same wire bytes a real transport would carry. Two use an optional peer package that `npm install` provides in a clone: examples 10 and 12 start a real server on loopback (`ws`).
 
 Run one with `npm run example:01` (etc.), or all of them with `npm run examples` (every `examples/[0-9]*.mjs`, which CI runs).
 
