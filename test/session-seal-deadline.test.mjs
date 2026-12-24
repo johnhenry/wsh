@@ -9,6 +9,9 @@ import { createConnectionFactory } from '@johnhenry/wsh/host';
 import { generateKeyPair, exportPublicKeySSH } from '@johnhenry/wsh';
 import { REFUSAL_REASONS } from '../src/refusal.mjs';
 
+/** The real clock, taken before any test mocks it. */
+const realSetTimeout = globalThis.setTimeout;
+
 const echo = { echo: (d) => { d.readable.pipeTo(d.writable).catch(() => {}); } };
 
 async function setup(hostOptions) {
@@ -28,13 +31,14 @@ const settle = async () => { for (let i = 0; i < 50; i++) await new Promise((r) 
 
 /**
  * The key exchange itself yields to the event loop with `setTimeout(..., 0)` (e2e-exchange.mjs), which a mocked clock does not run: advance it
- * 1 ms at a time (far inside any deadline here) until `promise` settles.
+ * 1 ms at a time until `promise` settles. Each step waits a real millisecond, so the mocked clock never runs ahead of the real one and a slow
+ * machine cannot reach a deadline here while the cryptography is still working.
  */
 async function untilDone(promise) {
   let settled = false;
   const watched = promise.finally(() => { settled = true; });
   watched.catch(() => {});
-  while (!settled) { mock.timers.tick(1); await new Promise((r) => setImmediate(r)); }
+  while (!settled) { mock.timers.tick(1); await new Promise((r) => realSetTimeout(r, 1)); }
   return watched;
 }
 
@@ -95,11 +99,13 @@ describe('sealed-session deadline (#244)', { timeout: 30_000 }, () => {
 
   it('a client that seals promptly is not dropped, past the deadline', async () => {
     mock.timers.enable({ apis: ['setTimeout'] });
-    const { keyPair, host, refused } = await setup({ sealSession: 'require' });
+    const hostSealed = Promise.withResolvers();
+    const { keyPair, host, refused } = await setup({ sealSession: 'require', onSealed: hostSealed.resolve });
     try {
       const client = await untilDone(host.connect({ username: 'u', keyPair, sealSession: true }));
       assert.equal(client.sessionSealed, true);
-      await settle(); // the host finishes its side of the exchange (it replies, then records the seal)
+      // The client may be done first: when it sends the last message of the exchange, the host still has to derive the key from it (#393).
+      await untilDone(hostSealed.promise);
       mock.timers.tick(10 * 60 * 1000);
       await settle();
       assert.equal(client.state, 'authenticated');
