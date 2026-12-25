@@ -262,9 +262,9 @@ fn install_rustls_crypto_provider() {
 
 impl TransportSession for WebTransportSession {
     async fn send_control(&mut self, data: &[u8]) -> WshResult<()> {
-        let frame = frame_helpers::encode_raw(data);
+        // `data` is a whole frame: the callers build it with `frame_encode`, which writes the length prefix.
         self.control_send
-            .write_all(&frame)
+            .write_all(data)
             .await
             .map_err(|e| WshError::Transport(format!("control send error: {e}")))?;
         Ok(())
@@ -349,17 +349,6 @@ pub fn normalize_webtransport_url(url: &str) -> WshResult<String> {
         Err(WshError::Transport(format!(
             "invalid WebTransport URL: {url}"
         )))
-    }
-}
-
-/// Helper to encode raw bytes into a length-prefixed frame (used for control messages).
-mod frame_helpers {
-    pub fn encode_raw(data: &[u8]) -> Vec<u8> {
-        let len = data.len() as u32;
-        let mut frame = Vec::with_capacity(4 + data.len());
-        frame.extend_from_slice(&len.to_be_bytes());
-        frame.extend_from_slice(data);
-        frame
     }
 }
 
