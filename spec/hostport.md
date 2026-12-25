@@ -63,7 +63,10 @@ block with a port (`0.0.0.0/0:443`), knowing that a rule naming a range also ope
 - `*.domain` matches any name below the domain, at any depth, never the domain itself: `*.example.com` matches `a.example.com`
   and `a.b.example.com`, not `example.com`, `evilexample.com` or `example.com.evil.net`.
 - An address matches a destination that names that address.
-- A CIDR block matches an address inside it. An IPv4 block does not match the IPv4-mapped form of an address.
+- A CIDR block matches an address inside it. An IPv4-mapped address is the IPv4 address it carries, in
+  the pattern and in the destination: `10.0.0.0/8` and `::ffff:0:0/96` match `::ffff:10.0.0.1`, `::/0` does not. A NAT64 or 6to4 address
+  that carries an IPv4 address which is not public is matched only by a block inside `64:ff9b::/96` or `2002::/16`, not by a wider one
+  ([`address-rules.vectors.json`](address-rules.vectors.json)).
 - A port range includes both ends.
 - A trailing dot on the requested name is ignored by `relay-destination` and `gateway-rule`; `capability` compares it as written.
 - `relay-destination` and `gateway-rule` compare addresses as addresses; `capability` compares their text, so another spelling of
