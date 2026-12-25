@@ -10,8 +10,10 @@
 //! - stdin that is a pipe or a file (not a terminal) on a host advertising
 //!   `exec-pipes`: the command runs on plain pipes, so its stdout and stderr stay apart
 //!   and the end of stdin reaches it as EOF.
-//! - stdin that is a pipe or a file on a host without `exec-pipes`: the bytes are
-//!   forwarded, but such a host has no way to be told that stdin ended.
+//! - stdin that is a pipe or a file on a host that opens a data stream for the command (a
+//!   listening npm host): the end of stdin is the end of our side of that stream.
+//! - stdin that is a pipe or a file on a host with neither: the bytes are forwarded, but
+//!   such a host has no way to be told that stdin ended.
 //! - stdin that is a terminal and no `--tty`: nothing is forwarded (the command runs as
 //!   it always did, on the host's terminal); use `--tty` or `wsh connect` to type to it.
 
@@ -80,6 +82,8 @@ pub async fn run(
 
     forward_signals(session.clone());
 
+    // Why the output ended early, if it did.
+    let mut lost = None;
     if want_tty {
         // A terminal for the command: raw keys out, output and resizes handled by the
         // same loop `wsh connect` runs, without its banners.
@@ -88,7 +92,7 @@ pub async fn run(
         if !stdin_is_tty {
             forward_stdin(session.clone());
         }
-        copy_output(&session).await?;
+        lost = copy_output(&session).await?;
     }
 
     // On a data stream the output ends before the host's `Exit` arrives on the control stream (#405).
@@ -100,6 +104,8 @@ pub async fn run(
     let _ = client.disconnect().await;
 
     let code = match exit_code {
+        // The command may have succeeded, but not all of its output is here.
+        Some(0) if lost.is_some() => 255,
         Some(code) => code,
         // Every status is the command's to use, so the host's own end of the session (wsh #349)
         // keeps 255 and is told apart by what is said.
@@ -117,6 +123,9 @@ pub async fn run(
             }
         },
     };
+    if let Some(reason) = lost {
+        eprintln!("wsh: the output ended early: {reason}");
+    }
     if code != 0 {
         eprintln!("wsh: remote command exited with code {code}");
     }
@@ -127,25 +136,23 @@ pub async fn run(
     std::process::exit(code);
 }
 
-/// Copy the command's stdout and stderr to ours until both end.
+/// Copy the command's stdout and stderr to ours until both end. The answer is why the connection cut one of them short,
+/// if it did; an error is one of ours, writing them.
 ///
 /// The handles are not `.lock()`ed: a lock held across an `await` blocks every other
 /// thread that prints (the client's own `eprintln!` for an exit, the tracing output),
 /// and the client's dispatch loop is one of them -- it would wait for a lock that this
 /// task releases only after the dispatch loop delivers the data.
-async fn copy_output(session: &Arc<WshSession>) -> Result<()> {
+async fn copy_output(session: &Arc<WshSession>) -> Result<Option<String>> {
     let stdout_side = async {
         let mut stdout = std::io::stdout();
         let mut buf = vec![0u8; OUTPUT_BUFFER];
         loop {
-            let n = session
-                .read(&mut buf)
-                .await
-                .map_err(|e| anyhow::anyhow!("{e}"))
-                .context("failed reading exec output")?;
-            if n == 0 {
-                return Ok::<(), anyhow::Error>(());
-            }
+            let n = match session.read(&mut buf).await {
+                Ok(0) => return Ok::<_, anyhow::Error>(None),
+                Ok(n) => n,
+                Err(e) => return Ok(Some(e.to_string())),
+            };
             stdout
                 .write_all(&buf[..n])
                 .context("failed writing exec output")?;
@@ -158,14 +165,11 @@ async fn copy_output(session: &Arc<WshSession>) -> Result<()> {
         let mut stderr = std::io::stderr();
         let mut buf = vec![0u8; OUTPUT_BUFFER];
         loop {
-            let n = session
-                .read_stderr(&mut buf)
-                .await
-                .map_err(|e| anyhow::anyhow!("{e}"))
-                .context("failed reading exec stderr")?;
-            if n == 0 {
-                return Ok::<(), anyhow::Error>(());
-            }
+            let n = match session.read_stderr(&mut buf).await {
+                Ok(0) => return Ok::<_, anyhow::Error>(None),
+                Ok(n) => n,
+                Err(e) => return Ok(Some(e.to_string())),
+            };
             stderr
                 .write_all(&buf[..n])
                 .context("failed writing exec stderr")?;
@@ -173,7 +177,7 @@ async fn copy_output(session: &Arc<WshSession>) -> Result<()> {
         }
     };
     let (out, err) = tokio::join!(stdout_side, stderr_side);
-    out.and(err)
+    Ok(out?.or(err?))
 }
 
 /// Send local stdin to the command, and its end as EOF where the host can take it.

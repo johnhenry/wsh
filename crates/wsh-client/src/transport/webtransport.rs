@@ -11,7 +11,7 @@ use wtransport::{ClientConfig, Connection, Endpoint, RecvStream, SendStream};
 
 use wsh_core::codec::FrameDecoder;
 use wsh_core::error::{WshError, WshResult};
-use wsh_core::transport::{ByteStream, IdentifiedStream, TransportSession};
+use wsh_core::transport::{ByteReader, ByteStream, ByteWriter, IdentifiedStream, TransportSession};
 
 /// The frames of the control stream: bytes in, whole frames out one at a time. A single read can complete several frames,
 /// so the ones not yet handed on are kept (taking only the first of what a read decoded would drop the rest).
@@ -39,8 +39,21 @@ impl ControlFrames {
 
 /// A WebTransport bidirectional stream wrapped as a `ByteStream`.
 struct WebTransportStream {
-    send: SendStream,
-    recv: RecvStream,
+    send: WebTransportWriter,
+    recv: WebTransportReader,
+}
+
+struct WebTransportReader(RecvStream);
+
+struct WebTransportWriter(SendStream);
+
+impl WebTransportStream {
+    fn new(send: SendStream, recv: RecvStream) -> Self {
+        Self {
+            send: WebTransportWriter(send),
+            recv: WebTransportReader(recv),
+        }
+    }
 }
 
 impl ByteStream for WebTransportStream {
@@ -48,21 +61,47 @@ impl ByteStream for WebTransportStream {
         &'a mut self,
         buf: &'a mut [u8],
     ) -> Pin<Box<dyn Future<Output = WshResult<usize>> + Send + 'a>> {
-        Box::pin(async move {
-            match self.recv.read(buf).await {
-                Ok(Some(n)) => Ok(n),
-                Ok(None) => Ok(0),
-                Err(e) => Err(WshError::Transport(format!("WebTransport read error: {e}"))),
-            }
-        })
+        self.recv.read(buf)
     }
 
     fn write_all<'a>(
         &'a mut self,
         data: &'a [u8],
     ) -> Pin<Box<dyn Future<Output = WshResult<()>> + Send + 'a>> {
+        self.send.write_all(data)
+    }
+
+    fn close(&mut self) -> Pin<Box<dyn Future<Output = WshResult<()>> + Send + '_>> {
+        self.send.close()
+    }
+
+    fn split(self: Box<Self>) -> (Box<dyn ByteReader>, Box<dyn ByteWriter>) {
+        (Box::new(self.recv), Box::new(self.send))
+    }
+}
+
+impl ByteReader for WebTransportReader {
+    fn read<'a>(
+        &'a mut self,
+        buf: &'a mut [u8],
+    ) -> Pin<Box<dyn Future<Output = WshResult<usize>> + Send + 'a>> {
         Box::pin(async move {
-            self.send
+            match self.0.read(buf).await {
+                Ok(Some(n)) => Ok(n),
+                Ok(None) => Ok(0),
+                Err(e) => Err(WshError::Transport(format!("WebTransport read error: {e}"))),
+            }
+        })
+    }
+}
+
+impl ByteWriter for WebTransportWriter {
+    fn write_all<'a>(
+        &'a mut self,
+        data: &'a [u8],
+    ) -> Pin<Box<dyn Future<Output = WshResult<()>> + Send + 'a>> {
+        Box::pin(async move {
+            self.0
                 .write_all(data)
                 .await
                 .map_err(|e| WshError::Transport(format!("WebTransport write error: {e}")))
@@ -71,7 +110,7 @@ impl ByteStream for WebTransportStream {
 
     fn close(&mut self) -> Pin<Box<dyn Future<Output = WshResult<()>> + Send + '_>> {
         Box::pin(async move {
-            self.send
+            self.0
                 .finish()
                 .await
                 .map_err(|e| WshError::Transport(format!("WebTransport close error: {e}")))?;
@@ -249,7 +288,7 @@ impl WebTransportSession {
                     })?;
                 Ok(IdentifiedStream {
                     id: next.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-                    stream: Box::new(WebTransportStream { send, recv }),
+                    stream: Box::new(WebTransportStream::new(send, recv)),
                 })
             }
         })
@@ -306,7 +345,7 @@ impl TransportSession for WebTransportSession {
 
         Ok(IdentifiedStream {
             id,
-            stream: Box::new(WebTransportStream { send, recv }),
+            stream: Box::new(WebTransportStream::new(send, recv)),
         })
     }
 
@@ -322,7 +361,7 @@ impl TransportSession for WebTransportSession {
 
         Ok(IdentifiedStream {
             id,
-            stream: Box::new(WebTransportStream { send, recv }),
+            stream: Box::new(WebTransportStream::new(send, recv)),
         })
     }
 

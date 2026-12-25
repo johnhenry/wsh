@@ -3336,7 +3336,7 @@ mod tests {
     use crate::session::ControlAction;
     use crate::session::WshSession;
     use crate::stream_frame::CoalesceOverride;
-    use wsh_core::transport::ByteStream;
+    use wsh_core::transport::{ByteReader, ByteStream, ByteWriter};
     use wsh_core::WshResult;
 
     // ── waiter selection (#139) ──────────────────────────────────────
@@ -4239,12 +4239,37 @@ mod tests {
     /// between them (as opposed to the mpsc-based `ControlAction` relay
     /// the virtual-mode tests above use).
     struct DuplexByteStream {
-        inner: tokio::io::DuplexStream,
+        reader: DuplexReader,
+        writer: DuplexWriter,
+    }
+
+    struct DuplexReader {
+        inner: tokio::io::ReadHalf<tokio::io::DuplexStream>,
+    }
+
+    struct DuplexWriter {
+        inner: tokio::io::WriteHalf<tokio::io::DuplexStream>,
         /// If set, every byte slice passed to `write_all` is appended here
         /// before being written to `inner` -- lets a test assert on the
         /// exact bytes that crossed the "wire" (e.g. that plaintext never
         /// appears in it), independent of what the peer decodes.
         recorded: Option<Arc<std::sync::Mutex<Vec<u8>>>>,
+    }
+
+    impl DuplexByteStream {
+        fn boxed(
+            stream: tokio::io::DuplexStream,
+            recorded: Option<Arc<std::sync::Mutex<Vec<u8>>>>,
+        ) -> Box<dyn ByteStream> {
+            let (reader, writer) = tokio::io::split(stream);
+            Box::new(Self {
+                reader: DuplexReader { inner: reader },
+                writer: DuplexWriter {
+                    inner: writer,
+                    recorded,
+                },
+            })
+        }
     }
 
     impl ByteStream for DuplexByteStream {
@@ -4253,10 +4278,41 @@ mod tests {
             buf: &'a mut [u8],
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = WshResult<usize>> + Send + 'a>>
         {
+            self.reader.read(buf)
+        }
+
+        fn write_all<'a>(
+            &'a mut self,
+            data: &'a [u8],
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = WshResult<()>> + Send + 'a>>
+        {
+            self.writer.write_all(data)
+        }
+
+        fn close(
+            &mut self,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = WshResult<()>> + Send + '_>>
+        {
+            self.writer.close()
+        }
+
+        fn split(self: Box<Self>) -> (Box<dyn ByteReader>, Box<dyn ByteWriter>) {
+            (Box::new(self.reader), Box::new(self.writer))
+        }
+    }
+
+    impl ByteReader for DuplexReader {
+        fn read<'a>(
+            &'a mut self,
+            buf: &'a mut [u8],
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = WshResult<usize>> + Send + 'a>>
+        {
             use tokio::io::AsyncReadExt;
             Box::pin(async move { Ok(self.inner.read(buf).await?) })
         }
+    }
 
+    impl ByteWriter for DuplexWriter {
         fn write_all<'a>(
             &'a mut self,
             data: &'a [u8],
@@ -4283,6 +4339,76 @@ mod tests {
                 Ok(())
             })
         }
+    }
+
+    /// The input of a stream-mode session does not wait for its output (#405): a write goes out while a read waits, the
+    /// end of the input reaches the peer, and the output that follows is still read.
+    #[tokio::test]
+    async fn a_stream_session_writes_and_ends_its_input_while_a_read_waits() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (near, mut peer) = tokio::io::duplex(1024);
+        let (control_tx, _control_rx) = mpsc::channel(16);
+        let session = Arc::new(WshSession::new_stream(
+            1,
+            ChannelKind::Exec,
+            DuplexByteStream::boxed(near, None),
+            control_tx,
+            vec![],
+        ));
+        let reading = session.clone();
+        let output = tokio::spawn(async move {
+            let mut out = Vec::new();
+            let mut buf = [0u8; 256];
+            loop {
+                match reading.read(&mut buf).await.unwrap() {
+                    0 => return out,
+                    n => out.extend_from_slice(&buf[..n]),
+                }
+            }
+        });
+        tokio::task::yield_now().await; // the read is waiting now
+        let within = Duration::from_secs(5);
+        tokio::time::timeout(within, session.write(b"input"))
+            .await
+            .expect("a write must not wait for the read")
+            .unwrap();
+        assert!(session.close_stdin().await.unwrap());
+        assert!(
+            session.close_stdin().await.unwrap(),
+            "a second end is harmless"
+        );
+        assert!(session.write(b"late").await.is_err());
+        let mut input = Vec::new();
+        tokio::time::timeout(within, peer.read_to_end(&mut input))
+            .await
+            .expect("the end of the input must arrive")
+            .unwrap();
+        assert_eq!(input, b"input");
+        peer.write_all(b"output").await.unwrap();
+        drop(peer);
+        assert_eq!(output.await.unwrap(), b"output");
+    }
+
+    /// A write the peer does not take ends with the session instead of holding up its close.
+    #[tokio::test]
+    async fn closing_a_stream_session_ends_a_write_that_waits_for_the_peer() {
+        let (near, _peer) = tokio::io::duplex(16);
+        let (control_tx, _control_rx) = mpsc::channel(16);
+        let session = Arc::new(WshSession::new_stream(
+            1,
+            ChannelKind::Exec,
+            DuplexByteStream::boxed(near, None),
+            control_tx,
+            vec![],
+        ));
+        let writing = session.clone();
+        let write = tokio::spawn(async move { writing.write(&[0u8; 4096]).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::timeout(Duration::from_secs(5), session.close())
+            .await
+            .expect("close must not wait for the write")
+            .unwrap();
+        assert!(write.await.unwrap().is_err());
     }
 
     #[tokio::test]
@@ -4320,14 +4446,8 @@ mod tests {
 
         let (dup_a, dup_b) = tokio::io::duplex(64 * 1024);
         let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let stream_a: Box<dyn ByteStream> = Box::new(DuplexByteStream {
-            inner: dup_a,
-            recorded: Some(recorded.clone()),
-        });
-        let stream_b: Box<dyn ByteStream> = Box::new(DuplexByteStream {
-            inner: dup_b,
-            recorded: None,
-        });
+        let stream_a = DuplexByteStream::boxed(dup_a, Some(recorded.clone()));
+        let stream_b = DuplexByteStream::boxed(dup_b, None);
 
         let session_a = Arc::new(
             WshSession::new_stream(

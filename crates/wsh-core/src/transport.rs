@@ -20,7 +20,31 @@ pub trait ByteStream: Send + Sync {
         data: &'a [u8],
     ) -> Pin<Box<dyn Future<Output = WshResult<()>> + Send + 'a>>;
 
-    /// Close this stream.
+    /// Close this stream: the end of what this side writes. What the peer sends can still be read.
+    fn close(&mut self) -> Pin<Box<dyn Future<Output = WshResult<()>> + Send + '_>>;
+
+    /// Take the stream apart, so that a read that waits for the peer does not hold up a write, and the other way round.
+    fn split(self: Box<Self>) -> (Box<dyn ByteReader>, Box<dyn ByteWriter>);
+}
+
+/// The reading half of a [`ByteStream`].
+pub trait ByteReader: Send + Sync {
+    /// Read up to `buf.len()` bytes. Returns number of bytes read, 0 = EOF.
+    fn read<'a>(
+        &'a mut self,
+        buf: &'a mut [u8],
+    ) -> Pin<Box<dyn Future<Output = WshResult<usize>> + Send + 'a>>;
+}
+
+/// The writing half of a [`ByteStream`].
+pub trait ByteWriter: Send + Sync {
+    /// Write all bytes.
+    fn write_all<'a>(
+        &'a mut self,
+        data: &'a [u8],
+    ) -> Pin<Box<dyn Future<Output = WshResult<()>> + Send + 'a>>;
+
+    /// The end of what this side writes. What the peer sends can still be read.
     fn close(&mut self) -> Pin<Box<dyn Future<Output = WshResult<()>> + Send + '_>>;
 }
 
