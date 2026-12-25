@@ -2,7 +2,8 @@
 
 Typed JSON-RPC 2.0 channels over a CBOR sequence (`client.openRpc`).
 
-Part of the wsh reference. Back to the [README](../../README.md). Exports: [`@johnhenry/wsh`](../api/index.md) (`RpcChannel`, `RpcError`, `RPC_*`), [`@johnhenry/wsh/server`](../api/server.md) and [`@johnhenry/wsh/http-fetch`](../api/http-fetch.md).
+Part of the wsh reference. Back to the [README](../../README.md). Exports: [`@johnhenry/wsh`](../api/index.md) (`RpcChannel`, `RpcError`, `RPC_*`), [`@johnhenry/wsh/server`](../api/server.md), [`@johnhenry/wsh/http-fetch`](../api/http-fetch.md) and
+[`@johnhenry/wsh/http-fetch-operator`](../api/http-fetch-operator.md).
 
 ## RPC channels (object mode)
 
@@ -173,8 +174,7 @@ web.operators;                                                         // who fe
 ```
 
 - **Off unless written.** A host that does not list the protocol does not offer it, and one that does asks nothing of anybody until `fetch` is called.
-- **There is no answering side in this package yet.** An operator is a client that opens the channel (`client.openRpc('http-fetch')`) and answers `fetch` as
-  the contract says; `wsh`, the Rust client, has no command for it. Until an operator has opened the channel, `fetch` rejects with `no-operator`.
+- **Somebody has to answer**: an operator that opened the channel, [below](#answering-the-operator). Until one has, `fetch` rejects with `no-operator`.
 - **`fetch` is shaped like the platform's**, with these differences. The URL is absolute. Only the headers of the contract are sent and handed back, so no cookie
   goes or comes. The body travels in one message (1 MiB by default with the rest of the request), so a stream is not taken. `redirect` is `follow` or `manual`.
   The response body is as the destination sent it, not decompressed (`content-encoding` says so). A clone of the response does not keep its `url`.
@@ -187,3 +187,28 @@ web.operators;                                                         // who fe
 - **With several operators** the one whose channel has been open longest is asked, so one that arrives later does not take over; `{ operator: fingerprint }` names one.
 - **Who may answer.** Opening the channel needs `rpc:http-fetch` for a key with a capability list; a key with no options may open it. The answer is that operator's word: see the
   [Security model](security.md#security-model).
+
+### Answering: the operator
+
+`@johnhenry/wsh/http-fetch-operator` (Node) answers on a session it is logged in to. It makes the requests from its own machine, so it **lends its place on the network to the host**:
+
+```js
+import { createHttpFetchOperator } from '@johnhenry/wsh/http-fetch-operator';
+
+const operator = createHttpFetchOperator({ allow: ['api.example:443', '*.cdn.example:443'] });
+const channel = await operator.serve(client);   // a connected WshClient; channel.close() stops it
+```
+
+- **Nothing is fetched without a rule.** `allow` takes the destination rules of [`spec/hostport.md`](../../spec/hostport.md), class `gateway-rule`: a host, `*.` and a domain, an address or a
+  block, with a port or a range. **A rule without a port means every port**, and `*` means every host. A host no rule names is refused (`no-grant`) before anything is looked up.
+- **Only public addresses are dialled**, whatever a rule says: `127.0.0.1` or `10.0.0.0/8` in `allow` opens nothing. A name is resolved once for each hop, a name with any address that is not
+  public is refused (`destination-refused`), and the connection goes to an address that was checked. Mail ports are never dialled (`port-blocked`). What is public but trusts this machine's
+  address (an API that allows your office) is reachable for the host as soon as a rule names it.
+- **Every redirect is judged again**: its rule, its lookup, its address. One to a host no rule names is `redirect-refused`.
+- **Credentials.** A request with `authorization` is refused with `credentials-not-allowed` unless `allowCredentials: true`; then the header goes to the origin the host named, and is dropped
+  for good at the first redirect off it. The operator adds no credential, cookie or proxy of its own. Certificates are always checked.
+- **Methods**: `GET` and `HEAD` unless `methods` lists more.
+- **Limits**: `maxRequestBytes` (1 MiB), `maxResponseBytes` (8 MiB), `maxHeaderBytes` (16 KiB each way), `maxRedirects` (5), `maxConcurrent` (16, over all channels), `headTimeoutMs` and `timeoutMs`
+  (30 s each). A destination is read only as fast as the host's channel takes the body.
+- **What you can log.** `onEvent` gets one record for each request: method, host, port, status, bytes, redirects, and why it was refused or ended. Never a path, a query, a header or a body.
+- **Not there**: a command (`bin`), an operator in the Rust `wsh`, HTTP/2, a proxy, a switch for private addresses.

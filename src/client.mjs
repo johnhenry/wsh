@@ -1013,9 +1013,10 @@ export class WshClient {
    * @param {object} [opts]
    * @param {number} [opts.timeoutMs] - default timeout for every `request()` on the channel
    * @param {number} [opts.openTimeout] - how long to wait for the host to open the channel
+   * @param {boolean} [opts.hold] - internal: queue what the host sends until `channel.release()`, for a caller that answers requests
    * @returns {Promise<RpcChannel>}
    */
-  async openRpc(protocol, { timeoutMs, openTimeout = DEFAULT_OPEN_TIMEOUT } = {}) {
+  async openRpc(protocol, { timeoutMs, openTimeout = DEFAULT_OPEN_TIMEOUT, hold = false } = {}) {
     this.#assertAuthenticated('openRpc');
     // The limit is the host's own: behind a relay it is what the host reported in `ReverseAccept`, not the relay's.
     const { maxMessageBytes } = parseRpcFeatures(this.#bridgedFeatures ?? this.#serverFeatures);
@@ -1039,6 +1040,7 @@ export class WshClient {
             close: async () => { link.close(); await s.close(); },
             onConsumed: (n) => link.consumed(n),
           });
+          if (hold) channel.hold();
           s.onData = (bytes) => { if (link.receive(bytes.length)) channel.feed(bytes); };
           s.onClose = (err) => { link.close(); this.#rpcLinks.delete(s.channelId); channel.handleClose(err ? 'stream-error' : 'channel-closed'); };
           return;
@@ -1049,6 +1051,7 @@ export class WshClient {
           write: (bytes) => s.write(bytes),
           close: () => s.close(),
         });
+        if (hold) channel.hold();
         s.onData = (bytes) => channel.feed(bytes);
         s.onClose = (err) => channel.handleClose(err ? 'stream-error' : 'channel-closed');
       },

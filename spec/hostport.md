@@ -12,7 +12,7 @@ In JavaScript both classes read there go through one parser and one matcher (`sr
 | --- | --- | --- |
 | `capability` | `gateway:tcp:HOST:PORT`, `gateway:udp:HOST:PORT` ([`capabilities.md`](capabilities.md)) | `src/key-options.mjs`, `crates/wsh-server/src/auth/capabilities.rs` |
 | `relay-destination` | `destinations` and `registryProxy.allow` of a relay policy ([`relay-policy.md`](relay-policy.md#destinations)) | `src/relay-policy.mjs`, `crates/wsh-core/src/relay_policy.rs` |
-| `gateway-rule` | `wsh --relay-gateway-allow` and `--dynamic-allow`, `[gateway] allowed_destinations` of `wsh-server` | `crates/wsh-core/src/gateway/policy.rs` |
+| `gateway-rule` | `wsh --relay-gateway-allow` and `--dynamic-allow`, `[gateway] allowed_destinations` of `wsh-server` | `crates/wsh-core/src/gateway/policy.rs`; `src/gateway-rule.mjs` (the operator of [`http-fetch`](fetch-form.md), which dials public addresses only, whatever a rule names) |
 
 Not covered: the `allow` list of the Node host's gateway (`createWshServer({ gateway: { allow } })`), which takes `*`, an exact
 `host` (every port) and an exact `host:port`, and compares text.

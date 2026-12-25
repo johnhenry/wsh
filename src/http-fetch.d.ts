@@ -1,7 +1,7 @@
 /**
  * `@johnhenry/wsh/http-fetch`: a host asks its operator for an HTTP request (#356), the asking side of the rpc protocol `http-fetch`
- * (`spec/fetch-form.md`). Browser-safe. **Nothing in the package answers yet**: until an operator that does has opened the
- * channel, `fetch` rejects with `no-operator`. What comes back is the operator's word: see the Security model.
+ * (`spec/fetch-form.md`). Browser-safe. What answers is `@johnhenry/wsh/http-fetch-operator`;
+ * until an operator has opened the channel, `fetch` rejects with `no-operator`. What comes back is the operator's word: see the Security model.
  */
 import type { RpcChannel } from './index.js';
 
