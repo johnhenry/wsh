@@ -9,6 +9,13 @@
   `rpc: { 'http-fetch': web.handler }` on any other host. Off unless written. The answer is the operator's word: see the Security model. There is no answering side yet: neither
   a JavaScript operator nor a command of the Rust `wsh`.
 
+### Changed
+
+- The JavaScript readers of `host:port` patterns, capabilities (`gateway:tcp:HOST:PORT`) and the relay policy's `destinations` and
+  `registryProxy.allow`, share one parser and one matcher (#358). What each accepts and matches is unchanged. `spec/hostport.vectors.json`
+  has cases for two points it did not record: a suffix made of digits (`*.0.0.1`), which only a capability matches against an address, and an
+  address in brackets with a trailing dot, which nothing matches.
+
 ## 0.69.0 / Rust `rust-v0.34.0` (2026-12-24)
 
 ### Added
