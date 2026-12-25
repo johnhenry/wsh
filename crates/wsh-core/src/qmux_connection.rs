@@ -643,10 +643,14 @@ impl QMuxConnection {
     pub fn receive_bytes(&self, chunk: &[u8]) {
         let records = {
             let mut inner = self.inner.lock().unwrap();
+            if inner.closed {
+                return;
+            }
             match inner.decoder.feed(chunk) {
                 Ok(r) => r,
                 Err(err) => {
                     drop(inner);
+                    self.close_locally(err.error_code, &err.message);
                     self.emit_error(err.to_string());
                     return;
                 }
@@ -1109,6 +1113,30 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use tokio::sync::mpsc;
+
+    /// A record that is refused ends the connection, and nothing is taken in after it.
+    #[test]
+    fn a_refused_record_closes_the_connection() {
+        let (events, mut seen) = mpsc::unbounded_channel();
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let out = sent.clone();
+        let q = QMuxConnection::new(
+            QMuxConnectionConfig::default(),
+            move |b: &[u8]| out.lock().unwrap().push(b.to_vec()),
+            events,
+        );
+        let announced = (0xc000_0000_0000_0000u64 | 1 << 40).to_be_bytes();
+        for _ in 0..100 {
+            q.receive_bytes(&announced);
+        }
+        assert!(q.is_closed());
+        assert_eq!(sent.lock().unwrap().len(), 1, "one CONNECTION_CLOSE");
+        let mut errors = 0;
+        while let Ok(event) = seen.try_recv() {
+            errors += matches!(event, QMuxEvent::Error { .. }) as usize;
+        }
+        assert_eq!(errors, 1);
+    }
 
     /// Nobody answers: a write past the window, or a stream past the limit, waits for the peer.
     #[tokio::test]

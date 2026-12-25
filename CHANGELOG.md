@@ -23,6 +23,7 @@
 - Node: an entry such as `::ffff:10.0.0.0/8` did nothing before, in `deny` too, and now throws at start. `wsh-server` logs such a block and ignores it: look at its log after the upgrade.
 - Node and page hosts: a second `Hello` is refused, and a connection that sends more than 256 KiB, or 256 messages or streams, before its login is complete is closed. The clients of this package
   send a few messages and a few KiB; a client of your own must keep to it.
+- Rust: `wsh-server` closes a WebSocket that sends more than 256 KiB before its login is complete.
 - A client that does not read what it is sent is disconnected, and an `rpc` request can be answered with `-32002` while earlier answers have not been read.
 - Plan about 9 MiB of memory for a Wisp connection.
 
@@ -64,6 +65,9 @@
 ### Fixed
 
 - Rust: `wsh` and `wsh-client` over `ws://` hung for good when the host went away while a large input waited for room (#411). The write now fails, and `wsh` ends with 255.
+- Rust: a frame of more than 16 MiB is refused when it is announced, by `wsh-server` and the client, as in the JavaScript implementation; so is a QMux record larger than a stream's window (1 MiB).
+- Rust: `wsh-server` takes in at most 256 KiB on a WebSocket before the login is complete, as the Node host does. It refuses a WebSocket message of more than 1 MiB when it passes that size; before, when
+  all of it was there.
 
 ## 0.69.0 / Rust `rust-v0.34.0` (2026-12-24)
 

@@ -195,7 +195,11 @@ pub fn start_listener_on(
                                     };
                                 match within_login(
                                     deadline,
-                                    tokio_tungstenite::accept_hdr_async(boxed_stream, callback),
+                                    tokio_tungstenite::accept_hdr_async_with_config(
+                                        boxed_stream,
+                                        callback,
+                                        Some(ws_config()),
+                                    ),
                                 )
                                 .await
                                 {
@@ -279,6 +283,15 @@ pub async fn ws_send_raw(ws: &mut WebSocketStream<BoxedWsIo>, data: &[u8]) -> Ws
 
 /// Maximum frame size for WebSocket messages (1 MiB, consistent with QUIC limit).
 const MAX_WS_FRAME_SIZE: usize = 1_048_576;
+
+/// No message is collected past what `ws_recv_raw` takes.
+fn ws_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
+    tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
+        max_message_size: Some(MAX_WS_FRAME_SIZE),
+        max_frame_size: Some(MAX_WS_FRAME_SIZE),
+        ..Default::default()
+    }
+}
 
 /// Receive the next raw binary WebSocket message, to be fed to
 /// `QMuxConnection::receive_bytes`.

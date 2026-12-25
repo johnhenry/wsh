@@ -1651,6 +1651,9 @@ impl WshServer {
             },
             Authenticated,
         }
+        /// What a peer may send before it has logged in, all told (as `MAX_LOGIN_BYTES` in `src/server/connection.mjs`).
+        const MAX_LOGIN_BYTES: usize = 256 * 1024;
+        let mut login_bytes = 0usize;
         let mut state = ConnState::AwaitingHello;
         let mut ctx: Option<ConnectionContext> = None;
         // The sealed session (#155): off until a key login with `seal_session` on; then every message but the keepalive
@@ -1806,6 +1809,12 @@ impl WshServer {
                 ws_result = websocket::ws_recv_raw(&mut conn.ws_stream) => {
                     match ws_result {
                         Ok(Some(data)) => {
+                            if !matches!(state, ConnState::Authenticated) {
+                                login_bytes += data.len();
+                                if login_bytes > MAX_LOGIN_BYTES {
+                                    break 'session Err(WshError::AuthFailed("too much was sent before the login".into()));
+                                }
+                            }
                             qmux.receive_bytes(&data);
                         }
                         Ok(None) => {
@@ -1848,7 +1857,11 @@ impl WshServer {
                                 continue;
                             }
 
-                            for raw in control_decoder.feed_raw(&data) {
+                            let frames = control_decoder.feed_raw(&data);
+                            if let Some(len) = control_decoder.refused() {
+                                break 'session Err(wsh_core::codec::too_large(len));
+                            }
+                            for raw in frames {
                                 // The sealed-session gate (#155): once the session is sealed, or must be, what
                                 // arrives is the keepalive, the key exchange for this connection or a frame of the
                                 // session; a plain message is not heard (a relay in the middle can write any), and a

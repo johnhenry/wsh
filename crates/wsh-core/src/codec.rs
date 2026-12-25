@@ -98,6 +98,9 @@ pub fn decode_envelope_with(
     })
 }
 
+/// The largest frame a [`FrameDecoder`] reads, as in the JavaScript decoder (`DEFAULT_MAX_FRAME_SIZE`).
+pub const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024;
+
 /// Streaming frame decoder: accumulates bytes and yields complete messages.
 ///
 /// [`FrameDecoder::new`] reads with the default [`crate::cbor_strict::Options`] (the compatibility window of COMPATIBILITY.md rule 7);
@@ -105,6 +108,7 @@ pub fn decode_envelope_with(
 #[derive(Debug, Default)]
 pub struct FrameDecoder {
     buffer: Vec<u8>,
+    refused: Option<usize>,
     opts: crate::cbor_strict::Options,
 }
 
@@ -117,8 +121,21 @@ impl FrameDecoder {
     pub fn with_options(opts: crate::cbor_strict::Options) -> Self {
         Self {
             buffer: Vec::new(),
+            refused: None,
             opts,
         }
+    }
+
+    /// The length of a frame past [`MAX_FRAME_SIZE`], once one was announced. Nothing after it can be read, so nothing more is
+    /// kept: whoever feeds the decoder ends the connection.
+    pub fn refused(&self) -> Option<usize> {
+        self.refused
+    }
+
+    /// Note a frame that is too large, and let go of what there is of it.
+    fn refuse(&mut self, len: usize) {
+        self.refused = Some(len);
+        self.buffer = Vec::new();
     }
 
     /// The options [`feed`](Self::feed) reads with.
@@ -133,6 +150,9 @@ impl FrameDecoder {
     /// `feed_raw` and `decode_envelope` one by one and close the session on the first error, so this typed form is for tests and
     /// single-message callers.
     pub fn feed<T: serde::de::DeserializeOwned>(&mut self, data: &[u8]) -> WshResult<Vec<T>> {
+        if let Some(len) = self.refused {
+            return Err(too_large(len));
+        }
         self.buffer.extend_from_slice(data);
         let mut messages = Vec::new();
 
@@ -146,6 +166,10 @@ impl FrameDecoder {
                 self.buffer[2],
                 self.buffer[3],
             ]) as usize;
+            if len > MAX_FRAME_SIZE {
+                self.refuse(len);
+                return Err(too_large(len));
+            }
 
             if self.buffer.len() < 4 + len {
                 break;
@@ -162,6 +186,9 @@ impl FrameDecoder {
 
     /// Feed raw bytes and return complete raw frames (undecoded CBOR payloads).
     pub fn feed_raw(&mut self, data: &[u8]) -> Vec<Vec<u8>> {
+        if self.refused.is_some() {
+            return Vec::new();
+        }
         self.buffer.extend_from_slice(data);
         let mut frames = Vec::new();
 
@@ -175,6 +202,10 @@ impl FrameDecoder {
                 self.buffer[2],
                 self.buffer[3],
             ]) as usize;
+            if len > MAX_FRAME_SIZE {
+                self.refuse(len);
+                break;
+            }
 
             if self.buffer.len() < 4 + len {
                 break;
@@ -199,6 +230,13 @@ impl FrameDecoder {
     }
 }
 
+/// The error for a frame past [`MAX_FRAME_SIZE`].
+pub fn too_large(len: usize) -> crate::error::WshError {
+    crate::error::WshError::Codec(format!(
+        "a frame of {len} bytes exceeds the maximum of {MAX_FRAME_SIZE}"
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -213,6 +251,26 @@ mod tests {
 
     /// The bytes the JS encoder (`src/cbor.mjs`) writes at the edges of the 64-bit ranges, and what this decoder reads in them
     /// (the same vectors are asserted on the JS side in `test/cbor-hardening.test.mjs`).
+    #[test]
+    fn a_frame_past_the_limit_is_refused_and_nothing_of_it_is_kept() {
+        let mut d = FrameDecoder::new();
+        let good = frame_encode(&1u32).unwrap();
+        let mut bytes = good.clone();
+        bytes.extend_from_slice(&(MAX_FRAME_SIZE as u32 + 1).to_be_bytes());
+        bytes.extend_from_slice(&[0; 100]);
+        assert_eq!(d.feed_raw(&bytes), vec![good[4..].to_vec()]);
+        assert_eq!(d.refused(), Some(MAX_FRAME_SIZE + 1));
+        assert!(d.feed_raw(&[0; 1000]).is_empty());
+        assert_eq!(d.pending(), 0);
+        assert!(d.feed::<u32>(&good).is_err());
+
+        let mut d = FrameDecoder::new();
+        assert!(d
+            .feed_raw(&(MAX_FRAME_SIZE as u32).to_be_bytes())
+            .is_empty());
+        assert_eq!(d.refused(), None);
+    }
+
     #[test]
     fn the_js_encoders_integer_and_float_boundaries_decode_to_the_same_numbers() {
         use ciborium::value::Value;

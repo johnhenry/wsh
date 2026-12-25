@@ -589,7 +589,12 @@ impl WebSocketSession {
         while let Some(event) = event_rx.recv().await {
             match event {
                 QMuxEvent::StreamData { stream_id, data } if stream_id == control_stream_id => {
-                    for frame in control_decoder.feed_raw(&data) {
+                    let frames = control_decoder.feed_raw(&data);
+                    if let Some(len) = control_decoder.refused() {
+                        tracing::error!("{}", wsh_core::codec::too_large(len));
+                        break;
+                    }
+                    for frame in frames {
                         if control_tx.send(frame).await.is_err() {
                             finish_streams(&streams);
                             return;
@@ -720,5 +725,110 @@ mod close_tests {
         assert!(sent.is_err());
         assert!(session.recv_control().await.is_err());
         host.await.unwrap();
+    }
+
+    fn framed(payload: &[u8]) -> Vec<u8> {
+        let mut out = (payload.len() as u32).to_be_bytes().to_vec();
+        out.extend_from_slice(payload);
+        out
+    }
+
+    /// A host over a real socket: `serve` writes to the control stream once the client has opened it.
+    async fn host<F, Fut>(serve: F) -> (WebSocketSession, tokio::task::JoinHandle<()>)
+    where
+        F: FnOnce(Arc<QMuxConnection>, mpsc::UnboundedSender<Vec<u8>>) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (mut sink, mut source) = tokio_tungstenite::accept_async(socket)
+                .await
+                .unwrap()
+                .split();
+            let (out, mut outbound) = mpsc::unbounded_channel::<Vec<u8>>();
+            let (events, mut opened) = mpsc::unbounded_channel();
+            let raw = out.clone();
+            let qmux = Arc::new(QMuxConnection::new(
+                QMuxConnectionConfig {
+                    is_client: false,
+                    ..Default::default()
+                },
+                move |b: &[u8]| {
+                    let _ = out.send(b.to_vec());
+                },
+                events,
+            ));
+            qmux.send_handshake().unwrap();
+            let receiver = qmux.clone();
+            tokio::spawn(async move {
+                while let Some(Ok(m)) = source.next().await {
+                    receiver.receive_bytes(&m.into_data());
+                }
+            });
+            tokio::spawn(async move {
+                while let Some(b) = outbound.recv().await {
+                    if sink.send(Message::Binary(b.into())).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            opened.recv().await;
+            serve(qmux, raw).await;
+            std::future::pending::<()>().await;
+        });
+        let mut session = WebSocketSession::connect(&format!("ws://127.0.0.1:{port}/"))
+            .await
+            .unwrap();
+        session.send_control(&framed(b"hello")).await.unwrap();
+        (session, task)
+    }
+
+    /// Frames of every size arrive whole and in order, also ones larger than the stream's window.
+    #[tokio::test]
+    async fn frames_arrive_whole_whatever_their_size() {
+        let sizes = [
+            1usize, 10, 70_000, 3_000_000, 5, 1_048_576, 1_048_572, 9_000_000, 2,
+        ];
+        let (mut session, task) = host(move |qmux, _| async move {
+            for round in 0..3u8 {
+                for size in sizes {
+                    // A record is one WebSocket message, which may not exceed MAX_WS_FRAME_SIZE.
+                    for piece in framed(&vec![round; size]).chunks(60_000) {
+                        qmux.write_stream(0, piece).await.unwrap();
+                    }
+                }
+            }
+        })
+        .await;
+        for round in 0..3u8 {
+            for size in sizes {
+                let frame = tokio::time::timeout(Duration::from_secs(20), session.recv_control())
+                    .await
+                    .expect("the host waits for room")
+                    .unwrap();
+                assert!(frame.len() == size && frame.iter().all(|b| *b == round));
+            }
+        }
+        task.abort();
+    }
+
+    /// One that announces a frame or a record past the limit is cut off at once, not when all of it has come.
+    #[tokio::test]
+    async fn a_host_that_ignores_the_limits_is_cut_off() {
+        for kind in ["frame", "record"] {
+            let (mut session, task) = host(move |qmux, raw| async move {
+                if kind == "frame" {
+                    let _ = qmux.write_stream(0, &[0xff, 0xff, 0xff, 0xf0, 0]).await;
+                } else {
+                    let _ = raw.send((0xc000_0000_0000_0000u64 | 1 << 40).to_be_bytes().to_vec());
+                }
+            })
+            .await;
+            let end = tokio::time::timeout(Duration::from_secs(10), session.recv_control());
+            assert!(end.await.expect("not cut off").is_err(), "{kind}");
+            task.abort();
+        }
     }
 }
