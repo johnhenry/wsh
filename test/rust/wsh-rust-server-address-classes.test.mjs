@@ -125,20 +125,37 @@ describe('Rust wsh-server: the gateway accepts what the JavaScript guard accepts
     } finally { await server.client.disconnect().catch(() => {}); }
   });
 
-  it('a rule that names a loopback address allows exactly that address, and not the 6to4 form that wraps it', async () => {
+  it('a rule that names a loopback address allows that address, its IPv4-mapped form too, and not the 6to4 or NAT64 form that wraps it', async () => {
     const { port, seen } = await localService();
     const server = await startServer(`[gateway]\nenabled = true\nallowed_destinations = ["*", "127.0.0.1:${port}"]\n`);
     try {
       const ok = await ask(server.client, openTcp({ gatewayId: 1, host: '127.0.0.1', port }), MSG.GATEWAY_FAIL, MSG.GATEWAY_OK);
       assert.equal(ok.type, MSG.GATEWAY_OK, 'the rule still allows the address it names');
-      for (const [i, address] of ['2002:7f00:1::', '::ffff:127.0.0.1', '64:ff9b::7f00:1'].entries()) {
+      // `::ffff:127.0.0.1` is 127.0.0.1 written another way: the same destination, as on the Node host (spec/address-rules.vectors.json).
+      const mapped = await ask(server.client, openTcp({ gatewayId: 2, host: '::ffff:127.0.0.1', port }), MSG.GATEWAY_FAIL, MSG.GATEWAY_OK);
+      assert.equal(mapped.type, MSG.GATEWAY_OK, 'the mapped form of the address the rule names');
+      const other = await ask(server.client, openTcp({ gatewayId: 3, host: '::ffff:127.0.0.2', port }), MSG.GATEWAY_FAIL, MSG.GATEWAY_OK);
+      assert.equal(other.type, MSG.GATEWAY_FAIL, 'and of no other');
+      for (const [i, address] of ['2002:7f00:1::', '64:ff9b::7f00:1'].entries()) {
         const reply = await ask(server.client, openTcp({ gatewayId: 10 + i, host: address, port }), MSG.GATEWAY_FAIL, MSG.GATEWAY_OK);
         assert.equal(reply.type, MSG.GATEWAY_FAIL, address);
         assert.equal(reply.code, 4, address);
       }
       const deadline = Date.now() + 5000; // wait for the accepted connection to be counted, not for a fixed time
-      while (seen.connections < 1 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 10));
-      assert.equal(seen.connections, 1, 'only the allowed connection reached the listener');
+      while (seen.connections < 2 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 10));
+      assert.equal(seen.connections, 2, 'only the allowed connections reached the listener');
+    } finally { await server.client.disconnect().catch(() => {}); }
+  });
+
+  it('a rule for an IPv6 block opens no IPv4 address written as IPv6', async () => {
+    const { port, seen } = await localService();
+    const server = await startServer('[gateway]\nenabled = true\nallowed_destinations = ["::/0", "::ffff:127.0.0.0/8"]\n');
+    try {
+      for (const [i, address] of ['::ffff:127.0.0.1', '127.0.0.1', '64:ff9b::7f00:1', '64:ff9b:1::7f00:1', '2002:7f00:1::'].entries()) {
+        const reply = await ask(server.client, openTcp({ gatewayId: 10 + i, host: address, port }), MSG.GATEWAY_FAIL, MSG.GATEWAY_OK);
+        assert.equal(reply.type, MSG.GATEWAY_FAIL, address);
+      }
+      assert.equal(seen.connections, 0);
     } finally { await server.client.disconnect().catch(() => {}); }
   });
 
