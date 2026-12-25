@@ -10,6 +10,8 @@
 - `@johnhenry/wsh/http-fetch-operator` (#356): `createHttpFetchOperator({ allow })`, the operator that answers it, for Node. It makes the requests from its own machine, so nothing is
   fetched without a rule in `allow` (`api.example:443`, `*.cdn.example:443`); only public addresses are dialled, whatever a rule names, and each redirect is judged again; `authorization` is
   refused unless `allowCredentials: true`; size, time and the number of requests are bounded. There is no command for it yet, and the Rust `wsh` cannot answer.
+- Rust: `wsh_core::wisp_frames`, the frames of Wisp v1 and v2, read and written with no dependency (#368). No command uses it yet: there is still no
+  `wsh wisp`. `spec/wisp-frames.vectors.json` holds for it and for `@johnhenry/wsh/wisp`.
 
 ### Changed
 
