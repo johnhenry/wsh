@@ -106,7 +106,7 @@ await host.revoke(fingerprint);   // end that key's session and refuse it until 
 await host.close();               // an operator that states `shutdown-reason` is told "the page host was closed" (a Shutdown) first
 ```
 
-With `httpFetch: createHttpFetch()` the page can also ask the operator for HTTP requests: see
+With `httpFetch: createHttpFetch()` the page can also ask the operator for HTTP requests. Nothing in the package answers them yet: see
 [`http-fetch`](rpc.md#http-fetch-a-host-asks-its-operator-for-an-http-request-356). It is off unless written, and enough on its own (no `mcp`, no `expose`).
 
 On the far side nothing new is needed: `wsh-mcp --sealed --host-key <host.fingerprint> --identity KEY <host.operatorUrl>` is a stdio MCP

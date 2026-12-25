@@ -2,12 +2,13 @@
 // that answer as spec/fetch-form.md says and ones that do not. The operator here is a script: nothing makes an HTTP request.
 import { describe, it, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { inspect } from 'node:util';
 import { createHttpFetch, HttpFetchError, HTTP_FETCH_PROTOCOL } from '@johnhenry/wsh/http-fetch';
 import { createMemoryHost } from '@johnhenry/wsh/memory';
 import { createPageHost } from '@johnhenry/wsh/page';
 import { createPipeRelay } from '@johnhenry/wsh/pipe-relay';
 import { createMemoryPair } from '@johnhenry/wsh/testing';
-import { RpcError, RPC_ERROR, WshClient, generateKeyPair, exportPublicKeySSH } from '@johnhenry/wsh';
+import { RpcChannel, RpcError, RPC_ERROR, WshClient, generateKeyPair, exportPublicKeySSH } from '@johnhenry/wsh';
 import { FETCH_REFUSALS } from '../src/fetch-form.mjs';
 import { createFakeWindow } from './helpers/fake-window.mjs';
 
@@ -37,6 +38,15 @@ async function pair(answer, { web = createHttpFetch(), sealSession } = {}) {
   if (answer) channel.onRequest('fetch', answer);
   await until(() => web.operators.length === 1, 'the channel');
   return { web, channel, client: p.client };
+}
+
+/** The same over two bare channels, for many messages: `op` is the operator's end. */
+function wired(answer, web = createHttpFetch()) {
+  const op = new RpcChannel({ write: (b) => mine.feed(b) });
+  const mine = new RpcChannel({ write: (b) => op.feed(b) });
+  web.handler(mine);
+  op.onRequest('fetch', answer);
+  return { web, op };
 }
 
 describe('http-fetch, the asking side (#356)', () => {
@@ -255,5 +265,137 @@ describe('http-fetch, the asking side (#356)', () => {
     assert.equal(await (await web.fetch(URL_)).text(), 'through the relay');
     await host.revoke(host.sessions[0].fingerprint);
     await until(() => web.operators.length === 0, 'Stop to end it');
+  });
+
+  describe('what one answer may cost this side', () => {
+    it('a body that comes one byte at a time is held as blocks, not as an object for each byte', async () => {
+      const N = 100_000;
+      const { web } = wired(async (_p, ctx) => {
+        await ctx.progress(head());
+        for (let i = 0; i < N; i++) await ctx.progress(Uint8Array.of(i % 251));
+        return { bytes: N };
+      });
+      const reader = (await web.fetch(URL_)).body.getReader();
+      let chunks = 0; let at = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks++;
+        for (const b of value) assert.equal(b, at++ % 251);
+      }
+      assert.equal(at, N);
+      assert.ok(chunks < N / 20, `${chunks} chunks for ${N} bytes`);
+    });
+
+    it('a body nobody reads is held as blocks too, and comes whole when it is read', async () => {
+      let ended = false;
+      const { web } = wired(async (_p, ctx) => {
+        await ctx.progress(head());
+        for (let i = 0; i < 70_000; i++) await ctx.progress(Uint8Array.of(i % 251));
+        ended = true;
+        return { bytes: 70_000 };
+      });
+      const r = await web.fetch(URL_);
+      await until(() => ended, 'the end of the body');
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      const reader = r.body.getReader();
+      const sizes = [];
+      for (;;) { const { done, value } = await reader.read(); if (done) break; sizes.push(value.length); }
+      assert.deepEqual(sizes, [65536, 70_000 - 65536]);
+    });
+
+    it('two reads that wait at once get the last piece and the end', async () => {
+      let go;
+      const { web } = wired(async (_p, ctx) => { await ctx.progress(head()); await new Promise((r) => { go = r; }); await ctx.progress(bytes('a')); return { bytes: 1 }; });
+      const reader = (await web.fetch(URL_)).body.getReader();
+      const reads = [reader.read(), reader.read(), reader.read()];
+      await until(() => go, 'the operator');
+      go();
+      assert.deepEqual((await Promise.all(reads)).map((r) => r.done), [false, true, true]);
+    });
+
+    it('a small limit is about bytes, not about pieces; without end, small pieces are cut', async () => {
+      let n = 3;
+      const { web } = wired(async (_p, ctx) => { await ctx.progress(head()); for (let i = 0; i < n; i++) { await ctx.progress(bytes('a')); await new Promise((r) => setTimeout(r, 15)); } return { bytes: n }; }, createHttpFetch({ maxResponseBytes: 5 }));
+      assert.equal(await (await web.fetch(URL_)).text(), 'aaa');
+      n = 6;
+      await assert.rejects((await web.fetch(URL_)).text(), code('byte-budget'));
+    });
+
+    it('a small piece does not wait for a full block', async () => {
+      let more;
+      const { web } = await pair(async (_p, ctx) => { await ctx.progress(head()); await ctx.progress(bytes('a')); await new Promise((r) => { more = r; }); await ctx.progress(bytes('b')); return { bytes: 2 }; });
+      const reader = (await web.fetch(URL_)).body.getReader();
+      assert.deepEqual((await reader.read()).value, bytes('a'));
+      await until(() => more, 'the operator');
+      more();
+      assert.deepEqual((await reader.read()).value, bytes('b'));
+      assert.equal((await reader.read()).done, true);
+    });
+
+    it('response headers over 16 KiB are refused as the contract says', async () => {
+      const { web } = await pair(says([head({ headers: Array.from({ length: 3 }, () => ['link', 'x'.repeat(8000)]) })]));
+      await assert.rejects(web.fetch(URL_), code('bad-response'));
+    });
+
+    it('more requests at once than the channel takes are refused by name', async () => {
+      let started = 0;
+      const { web } = await pair(async (_p, ctx) => { started++; await new Promise((r) => ctx.signal.addEventListener('abort', r)); });
+      const ac = new AbortController();
+      const waiting = Array.from({ length: 64 }, () => web.fetch(URL_, { signal: ac.signal }).catch((e) => e));
+      await until(() => started === 64, 'the requests');
+      try { await assert.rejects(web.fetch(URL_), code('budget-exceeded', { budget: 'fetch-concurrent' })); } finally { ac.abort(); await Promise.all(waiting); }
+    });
+  });
+
+  it('no error holds the value of a header, in its message or behind it', async () => {
+    const { web } = await pair(says([head()]));
+    for (const headers of [{ authorization: 'Bearer SECRET\n1' }, { authorization: 'Bearer SECRET\u20ac' }, [['authorization', 'Bearer SECRET\0']], [['authorization', 'SECRET', 'x']]]) {
+      await assert.rejects(web.fetch(URL_, { headers }), (e) => {
+        code('bad-request')(e);
+        assert.doesNotMatch(inspect(e, { depth: 9, showHidden: true }).replaceAll(import.meta.url, ''), /SECRET/);
+        assert.equal(e.cause, undefined);
+        return true;
+      });
+    }
+  });
+
+  it('of several authorization headers the last one counts; others are joined', async () => {
+    let asked;
+    const { web } = await pair(async (p, ctx) => { asked = Object.fromEntries(p.headers); await ctx.progress(head()); return { bytes: 0 }; });
+    for (const headers of [[['Authorization', 'a'], ['accept', 'x'], ['authorization', 'b'], ['Accept', 'y']], { Authorization: 'a', authorization: 'b', accept: 'x, y' }]) {
+      await web.fetch(URL_, { headers });
+      assert.deepEqual(asked, { accept: 'x, y', authorization: 'b' });
+    }
+  });
+
+  it('what the operator writes in an error is short and plain in ours, and is not taken for this side\'s own', async () => {
+    let next;
+    const { web } = await pair(() => { throw next; });
+    next = new RpcError(RPC_ERROR.INTERNAL, `\u001b[2J\r\nroot# \u202e\u0085${'x'.repeat(100_000)}`);
+    await assert.rejects(web.fetch(URL_), (e) => {
+      code('bad-answer')(e);
+      assert.ok(e.message.length < 400, String(e.message.length));
+      assert.doesNotMatch(e.message, /[\p{Cc}\p{Cf}]/u);
+      assert.equal(e.cause, undefined);
+      return true;
+    });
+    next = new RpcError(RPC_ERROR.INVALID_REQUEST, 'too large', { reason: 'message-too-large' });
+    await assert.rejects(web.fetch(URL_), code('bad-answer'));
+    next = new RpcError(RPC_ERROR.UNAUTHORIZED, 'no', { reason: 'connect-failed', detail: 'a\u001b[2Jb' });
+    await assert.rejects(web.fetch(URL_), code('connect-failed'));
+  });
+
+  it('null for the options is no options', async () => {
+    const { web } = await pair(says([head(), bytes('hi')]));
+    assert.equal(await (await web.fetch(URL_, null)).text(), 'hi');
+  });
+
+  it('a channel that is closed already when it is handed over is not an operator', () => {
+    const web = createHttpFetch();
+    const channel = new RpcChannel({ write() {} });
+    channel.handleClose('gone');
+    web.handler(channel, { user: 'op' });
+    assert.deepEqual(web.operators, []);
   });
 });

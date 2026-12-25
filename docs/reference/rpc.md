@@ -181,6 +181,9 @@ web.operators;                                                         // who fe
 - **Failures** are an `HttpFetchError` with a `code`: a refusal of the contract by its name (`no-grant`, `credentials-not-allowed`, `destination-refused` with
   `addressClass`, ...); after the head, the body errors with `byte-budget`, `time-budget`, `idle` or `origin-error`; and of this side `no-operator`, `operator-left` (the
   channel closed before the end) and `bad-answer` (the answer is not what the contract describes). There is no time limit of its own: pass a `signal`.
+- **Limits of this side.** A body of at most `maxResponseBytes` (8 MiB); it is held for a slow reader in blocks of 64 KiB, however small the pieces it came in. Small pieces are gathered for up
+  to 10 ms, and a body that keeps dribbling them (over 32,000 with the default) ends with `byte-budget`. Response headers of at most 16 KiB (`bad-response`). An operator takes at most 64
+  requests at once on a channel; the next is refused with `budget-exceeded` and `budget: 'fetch-concurrent'`, and is not queued.
 - **With several operators** the one whose channel has been open longest is asked, so one that arrives later does not take over; `{ operator: fingerprint }` names one.
 - **Who may answer.** Opening the channel needs `rpc:http-fetch` for a key with a capability list; a key with no options may open it. The answer is that operator's word: see the
   [Security model](security.md#security-model).

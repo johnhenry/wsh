@@ -1,6 +1,7 @@
 /**
  * `@johnhenry/wsh/http-fetch`: a host asks its operator for an HTTP request (#356), the asking side of the rpc protocol `http-fetch`
- * (`spec/fetch-form.md`). Browser-safe. What comes back is the operator's word: see the Security model.
+ * (`spec/fetch-form.md`). Browser-safe. **Nothing in the package answers yet**: until an operator that does has opened the
+ * channel, `fetch` rejects with `no-operator`. What comes back is the operator's word: see the Security model.
  */
 import type { RpcChannel } from './index.js';
 
@@ -29,14 +30,14 @@ export class HttpFetchError extends Error {
   readonly addressClass?: string;
   /** For `connect-failed`: `refused`, `unreachable`, `timeout`, `certificate` or `failed`. */
   readonly detail?: string;
-  /** For `budget-exceeded`: which budget. */
+  /** For `budget-exceeded`: `fetch-request-bytes`, or `fetch-concurrent` (as many requests at once as the operator takes: 64 on a channel at most). */
   readonly budget?: string;
 }
 
 export interface HttpFetchInit {
   /** Default `GET`. Which methods are allowed is the operator's to say; `CONNECT` and `TRACE` are refused here. */
   method?: string;
-  /** Only the headers of `spec/fetch-form.md` section 2 are sent; others are dropped without a word. `authorization` is refused unless the operator allows credentials. */
+  /** Only the headers of `spec/fetch-form.md` section 2 are sent; others are dropped without a word. `authorization` is refused unless the operator allows credentials; of several the last one counts. */
   headers?: HeadersInit;
   /** Travels in one message of the channel (1 MiB by default, with the rest of the request). A stream is a `TypeError`. */
   body?: string | Uint8Array | ArrayBuffer | ArrayBufferView | Blob | FormData | URLSearchParams | null;
@@ -59,5 +60,5 @@ export interface HttpFetch {
   readonly operators: ReadonlyArray<{ username: string | null; fingerprint: string | null }>;
 }
 
-/** The asking side of `http-fetch`. `maxResponseBytes` (8 MiB) bounds one response body, and so what a slow reader holds in memory. */
+/** The asking side of `http-fetch`. `maxResponseBytes` (8 MiB) bounds one response body, and what is held of it for a slow reader: that many bytes, in blocks of 64 KiB. */
 export function createHttpFetch(options?: { maxResponseBytes?: number }): HttpFetch;

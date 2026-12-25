@@ -91,6 +91,7 @@ A status outside 200 to 599 is `bad-response`. HEAD, 204, 205 and 304 have no bo
 | --- | --- | --- |
 | request body | 1 MiB | `budget-exceeded`, `budget: 'fetch-request-bytes'` |
 | response body | 8 MiB | the body ends with `byte-budget` |
+| requests open at once | the fetcher's to say; 64 on an rpc channel at most | `budget-exceeded`, `budget: 'fetch-concurrent'` |
 | header block, each way | 16 KiB | `bad-request`, `bad-response` |
 | redirects | 5 | `too-many-redirects` |
 | time to the final response head, every hop together | 30 s | `connect-failed`, `detail: 'timeout'` |
@@ -136,7 +137,8 @@ An [rpc channel](../docs/reference/rpc.md) with the protocol name `http-fetch`. 
   ```
 
   The body travels in the request, so the whole message must fit the channel's message limit (1 MiB by default) whatever the body budget says.
-  The host refuses a larger one itself, with `budget-exceeded` and `fetch-request-bytes`. An unknown member is ignored.
+  The host refuses a larger one itself, with `budget-exceeded` and `fetch-request-bytes`. An unknown member is ignored. An rpc channel answers a request over its limit of requests in
+  flight with code `-32002`; the host reads that as `budget-exceeded` with `fetch-concurrent`.
 - **The answer** is a series of `$/progress` chunks for that request and then its result:
 
   ```
