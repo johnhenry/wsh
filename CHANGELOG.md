@@ -22,7 +22,9 @@
 - An address block that is wider than `64:ff9b::/96` (NAT64) or `2002::/16` (6to4) no longer opens an address in them that carries an IPv4 address which is not
   public. This holds for those Rust rules and for `allow` (and an `allowPrivate` list) of the Node gateway and `@johnhenry/wsh/address-guard`. **To reach such
   an address, name a block inside that prefix.** `spec/address-rules.vectors.json` has the cases, for both.
-
+- Wisp core (`createWispServer`, `createWispRelay`, `wsh-wisp`): `maxQueuedBytes` counts each DATA frame that waits for its destination as its data and 512 bytes
+  more, so that it bounds the memory of small frames too, and what a client has not used of its CONTINUEs adds up to `maxQueuedBytes / 512` frames at most
+  (16384 by default). Clients that follow the protocol are served as before. If you set `maxQueuedBytes` below `bufferFrames` x 512 bytes, raise it.
 - Rust: `wsh-core` no longer depends on `ssh-key`, which nothing used. That removes 23 crates from the lockfile, `rsa` among them.
 - The JavaScript readers of `host:port` patterns, capabilities (`gateway:tcp:HOST:PORT`) and the relay policy's `destinations` and
   `registryProxy.allow`, share one parser and one matcher (#358). What each accepts and matches is unchanged. `spec/hostport.vectors.json`
