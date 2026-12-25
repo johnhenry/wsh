@@ -14,7 +14,7 @@ import { client as wispClient, packet as wispPacket } from '@mercuryworkshop/wis
 const { ClientConnection } = wispClient;
 import {
   createRelayGuard, createWispServer, websocketTransport, dataChannelTransport, framedStreamTransport, WISP_CLOSE,
-  WISP_FRAME, WISP_STREAM, parseWispFrame, encodeWispConnect, encodeWispData, encodeWispInfo,
+  WISP_FRAME, WISP_STREAM, parseWispFrame, encodeWispClose, encodeWispConnect, encodeWispData, encodeWispInfo,
 } from '../src/wisp.mjs';
 import { createFakeNetwork, wispTestClient, CONFORMANCE_KEY as KEY } from '../src/testing.mjs';
 import { fakeDataChannelPair, webStreamPair } from './helpers/wisp-fakes.mjs';
@@ -193,21 +193,24 @@ describe('flow control', () => {
       on(t, f) { (handlers[t] ??= []).push(f); return this; },
       write(_b, cb) { if (takes) queueMicrotask(cb); else this.waiting++; return takes; },
       stop() { takes = false; },
+      sends(b) { for (const f of handlers.data ?? []) f(b); },
       pause() {}, resume() {}, end() {}, destroy() { for (const f of handlers.close ?? []) f(false); },
     };
   }
   const frame = (n = 0) => encodeWispData(1, new Uint8Array(n));
   /** A session over a carrier of the test's own, which can pause its input or not, and may go on sending while it is paused. */
-  async function direct(sock, options, pauses) {
-    const guard = createRelayGuard(doc(), { dialHost: async () => ({ socket: sock, address: PUBLIC, class: 'public' }) });
-    const t = { sent: [], paused: 0, client: { kind: 'key', fingerprint: KEY }, maxMessageBytes: 65536, bufferedAmount: 0, send(b) { this.sent.push(parseWispFrame(b)); }, onMessage(cb) { this.receive = cb; }, onClose() {}, onDrain() {}, close(info) { this.closed = info; } };
-    if (pauses) Object.assign(t, { pauseReceive() { this.paused++; }, resumeReceive() {} });
+  async function direct(sock, options, pauses, onSocket) {
+    const dialHost = typeof sock === 'function' ? sock : async () => ({ socket: sock, address: PUBLIC, class: 'public' });
+    const caps = { streamsPerConnection: 256, perClient: 1024, total: 4096, perHost: 256 };
+    const guard = createRelayGuard(doc({ caps }), { dialHost: async (o) => { const d = await dialHost(o); onSocket?.(d.socket); return d; } });
+    const t = { sent: [], paused: 0, resumed: 0, client: { kind: 'key', fingerprint: KEY }, maxMessageBytes: 65536, bufferedAmount: 0, send(b) { this.sent.push(parseWispFrame(b)); }, onMessage(cb) { this.receive = cb; }, onClose(cb) { this.end = cb; }, onDrain() {}, close(info) { this.closed = info; } };
+    if (pauses) Object.assign(t, { pauseReceive() { this.paused++; }, resumeReceive() { this.resumed++; } });
     const server = createWispServer({ guard, ...options });
     server.serve(t);
     t.receive(encodeWispInfo());
     t.receive(encodeWispConnect(1, WISP_STREAM.TCP, 443, 'a.test'));
     await tick(10);
-    return { t, server, closeOf: () => t.sent.find((f) => f.type === WISP_FRAME.CLOSE)?.reason };
+    return { t, server, guard, closeOf: () => t.sent.find((f) => f.type === WISP_FRAME.CLOSE)?.reason };
   }
   const paced = async (t, frames) => { for (let i = 0; i < frames; i++) { t.receive(frame()); if (i % 4 === 3) await null; } await tick(5); };
 
@@ -219,8 +222,8 @@ describe('flow control', () => {
       assert.deepEqual([t.closed, closeOf()], [undefined, undefined], 'a client within its grant is served');
       sock.stop();
       let sent = 0;
-      while (!t.closed && closeOf() === undefined && sent < 3000) { t.receive(frame(pauses ? 0 : 1)); sent++; }
-      assert.ok(sent <= 129, `${sent} frames were taken`);
+      while (!t.closed && closeOf() === undefined && sent < 9000) { t.receive(frame(pauses ? 0 : 1)); sent++; }
+      assert.ok(sent <= 2177, `${sent} frames were taken`); // 64 KiB / 512 and 2048, and the one too many
       if (pauses) assert.deepEqual([t.paused > 0, closeOf(), server.counters().grantExceeded], [true, WISP_CLOSE.throttled, 1]);
       else assert.equal(t.closed.reason, 'max-queued-bytes');
     }
@@ -228,9 +231,13 @@ describe('flow control', () => {
 
   it('a carrier that can pause its input is paused for frames that wait, however small they are', async () => {
     const sock = stoppable();
-    const { t, closeOf } = await direct(sock, { bufferFrames: 64, maxQueuedBytes: 16 * 1024 }, true);
+    const { t, closeOf } = await direct(sock, { bufferFrames: 4096, maxQueuedBytes: 16 * 1024 }, true);
     sock.stop();
-    for (let i = 0; i < 32; i++) t.receive(frame(1));
+    for (let i = 0; i < 4096; i++) t.receive(frame(1));
+    assert.equal(t.paused, 0, 'a whole grant fits');
+    await tick(5);
+    for (let i = 0; i < 40; i++) t.receive(encodeWispConnect(2 + i, WISP_STREAM.TCP, 443, 'a.test'));
+    for (let i = 0; i < 40; i++) t.receive(encodeWispData(2 + i, new Uint8Array(1)));
     assert.deepEqual([t.paused, t.closed, closeOf()], [1, undefined, undefined]);
   });
 
@@ -248,6 +255,108 @@ describe('flow control', () => {
     assert.ok(sent > 2000, String(sent));
     assert.deepEqual([t.closed, closeOf()], [undefined, undefined]);
   });
+
+  it('a client that never reads is ended once too many replies wait for it, whatever they answer; one that reads is not', async () => {
+    const refused = (id) => encodeWispConnect(id, WISP_STREAM.TCP, 25, 'a.test'); // a mail port: refused
+    for (const reads of [false, true]) {
+      const { t } = await direct(stoppable(), {}, true);
+      const send = t.send;
+      t.send = function (b) { send.call(this, b); if (!reads) this.bufferedAmount += b.byteLength + 2; };
+      let n = 0;
+      for (; n < 40_000 && !t.closed; n++) { t.receive(refused(n + 2)); if (n % 100 === 99) await tick(); }
+      if (reads) assert.deepEqual([n, t.closed], [40_000, undefined]);
+      else { assert.equal(t.closed?.reason, 'replies-not-read'); assert.ok(n > 10_000 && n < 17_000, `${n} refusals`); }
+    }
+  });
+
+  it('replies that went out are not counted, however full the carrier stays', async () => {
+    const sock = stoppable();
+    const { t } = await direct(sock, {}, true);
+    // The carrier always holds 1 MiB of what the destination sent; each reply goes out behind it, some time later.
+    const send = t.send;
+    t.send = function (b) { send.call(this, b); this.bufferedAmount = 1024 * 1024; };
+    const f = frame(1000);
+    for (let i = 0; i < 400_000 && !t.closed; i++) { t.receive(f); if (i % 16 === 15) { sock.sends(new Uint8Array(1400)); await null; } if (i % 4096 === 0) t.sent.length = 0; }
+    assert.equal(t.closed, undefined);
+  });
+
+  /** A TCP destination on this computer that reads only once told to. */
+  async function destination(ctx) {
+    const got = []; const socks = new Set(); let reading = false;
+    const server = net.createServer({ pauseOnConnect: true, allowHalfOpen: true }, (s) => {
+      socks.add(s); s.on('error', () => {}); s.on('close', () => socks.delete(s));
+      s.on('data', (b) => got.push(b)); s.on('end', () => s.end());
+      if (reading) s.resume(); else s.pause();
+    });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    ctx.after(() => { for (const s of socks) s.destroy(); server.close(); });
+    const dial = () => new Promise((resolve, reject) => { const s = net.connect(server.address().port, '127.0.0.1', () => resolve({ socket: s, address: PUBLIC, class: 'public' })); s.once('error', reject); });
+    return { dial, socks, read() { reading = true; for (const s of socks) s.resume(); }, bytes: () => got.reduce((n, b) => n + b.byteLength, 0) };
+  }
+  const openStreams = async (t, from, n) => { for (let i = 0; i < n; i++) t.receive(encodeWispConnect(from + i, WISP_STREAM.TCP, 443, 'a.test')); await tick(30); };
+
+  for (const pauses of [true, false]) {
+    it(`data of a stream the client closed counts until it is written or dropped (a carrier that ${pauses ? 'pauses' : 'cannot pause'})`, async (ctx) => {
+      const dst = await destination(ctx);
+      const sockets = [];
+      const { t } = await direct(dst.dial, { }, pauses, (s) => sockets.push(s));
+      const big = new Uint8Array(65_000);
+      let id = 2; let peak = 0; let taken = 0;
+      for (let round = 0; round < 12 && !t.closed; round++) {
+        await openStreams(t, id, 8);
+        for (let s = id; s < id + 8; s++) {
+          for (let i = 0; i < 32 && !(t.paused > t.resumed) && !t.closed; i++) { t.receive(encodeWispData(s, big)); taken += big.byteLength; }
+          t.receive(encodeWispClose(s, 2));
+        }
+        id += 8;
+        peak = Math.max(peak, sockets.reduce((n, s) => n + (s.destroyed ? 0 : s.writableLength), 0));
+      }
+      assert.equal(t.closed, undefined);
+      assert.ok(peak < 17 * 1024 * 1024, `${Math.round(peak / 2 ** 20)} MiB waited`);
+      if (pauses) assert.ok(t.paused > 0 && taken < 24 * 1024 * 1024, `paused ${t.paused}, taken ${taken}`);
+      t.end();
+      for (let i = 0; i < 60 && !sockets.every((s) => s.destroyed); i++) await tick(50);
+      assert.ok(sockets.every((s) => s.destroyed), 'nothing is left open after 2 s');
+    });
+  }
+
+  it('what a client sent just before its CLOSE arrives, and just before it left too', async (ctx) => {
+    for (const leaves of [false, true]) {
+      const dst = await destination(ctx);
+      const { t } = await direct(dst.dial, {}, true);
+      const chunk = new Uint8Array(65_000);
+      for (let i = 0; i < 32; i++) t.receive(encodeWispData(1, chunk));
+      t.receive(encodeWispClose(1, 2));
+      if (leaves) t.end();
+      await tick(100);
+      dst.read();
+      for (let i = 0; i < 100 && dst.bytes() < 32 * 65_000; i++) await tick(10);
+      assert.equal(dst.bytes(), 32 * 65_000, `leaves ${leaves}`);
+    }
+  });
+
+  it('a relay that is killed drops what closed streams still had to send', async (ctx) => {
+    const dst = await destination(ctx);
+    const sockets = [];
+    const { t, guard } = await direct(dst.dial, {}, true, (s) => sockets.push(s));
+    for (let i = 0; i < 32; i++) t.receive(encodeWispData(1, new Uint8Array(65_000)));
+    t.receive(encodeWispClose(1, 2));
+    assert.equal(sockets[0].destroyed, false);
+    guard.kill();
+    assert.equal(sockets[0].destroyed, true);
+  });
+
+  for (const [bufferFrames, maxQueuedBytes, bytes] of [[65_535, 8 * 1024 * 1024, 100], [20_000, 8 * 1024 * 1024, 400], [32, 1024, 32], [4096, 1024 * 1024, 200]]) {
+    it(`a client can use its whole first grant with bufferFrames ${bufferFrames} and maxQueuedBytes ${maxQueuedBytes}, whatever the carrier`, async () => {
+      for (const pauses of [false, true]) {
+        const sock = stoppable();
+        const { t, closeOf } = await direct(sock, { bufferFrames, maxQueuedBytes }, pauses);
+        sock.stop();
+        for (let i = 0; i < bufferFrames && !t.closed; i++) t.receive(frame(bytes));
+        assert.deepEqual([t.closed, closeOf(), t.paused], [undefined, undefined, bufferFrames * bytes >= maxQueuedBytes && pauses ? 1 : 0], `pauses ${pauses}`);
+      }
+    });
+  }
 
   it('a connection whose waiting bytes pass maxQueuedBytes is ended (a carrier that cannot pause its input)', async () => {
     const { c, ended } = await dcRelay(doc(), { dial: async () => stuckSocket(), server: { bufferFrames: 64, maxQueuedBytes: 4096 } });
@@ -368,6 +477,28 @@ describe('robustness', () => {
 });
 
 describe('transports', () => {
+  it('a WebSocket whose client sends pings and reads no pong is ended; one that reads is not', () => {
+    for (const reads of [false, true]) {
+      const on = {}; let closed = null;
+      const ws = { bufferedAmount: 0, readyState: 1, on(t, f) { (on[t] ??= []).push(f); }, send() {}, close(code, reason) { closed ??= [code, reason]; }, terminate() {} };
+      websocketTransport(ws, { client: { kind: 'key', fingerprint: KEY } });
+      let n = 0;
+      for (; n < 40_000 && !closed; n++) { if (!reads) ws.bufferedAmount += 2; for (const f of on.ping ?? []) f(); }
+      if (reads) assert.deepEqual([n, closed], [40_000, null]);
+      else { assert.deepEqual(closed, [1008, 'replies-not-read']); assert.ok(n < 17_000, String(n)); }
+    }
+  });
+
+  it('what arrives before a session listens is bounded: past it the carrier is closed', () => {
+    const on = {}; let closed = null;
+    const ws = { bufferedAmount: 0, readyState: 1, on(t, f) { (on[t] ??= []).push(f); }, send() {}, close(code, reason) { closed ??= [code, reason]; }, terminate() {} };
+    websocketTransport(ws, { client: { kind: 'key', fingerprint: KEY } });
+    let n = 0;
+    for (; n < 40_000 && !closed; n++) for (const f of on.message) f(Buffer.alloc(1), true);
+    assert.deepEqual(closed, [1008, 'too much before the session started']);
+    assert.ok(n > 1000 && n < 3000, String(n));
+  });
+
   it('framedStreamTransport ends on a zero length or a length above maxMessageBytes', async () => {
     for (const len of [0, 70000]) {
       const [srv, cli] = webStreamPair();

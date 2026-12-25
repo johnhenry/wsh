@@ -23,6 +23,7 @@ import { normalizeGateway, createGatewaySession } from './gateway.mjs';
 import { createRpcHost, mcpServerAdapter } from './rpc.mjs';
 import { bindSocket } from './socket.mjs';
 import { resolveUsernamePattern } from './username.mjs';
+import { limitPongs } from '../wisp/replies.mjs';
 import { TLS_EXPORTER_LABEL, TLS_EXPORTER_LENGTH, CHANNEL_BINDING_KINDS } from '../channel-binding.mjs';
 
 export { parseAuthorizedKeys, parseAuthorizedKeyEntries, STREAM_ANNOUNCE, mcpServerAdapter };
@@ -230,6 +231,7 @@ export function createWshServer({
           conn.receive(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength));
         });
         ws.on('close', () => conn.close());
+        limitPongs(ws, () => ws.terminate());
         ws.on('error', () => {});
       });
       await new Promise((resolve, reject) => {

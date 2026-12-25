@@ -28,6 +28,9 @@ export async function listenPipeRelay(relay, { host = '127.0.0.1', port = 0, pat
     // `paired=1` is the host asking to be told when its partner arrives; an operator that sends it is not a host, so it is ignored.
     const notifyPaired = role === 'host' && url.searchParams.get('paired') === '1';
     wss.handleUpgrade(req, sock, head, (ws) => {
+      // `ws` answers every ping: a client that sends them and reads no pong is cut (a copy of `limitPongs`: this module imports none of this package).
+      let pings = 0;
+      ws.on('ping', () => { pings = ws.bufferedAmount === 0 ? 0 : pings + 1; if (pings > 16384) ws.terminate(); });
       relay.accept(ws, { id: m, role, notifyPaired, remote: { address: req.socket.remoteAddress, headers: req.headers } })
         .catch(() => { try { ws.close(1011, 'error'); } catch { /* gone */ } });
     });
