@@ -2,6 +2,7 @@ import type { RpcChannel } from './index.js';
 import type { WshRpcContext } from './server/index.js';
 import type { WshOnRefused } from './host.js';
 import type { ObjectsAllow, ObjectsWho, ObjectsOperation, ObjectsLimits, ObjectsMcpTool } from './objects.js';
+import type { HttpFetch } from './http-fetch.js';
 
 export { exposeObjects } from './objects.js';
 
@@ -209,7 +210,7 @@ export interface WshPageHostBaseOptions {
   name: string;
   /** Who may log in: `authorized_keys` lines (options such as `capabilities="mcp:search"` apply) or raw 32-byte keys. Required. */
   authorizedKeys: string | Uint8Array | Array<string | Uint8Array>;
-  /** The page's WebMCP tools as MCP. At least one of `mcp` and `expose` is needed. */
+  /** The page's WebMCP tools as MCP. At least one of `mcp`, `expose` and `httpFetch` is needed. */
   mcp?: Omit<WebMcpToolsOptions, 'window' | 'guard' | 'timers'>;
   /**
    * Object access (`wsh-objects`, `values` mode), off unless written: named roots, each with its allow-lists by operation (paths RELATIVE to the root:
@@ -217,6 +218,8 @@ export interface WshPageHostBaseOptions {
    * `mode: 'handles'` is this root's own opt-in to handles (`nodes: true` a second, for nodes and the window graph). See `@johnhenry/wsh/objects`.
    */
   expose?: Record<string, { mode?: 'values' | 'handles'; nodes?: boolean; wideEntries?: boolean; allow?: ObjectsAllow; authorize?: (who: ObjectsWho, op: ObjectsOperation) => boolean | Promise<boolean>; limits?: Partial<ObjectsLimits>; object?: object; eventFields?: Record<string, string[]>; /** Host-authored type texts for the far side's `.d.ts`, by path relative to the root (`'app.cart.add'`, `'app.bus@ready'`, `'@hashchange'`); checked, bounded, never evaluated. */ types?: Record<string, { value?: string; args?: string; result?: string; data?: string }>; /** An MCP face for named paths of this root (paths relative to it), served on the `mcp` channel beside the WebMCP tools: nothing is a tool by being allowed. */ mcp?: { tools: ObjectsMcpTool[] } }>;
+  /** Let an operator answer this page's own HTTP requests: what `createHttpFetch()` of `@johnhenry/wsh/http-fetch` gives. Off unless written. Until an operator answers (`@johnhenry/wsh/http-fetch-operator`), `fetch` rejects with `no-operator`. */
+  httpFetch?: Pick<HttpFetch, 'handler'>;
   /** `true` (default): the badge in `window.document`. Callbacks: for a context with no document, or your own UI. `false` needs `unattended: true`. */
   indicator?: boolean | WshPageIndicatorCallbacks;
   /** Nobody is in front of this window. Allows `indicator: false` and a window with no document; what needs approval is then denied unless `mcp.prompt` answers. */

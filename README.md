@@ -120,6 +120,8 @@ Every import below is a subpath of `@johnhenry/wsh`. All of them are browser-saf
 | `@johnhenry/wsh/server` | the Node host: `createWshServer`, relay, pipe relay, gateway (Node only) | [server](docs/reference/server.md) |
 | `@johnhenry/wsh/memory` | `createMemoryHost()`, a host inside this JavaScript realm | [hosts](docs/reference/hosts.md) |
 | `@johnhenry/wsh/page` | `createPageHost()`, a page as a host, with WebMCP tools | [hosts](docs/reference/hosts.md) |
+| `@johnhenry/wsh/http-fetch` | `createHttpFetch()`: a host asks its operator for an HTTP request | [rpc](docs/reference/rpc.md#http-fetch-a-host-asks-its-operator-for-an-http-request-356) |
+| `@johnhenry/wsh/http-fetch-operator` | `createHttpFetchOperator()`: the operator that answers it, under its own rules (Node) | [rpc](docs/reference/rpc.md#answering-the-operator) |
 | `@johnhenry/wsh/host` | the pieces under the hosts, for your own transport: `createConnectionFactory` | [browser](docs/reference/browser.md#browser-entry-points-the-connection-factory-and-bundle-size) |
 | `@johnhenry/wsh/reverse` | `createReverseHost()`: dial out to a relay and serve the operator it bridges | [relay](docs/reference/relay.md) |
 | `@johnhenry/wsh/pipe-relay` | the pipe relay: rendezvous and byte copying, no keys | [relay](docs/reference/relay.md) |

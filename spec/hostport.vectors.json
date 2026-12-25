@@ -65,7 +65,17 @@
     { "pattern": "**.example.com:443", "accepted": { "capability": false, "relay-destination": false, "gateway-rule": true } },
     { "pattern": "*example.com:443", "accepted": { "capability": false, "relay-destination": false, "gateway-rule": true } },
     { "pattern": "127.1:80", "accepted": { "capability": true, "relay-destination": false, "gateway-rule": true }, "note": "a legacy IPv4 spelling: relay-destination refuses it (#360), the others read a name" },
-    { "pattern": "-bad.example.com:80", "accepted": { "capability": false, "relay-destination": false, "gateway-rule": true } }
+    { "pattern": "-bad.example.com:80", "accepted": { "capability": false, "relay-destination": false, "gateway-rule": true } },
+    { "pattern": "\ufeffexample.com:443", "accepted": { "capability": false, "relay-destination": false, "gateway-rule": true }, "note": "white space around a rule is trimmed as Unicode has it (White_Space); a byte order mark is not white space, so this names nothing" },
+    { "pattern": "\u0085example.com:443", "accepted": { "capability": false, "relay-destination": false, "gateway-rule": true }, "note": "NEXT LINE is white space" },
+    { "pattern": "example.com :443", "accepted": { "capability": false, "relay-destination": false, "gateway-rule": true }, "note": "white space inside: read, and names nothing" },
+    { "pattern": "[ ::1 ]:443", "accepted": { "capability": false, "relay-destination": false, "gateway-rule": true }, "note": "the same in brackets" },
+    { "pattern": "[::1\ufeff]:443", "accepted": { "capability": false, "relay-destination": false, "gateway-rule": true } },
+    { "pattern": "[example.com]:443", "accepted": { "capability": false, "relay-destination": false, "gateway-rule": true }, "note": "a name in brackets: read as the name" },
+    { "pattern": "93.184.216.0/24 :443", "accepted": { "capability": false, "relay-destination": false, "gateway-rule": false } },
+    { "pattern": "93.184.216.0 /24", "accepted": { "capability": false, "relay-destination": false, "gateway-rule": false } },
+    { "pattern": "\ufeff93.184.216.0/24", "accepted": { "capability": false, "relay-destination": false, "gateway-rule": false } },
+    { "pattern": "::/0", "accepted": { "capability": false, "relay-destination": false, "gateway-rule": true } }
   ],
   "matches": [
     { "pattern": "example.com:443", "host": "example.com", "port": 443, "matches": { "capability": true, "relay-destination": true, "gateway-rule": true } },
@@ -118,6 +128,14 @@
     { "pattern": "*.example.com:8000-8100", "host": "example.com", "port": 8050, "matches": { "gateway-rule": false } },
     { "pattern": "example.com:0443", "host": "example.com", "port": 443, "matches": { "gateway-rule": true } },
     { "pattern": "*.0.0.1:443", "host": "127.0.0.1", "port": 443, "matches": { "capability": true, "relay-destination": false, "gateway-rule": false }, "note": "a suffix of digits: capability compares the text; elsewhere no name pattern names an address" },
-    { "pattern": "[::1]:443", "host": "[::1].", "port": 443, "matches": { "capability": false, "relay-destination": false, "gateway-rule": false }, "note": "no address, whatever a trailing dot is ignored on" }
+    { "pattern": "[::1]:443", "host": "[::1].", "port": 443, "matches": { "capability": false, "relay-destination": false, "gateway-rule": false }, "note": "no address, whatever a trailing dot is ignored on" },
+    { "pattern": "\ufeffexample.com:443", "host": "example.com", "port": 443, "matches": { "gateway-rule": false } },
+    { "pattern": "\u0085example.com:443", "host": "example.com", "port": 443, "matches": { "gateway-rule": true } },
+    { "pattern": "example.com :443", "host": "example.com", "port": 443, "matches": { "gateway-rule": false } },
+    { "pattern": "[ ::1 ]:443", "host": "::1", "port": 443, "matches": { "gateway-rule": false } },
+    { "pattern": "[::1\ufeff]:443", "host": "::1", "port": 443, "matches": { "gateway-rule": false } },
+    { "pattern": "[example.com]:443", "host": "example.com", "port": 443, "matches": { "gateway-rule": true } },
+    { "pattern": "::/0", "host": "2606:2800::1", "port": 443, "matches": { "gateway-rule": true } },
+    { "pattern": "::/0", "host": "93.184.216.34", "port": 443, "matches": { "gateway-rule": false } }
   ]
 }

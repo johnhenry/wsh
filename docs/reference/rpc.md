@@ -2,7 +2,8 @@
 
 Typed JSON-RPC 2.0 channels over a CBOR sequence (`client.openRpc`).
 
-Part of the wsh reference. Back to the [README](../../README.md). Exports: [`@johnhenry/wsh`](../api/index.md) (`RpcChannel`, `RpcError`, `RPC_*`) and [`@johnhenry/wsh/server`](../api/server.md).
+Part of the wsh reference. Back to the [README](../../README.md). Exports: [`@johnhenry/wsh`](../api/index.md) (`RpcChannel`, `RpcError`, `RPC_*`), [`@johnhenry/wsh/server`](../api/server.md), [`@johnhenry/wsh/http-fetch`](../api/http-fetch.md) and
+[`@johnhenry/wsh/http-fetch-operator`](../api/http-fetch-operator.md).
 
 ## RPC channels (object mode)
 
@@ -154,3 +155,67 @@ command opens no rpc channel, and `wsh-fs` needs the `file-transfer` scope
 and `hostFingerprint: null` unless `[server] host_key` is configured. The JS client
 needs nothing new: it reads `rpc` from `ServerHello`, and its file helpers prefer
 `wsh-fs` automatically once the server offers it.
+
+## `http-fetch`: a host asks its operator for an HTTP request (#356)
+
+A page is bound by CORS; the operator it is connected to is not. With `http-fetch` the **host** asks and the **operator** makes the request from its own
+machine, under its own rules. The contract (what may be asked, which headers go and come back, redirects, refusals, the wire shape) is
+[`spec/fetch-form.md`](../../spec/fetch-form.md). `@johnhenry/wsh/http-fetch` is the asking side:
+
+```js
+import { createHttpFetch, HttpFetchError } from '@johnhenry/wsh/http-fetch';
+
+const web = createHttpFetch();                                         // { maxResponseBytes }: 8 MiB for one body by default
+const host = await createPageHost({ window, relay, name, authorizedKeys, httpFetch: web });
+// any other host: rpc: { 'http-fetch': web.handler }
+
+const response = await web.fetch('https://api.example/items', { headers: { accept: 'application/json' }, signal });
+web.operators;                                                         // who fetches for this host now: [{ username, fingerprint }]
+```
+
+- **Off unless written.** A host that does not list the protocol does not offer it, and one that does asks nothing of anybody until `fetch` is called.
+- **Somebody has to answer**: an operator that opened the channel, [below](#answering-the-operator). Until one has, `fetch` rejects with `no-operator`.
+- **`fetch` is shaped like the platform's**, with these differences. The URL is absolute. Only the headers of the contract are sent and handed back, so no cookie
+  goes or comes. The body travels in one message (1 MiB by default with the rest of the request), so a stream is not taken. `redirect` is `follow` or `manual`.
+  The response body is as the destination sent it, not decompressed (`content-encoding` says so). A clone of the response does not keep its `url`.
+- **Failures** are an `HttpFetchError` with a `code`: a refusal of the contract by its name (`no-grant`, `credentials-not-allowed`, `destination-refused` with
+  `addressClass`, ...); after the head, the body errors with `byte-budget`, `time-budget`, `idle` or `origin-error`; and of this side `no-operator`, `operator-left` (the
+  channel closed before the end) and `bad-answer` (the answer is not what the contract describes). There is no time limit of its own: pass a `signal`.
+- **Limits of this side.** A body of at most `maxResponseBytes` (8 MiB); it is held for a slow reader in blocks of 64 KiB, however small the pieces it came in. Small pieces are gathered for up
+  to 10 ms, and a body that keeps dribbling them (over 32,000 with the default) ends with `byte-budget`. Response headers of at most 16 KiB (`bad-response`). An operator takes at most 64
+  requests at once on a channel; the next is refused with `budget-exceeded` and `budget: 'fetch-concurrent'`, and is not queued.
+- **With several operators** the one whose channel has been open longest is asked, so one that arrives later does not take over; `{ operator: fingerprint }` names one.
+- **Who may answer.** Opening the channel needs `rpc:http-fetch` for a key with a capability list; a key with no options may open it. The answer is that operator's word: see the
+  [Security model](security.md#security-model).
+
+### Answering: the operator
+
+`@johnhenry/wsh/http-fetch-operator` (Node) answers on a session it is logged in to. It makes the requests from its own machine, so it **lends its place on the network to the host**:
+
+```js
+import { createHttpFetchOperator } from '@johnhenry/wsh/http-fetch-operator';
+
+const operator = createHttpFetchOperator({ allow: ['api.example:443', '*.cdn.example:443'] });
+const channel = await operator.serve(client);   // a connected WshClient; channel.close() stops it
+```
+
+- **Nothing is fetched without a rule.** `allow` takes the destination rules of [`spec/hostport.md`](../../spec/hostport.md), class `gateway-rule`: a host, `*.` and a domain, an address or a
+  block, with a port or a range; a text that names no host (`*:443`) is an error. **A rule without a port means every port**, and `*` means every host. A host no rule names is refused (`no-grant`) before anything is looked up.
+- **Only public addresses are dialled**, whatever a rule says: `127.0.0.1` or `10.0.0.0/8` in `allow` opens nothing. A name is resolved once for each hop, a name with any address that is not
+  public is refused (`destination-refused`), and the connection goes to an address that was checked. Mail ports are never dialled (`port-blocked`). What is public but trusts this machine's
+  address (an API that allows your office) is reachable for the host as soon as a rule names it.
+- **Every redirect is judged again**: its rule, its lookup, its address. One to a host no rule names is `redirect-refused`.
+- **Credentials.** A request with `authorization` is refused with `credentials-not-allowed` unless `allowCredentials: true`; then the header goes to the origin the host named, and is dropped
+  for good at the first redirect off it. The operator adds no credential, cookie or proxy of its own. Certificates are always checked.
+- **Methods**: `GET` and `HEAD` unless `methods` lists more.
+- **Limits**: `maxRequestBytes` (1 MiB), `maxResponseBytes` (8 MiB), `maxHeaderBytes` (16 KiB each way), `maxRedirects` (5), `maxConcurrent` (16, over all channels), `maxConcurrentPerChannel` (8), `headTimeoutMs` and `timeoutMs`
+  (30 s each). A destination is read only as fast as the host's channel takes the body.
+- **A place is given back when the work is over, not when the host stops waiting.** The system resolver cannot be interrupted, so a request that was cancelled or ran out of time still counts in
+  `maxConcurrent` until its lookup and its `dial` have settled; otherwise a host could pile up lookups by asking and cancelling. `operator.unsettled` is how many
+  such requests there are, and every `onEvent` record has the figure. **If it stays at `maxConcurrent`, a resolver or `dial` never answers and every request is refused** with `budget-exceeded`
+  (`fetch-concurrent`): fix that, or make a new operator. Lookups of the system resolver share Node's small thread pool (4 threads unless `UV_THREADPOOL_SIZE` says more) with the rest of the
+  process, so slow ones can still delay its other lookups and file work: lower `maxConcurrent`, or give a `lookup` that does not use the pool (`dns.resolve4`) or has a time limit.
+- **One host cannot take every place.** `maxConcurrentPerChannel` (half of `maxConcurrent`, rounded up) is the most one channel may have. There, a request that is over also counts while the host has not
+  taken what was written to it: a host that stops reading uses up its own share, and nobody else's.
+- **What you can log.** `onEvent` gets one record for each request: method, host, port, status, bytes, redirects, `unsettled`, and why it was refused or ended. Never a path, a query, a header or a body.
+- **Not there**: a command (`bin`), an operator in the Rust `wsh`, HTTP/2, a proxy, a switch for private addresses.

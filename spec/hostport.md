@@ -12,7 +12,7 @@ In JavaScript both classes read there go through one parser and one matcher (`sr
 | --- | --- | --- |
 | `capability` | `gateway:tcp:HOST:PORT`, `gateway:udp:HOST:PORT` ([`capabilities.md`](capabilities.md)) | `src/key-options.mjs`, `crates/wsh-server/src/auth/capabilities.rs` |
 | `relay-destination` | `destinations` and `registryProxy.allow` of a relay policy ([`relay-policy.md`](relay-policy.md#destinations)) | `src/relay-policy.mjs`, `crates/wsh-core/src/relay_policy.rs` |
-| `gateway-rule` | `wsh --relay-gateway-allow` and `--dynamic-allow`, `[gateway] allowed_destinations` of `wsh-server` | `crates/wsh-core/src/gateway/policy.rs` |
+| `gateway-rule` | `wsh --relay-gateway-allow` and `--dynamic-allow`, `[gateway] allowed_destinations` of `wsh-server` | `crates/wsh-core/src/gateway/policy.rs`; `src/gateway-rule.mjs` (the operator of [`http-fetch`](fetch-form.md), which dials public addresses only, whatever a rule names) |
 
 Not covered: the `allow` list of the Node host's gateway (`createWshServer({ gateway: { allow } })`), which takes `*`, an exact
 `host` (every port) and an exact `host:port`, and compares text.
@@ -51,7 +51,10 @@ requires a port unless it says otherwise: a grant that leaves a port out by mist
 
 **Texts a `gateway-rule` accepts and gives no meaning.** That parser predates this document and refuses nothing it used to
 accept. Where the text is no pattern of the grammar (`a.*.example.com`, `**.example.com`) and for `*:PORT`, it reads a host
-literally named so, which no request names: the rule matches nothing. For "any host at one port" in this class, write a CIDR
+literally named so, which no request names: the rule matches nothing. White space around a rule (Unicode `White_Space`, so not
+U+FEFF) is taken off; white space or U+FEFF anywhere else makes such a text of a host (`[ ::1 ]:443`), and no address of a CIDR
+block, which is refused. A reader may refuse all of these where the rules are options of a program, as the operator of
+[`http-fetch`](fetch-form.md) does. For "any host at one port" in this class, write a CIDR
 block with a port (`0.0.0.0/0:443`), knowing that a rule naming a range also opens the non-public addresses in it.
 
 ## What a pattern matches
