@@ -8,8 +8,8 @@ body. This document is the contract between them: what may be asked, what is sen
 of the refusals. It has two users:
 
 - `http-fetch`, an rpc protocol of wsh: a host (a page) asks its operator over the session that is already open. Its wire shape is
-  [below](#over-a-wsh-session-http-fetch). **Status: the contract, its vectors and the pure half (`src/fetch-form.mjs`, internal) exist;
-  nothing asks or answers yet** (#356).
+  [below](#over-a-wsh-session-http-fetch). **Status: the asking side exists in JavaScript (`@johnhenry/wsh/http-fetch`);
+  nothing in this repository answers yet** (#356).
 - the fetch form of `@johnhenry/browsermesh-egress`, from which the rules were lifted. It has its own wire and its own grants.
 
 **The fetcher is the HTTP client, so it reads everything**: the URL, the headers, both bodies, also for `https:`. The asker cannot check a

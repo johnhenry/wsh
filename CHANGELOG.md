@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `@johnhenry/wsh/http-fetch` (#356): `createHttpFetch()`, the asking side of `http-fetch`. A host, such as a page, asks an operator that opened the channel for an
+  HTTP request and gets a `Response`: `web.fetch(url, init)`, refused with `no-operator` when nobody opened it. `createPageHost({ httpFetch: web })`, or
+  `rpc: { 'http-fetch': web.handler }` on any other host. Off unless written. The answer is the operator's word: see the Security model. There is no answering side yet: neither
+  a JavaScript operator nor a command of the Rust `wsh`.
+
 ## 0.69.0 / Rust `rust-v0.34.0` (2026-12-24)
 
 ### Added

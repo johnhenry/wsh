@@ -2,7 +2,7 @@
 
 Typed JSON-RPC 2.0 channels over a CBOR sequence (`client.openRpc`).
 
-Part of the wsh reference. Back to the [README](../../README.md). Exports: [`@johnhenry/wsh`](../api/index.md) (`RpcChannel`, `RpcError`, `RPC_*`) and [`@johnhenry/wsh/server`](../api/server.md).
+Part of the wsh reference. Back to the [README](../../README.md). Exports: [`@johnhenry/wsh`](../api/index.md) (`RpcChannel`, `RpcError`, `RPC_*`), [`@johnhenry/wsh/server`](../api/server.md) and [`@johnhenry/wsh/http-fetch`](../api/http-fetch.md).
 
 ## RPC channels (object mode)
 
@@ -154,3 +154,33 @@ command opens no rpc channel, and `wsh-fs` needs the `file-transfer` scope
 and `hostFingerprint: null` unless `[server] host_key` is configured. The JS client
 needs nothing new: it reads `rpc` from `ServerHello`, and its file helpers prefer
 `wsh-fs` automatically once the server offers it.
+
+## `http-fetch`: a host asks its operator for an HTTP request (#356)
+
+A page is bound by CORS; the operator it is connected to is not. With `http-fetch` the **host** asks and the **operator** makes the request from its own
+machine, under its own rules. The contract (what may be asked, which headers go and come back, redirects, refusals, the wire shape) is
+[`spec/fetch-form.md`](../../spec/fetch-form.md). `@johnhenry/wsh/http-fetch` is the asking side:
+
+```js
+import { createHttpFetch, HttpFetchError } from '@johnhenry/wsh/http-fetch';
+
+const web = createHttpFetch();                                         // { maxResponseBytes }: 8 MiB for one body by default
+const host = await createPageHost({ window, relay, name, authorizedKeys, httpFetch: web });
+// any other host: rpc: { 'http-fetch': web.handler }
+
+const response = await web.fetch('https://api.example/items', { headers: { accept: 'application/json' }, signal });
+web.operators;                                                         // who fetches for this host now: [{ username, fingerprint }]
+```
+
+- **Off unless written.** A host that does not list the protocol does not offer it, and one that does asks nothing of anybody until `fetch` is called.
+- **There is no answering side in this package yet.** An operator is a client that opens the channel (`client.openRpc('http-fetch')`) and answers `fetch` as
+  the contract says; `wsh`, the Rust client, has no command for it. Until an operator has opened the channel, `fetch` rejects with `no-operator`.
+- **`fetch` is shaped like the platform's**, with these differences. The URL is absolute. Only the headers of the contract are sent and handed back, so no cookie
+  goes or comes. The body travels in one message (1 MiB by default with the rest of the request), so a stream is not taken. `redirect` is `follow` or `manual`.
+  The response body is as the destination sent it, not decompressed (`content-encoding` says so). A clone of the response does not keep its `url`.
+- **Failures** are an `HttpFetchError` with a `code`: a refusal of the contract by its name (`no-grant`, `credentials-not-allowed`, `destination-refused` with
+  `addressClass`, ...); after the head, the body errors with `byte-budget`, `time-budget`, `idle` or `origin-error`; and of this side `no-operator`, `operator-left` (the
+  channel closed before the end) and `bad-answer` (the answer is not what the contract describes). There is no time limit of its own: pass a `signal`.
+- **With several operators** the one whose channel has been open longest is asked, so one that arrives later does not take over; `{ operator: fingerprint }` names one.
+- **Who may answer.** Opening the channel needs `rpc:http-fetch` for a key with a capability list; a key with no options may open it. The answer is that operator's word: see the
+  [Security model](security.md#security-model).

@@ -17,7 +17,8 @@
  * What a remote session can do is exactly: open the `mcp` rpc channel and list and call the tools named in `mcp.allow` (narrowed
  * further by the key's `capabilities="mcp:TOOL"`), and, if `expose` is written, open the `wsh-objects` channel and read, call and set the
  * paths its allow-lists name on the roots it names (`rpc:wsh-objects` is the capability for that channel). Nothing is exposed by default,
- * and passing `window` is not exposing it. There is no exec, no file access, no gateway. The session must be SEALED (the pipe
+ * and passing `window` is not exposing it. With `httpFetch` it may also open the `http-fetch` channel, on which the page asks and the operator
+ * answers (#356): it reaches nothing of the page, and what it answers is its own word. There is no exec, no file access, no gateway. The session must be SEALED (the pipe
  * relay then sees ciphertext only), a visible indicator with a Stop control is in the page while anyone is connected, and a
  * consequential tool waits for the person at the page to allow it. What this cannot make safe is in the Security model (docs/reference/security.md#security-model).
  *
@@ -188,6 +189,8 @@ function createDomIndicator(window, { name }) {
  * @param {string} options.name - what this tab is called (shown in the indicator, the `serverInfo` of the MCP server)
  * @param {string | Uint8Array | Array<string | Uint8Array>} options.authorizedKeys - who may log in, as `authorized_keys` lines (with their
  *   options, e.g. `capabilities="mcp:search_products"`) or raw keys. Required and non-empty.
+ * @param {{ handler: Function }} [options.httpFetch] - what `createHttpFetch()` of `@johnhenry/wsh/http-fetch` gives: an operator that opens the
+ *   `http-fetch` channel then answers the page's `httpFetch.fetch(url)` (#356)
  * @param {{ allow?: string[], approve?: 'never' | 'consequential' | 'always', tools?: object[], prompt?: Function, limits?: object, onCall?: Function, server?: object }} [options.mcp]
  *   the page's WebMCP tools as MCP, see `webmcpTools`. `allow` names the tools; nothing is allowed by default.
  * @param {true | false | { connected(who, control: { stop(): Promise<void> }): void, disconnected(who): void }} [options.indicator=true]
@@ -215,7 +218,7 @@ function createDomIndicator(window, { name }) {
  * @param {(line: string) => void} [options.onLog]
  */
 export async function createPageHost(options = {}) {
-  const { window, relay, connect, name, authorizedKeys, mcp, expose, indicator = true, unattended = false, hostKey, hostKeyStore, onSession, onSessionEnd, onRefused, onClose, reconnect = true, loginTimeoutMs, onLog = () => {} } = options;
+  const { window, relay, connect, name, authorizedKeys, mcp, expose, httpFetch, indicator = true, unattended = false, hostKey, hostKeyStore, onSession, onSessionEnd, onRefused, onClose, reconnect = true, loginTimeoutMs, onLog = () => {} } = options;
   if (!window || (typeof window !== 'object' && typeof window !== 'function')) {
     throw new TypeError('createPageHost: window is required: it is the realm served and the only thing this reads (pass `window`, an iframe\'s contentWindow, or a worker\'s self)');
   }
@@ -226,7 +229,8 @@ export async function createPageHost(options = {}) {
   }
   if (mcp !== undefined && !isObj(mcp)) throw new TypeError('createPageHost: mcp must be an object { allow: [...tool names] }');
   if (expose !== undefined && !isObj(expose)) throw new TypeError('createPageHost: expose must be an object of named roots: { window: { mode: \'values\', allow: { get: [...] } } }');
-  if (mcp === undefined && expose === undefined) throw new TypeError('createPageHost: nothing to serve: pass mcp: { allow: [...tool names] } and/or expose: { window: { allow } }');
+  if (httpFetch !== undefined && (!isObj(httpFetch) || typeof httpFetch.handler !== 'function')) throw new TypeError('createPageHost: httpFetch must be what createHttpFetch() of @johnhenry/wsh/http-fetch gives');
+  if (mcp === undefined && expose === undefined && httpFetch === undefined) throw new TypeError('createPageHost: nothing to serve: pass mcp: { allow: [...tool names] } and/or expose: { window: { allow } }');
   const exposed = expose === undefined ? null : exposedRoots(window, expose);
   const doc = window.document ?? null;
   const callbacks = isObj(indicator) ? indicator : null;
@@ -333,7 +337,7 @@ export async function createPageHost(options = {}) {
     dataStreams: false,
     sealSession: 'require',
     loginTimeoutMs,
-    rpc: { ...(mcpHandler ? { mcp: mcpHandler } : {}), ...(objectsHandler ? { [OBJECTS_PROTOCOL]: objectsHandler } : {}) },
+    rpc: { ...(mcpHandler ? { mcp: mcpHandler } : {}), ...(objectsHandler ? { [OBJECTS_PROTOCOL]: objectsHandler } : {}), ...(httpFetch ? { 'http-fetch': httpFetch.handler } : {}) },
     onRefused,
     onLog,
   });
