@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Added
+
+- Rust: `wsh_core::wisp_frames`, the frames of Wisp v1 and v2, read and written with no dependency (#368). No command uses it yet: there is still no
+  `wsh wisp`. `spec/wisp-frames.vectors.json` holds for it and for `@johnhenry/wsh/wisp`.
+
 ### Changed
 
 - The JavaScript readers of `host:port` patterns, capabilities (`gateway:tcp:HOST:PORT`) and the relay policy's `destinations` and
