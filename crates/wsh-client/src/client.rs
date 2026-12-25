@@ -1484,9 +1484,14 @@ impl WshClient {
     ) -> WshResult<Arc<WshSession>> {
         let session = match ok.data_mode {
             SessionDataMode::Stream => {
-                let stream = {
-                    let mut t = self.transport.lock().await;
-                    t.open_stream().await?
+                // Not through the transport lock: the dispatch loop holds it while it waits for a control message,
+                // and the host sends none until it has the stream.
+                let stream = match &self.stream_opener {
+                    Some(opener) => opener.open().await?,
+                    None => {
+                        let mut t = self.transport.lock().await;
+                        t.open_stream().await?
+                    }
                 };
 
                 WshSession::new_stream(

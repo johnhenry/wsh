@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Fixed
+
+- Rust: `wsh` running a command on a listening npm host (`createWshServer().listen()`) over `ws://` usually printed nothing and exited with 0, after 3 s; when the output did arrive, the exit code was
+  lost (255). It waited for a lock before it opened the stream for the output, and did not wait for the exit status, which comes after the output's end (#405). `dataStreams: false` is no longer needed for the Rust client's commands over WebSocket.
+
 ### Added
 
 - `@johnhenry/wsh/http-fetch` (#356): `createHttpFetch()`, the asking side of `http-fetch`. A host, such as a page, asks an operator that opened the channel for an

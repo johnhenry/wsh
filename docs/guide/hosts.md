@@ -52,7 +52,7 @@ await host.close();
   `TypeError` when the host is created. `await host.hostFingerprint` is what a
   client pins.
 - **`dataStreams: false`** serves a peer that cannot open QMux data streams
-  (the Rust client over WebSocket): exec output then rides the control stream
+  (the Rust client over WebSocket before `rust-v0.35.0`): exec output then rides the control stream
   and RPC is offered in its virtual form. It is also required for a
   [sealed session](server.md#sealed-sessions).
 - `host.accept(socket)` serves a WebSocket-like object you opened yourself;

@@ -33,6 +33,9 @@ use crate::terminal as term;
 /// Size of the read buffers for output and stdin.
 const OUTPUT_BUFFER: usize = 64 * 1024;
 
+/// How long the exit status may come after the end of the output.
+const EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Execute a remote command and print its output.
 pub async fn run(
     target: &str,
@@ -88,6 +91,10 @@ pub async fn run(
         copy_output(&session).await?;
     }
 
+    // On a data stream the output ends before the host's `Exit` arrives on the control stream (#405).
+    if session.exit_code().await.is_none() {
+        session.wait_closed(EXIT_WAIT).await;
+    }
     let exit_code = session.exit_code().await;
     let _ = session.close().await;
     let _ = client.disconnect().await;
