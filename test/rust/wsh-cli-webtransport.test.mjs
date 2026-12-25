@@ -125,11 +125,16 @@ describe('the Rust wsh logs in over WebTransport', () => {
     }));
   }
 
-  it('a host key that is not accepted ends it: WebSocket is not tried with the same question', async () => withServer(async (hash, port, target) => {
-    rmSync(path.join(home, '.wsh', 'known_hosts'), { force: true });
-    const r = await wsh(hash, ['-p', port, target, 'true'], { accept: false });
-    assert.notEqual(r.code, 0);
-    assert.match(r.stderr, /authenticity of host/);
-    assert.doesNotMatch(r.stderr, /across transports/);
-  }));
+  it('a host key that is not accepted ends it: WebSocket is not tried with the same question', { skip: skipNpm }, async () => {
+    const cert = generateSelfSignedCertificate();
+    const server = createWshServer({ auth: { authorizedKeys }, hostKey: true, exec: true, webTransport: { cert: cert.cert, privKey: cert.privKey, path: '/' } });
+    try {
+      await server.listen();
+      const { port } = new URL(server.webTransport().url);
+      const r = await wsh(cert.hashHex, ['-p', port, 'tester@127.0.0.1', 'true'], { accept: false });
+      assert.notEqual(r.code, 0);
+      assert.match(r.stderr, /authenticity of host/);
+      assert.doesNotMatch(r.stderr, /across transports/);
+    } finally { await server.close(); }
+  });
 });
