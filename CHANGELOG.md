@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.69.0 (2026-12-24; the Rust side is in the next `rust-v*` release after `rust-v0.33.0`)
+## 0.69.0 / Rust `rust-v0.34.0` (2026-12-24)
 
 ### Added
 
@@ -95,7 +95,7 @@
   carries, `true` from `authorize` includes listening so list `gateway:listen:tcp:<port>` when `reverse` is on, `who`, `end(reason)` for
   one listener, `close(reason)` for a deliberate end. One runnable example covers all six.
 
-## 0.68.0 (2026-12-22; the Rust side is in the next `rust-v*` release after `rust-v0.33.0`)
+## 0.68.0 (2026-12-22; the Rust side is in `rust-v0.34.0`)
 
 ### Fixed
 
