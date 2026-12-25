@@ -943,7 +943,10 @@ mod tests {
         for rule in v["refused"].as_array().unwrap() {
             let rule = rule.as_str().unwrap();
             let why = parse_rule_check(rule).expect_err(rule);
-            assert!(why.contains("IPv4-mapped") && why.contains("below /96"), "{rule}: {why}");
+            assert!(
+                why.contains("IPv4-mapped") && why.contains("below /96"),
+                "{rule}: {why}"
+            );
         }
         let why = parse_rule_check("[::ffff:10.0.0.0]/8:443").unwrap_err();
         assert!(why.contains("10.0.0.0/8 or ::ffff:10.0.0.0/104"), "{why}");

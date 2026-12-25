@@ -1025,7 +1025,10 @@ mod tests {
         );
         client.send_handshake().unwrap();
         let sid = client.open_stream().await.unwrap();
-        client.write_stream(sid, b"").await.unwrap();
+        client
+            .write_stream(sid, &request(1, "host.ping"))
+            .await
+            .unwrap(); // the server knows the stream from its first bytes
         let (control, mut rx) = mpsc::channel(8);
         assert!(s.on_stream_open(sid, &qmux, control));
         let chunk = refused_requests(1 << 20);
@@ -1033,12 +1036,26 @@ mod tests {
             Some(Channel::Bound(input)) => input.limit,
             _ => panic!("bound"),
         };
+        // Enough for the answers to use up the window, and then time to stop there.
         let mut sent = 0;
+        for _ in 0..2 {
+            assert!(s.on_stream_data(sid, chunk.clone()));
+            sent += chunk.len();
+        }
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert!(
+            matches!(s.channels.get(&1), Some(Channel::Bound(i)) if i.waiting.load(Ordering::Relaxed) > 0),
+            "the channel waits for the client to read"
+        );
         while sent < limit * 2 && s.live.load(Ordering::Relaxed) > 0 {
             assert!(s.on_stream_data(sid, chunk.clone()));
             sent += chunk.len();
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
+        assert!(
+            sent + chunk.len() > limit,
+            "closed after {sent} bytes, before the limit"
+        );
         let close = async {
             while let Some(m) = rx.recv().await {
                 if matches!(m.payload, Payload::Close(_)) {
@@ -1060,7 +1077,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_client_that_reads_can_send_far_more_than_the_limit() {
+    async fn a_client_that_reads_its_answers_can_send_far_more_than_the_limit() {
         let mut w = wire();
         let sessions = Arc::new(tokio::sync::Mutex::new(RpcSessions::new(
             Some(settings(false)),
@@ -1069,11 +1086,19 @@ mod tests {
         let _control = drive(&mut w, sessions.clone());
         sessions.lock().await.open("wsh-host", || 1, true);
         let sid = w.client.open_stream().await.unwrap();
-        let (client, chunk) = (w.client.clone(), refused_requests(1 << 20));
-        let rounds = 80;
-        let expected = rounds * chunk.len() / request(1, "no.such.method").len();
+        let client = w.client.clone();
+        let per_chunk = 256;
+        let chunk = padded_request(1, 3000).repeat(per_chunk);
+        let rounds = 3 * MIN_INPUT_LIMIT / chunk.len();
+        let expected = rounds * per_chunk;
+        let read = Arc::new(AtomicUsize::new(0));
+        let seen = read.clone();
         tokio::spawn(async move {
-            for _ in 0..rounds {
+            for round in 0..rounds {
+                // Up to 3 MiB of requests on the way.
+                while round > seen.load(Ordering::Relaxed) / per_chunk + 4 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
                 client.write_stream(sid, &chunk).await.unwrap();
             }
         });
@@ -1085,7 +1110,10 @@ mod tests {
                 .expect("timed out")
                 .expect("client events closed");
             match ev {
-                QMuxEvent::StreamData { data, .. } => answers += dec.feed(&data).unwrap().len(),
+                QMuxEvent::StreamData { data, .. } => {
+                    answers += dec.feed(&data).unwrap().len();
+                    read.store(answers, Ordering::Relaxed);
+                }
                 QMuxEvent::StreamEnd { .. } => panic!("closed after {answers} of {expected}"),
                 _ => {}
             }

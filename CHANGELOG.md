@@ -20,11 +20,25 @@
   carries, in the rule and in the destination, as the Node host does. `10.0.0.0/8` matches `::ffff:10.0.0.1`; `::/0` no longer does, and `::ffff:0:0/96` means
   every IPv4 address. **If you rely on an IPv6 block for IPv4-mapped addresses, add the IPv4 block.**
 - An address block that is wider than `64:ff9b::/96` (NAT64) or `2002::/16` (6to4) no longer opens an address in them that carries an IPv4 address which is not
-  public. This holds for those Rust rules and for `allow` (and an `allowPrivate` list) of the Node gateway and `@johnhenry/wsh/address-guard`. **To reach such
+  public, and one wider than `64:ff9b:1::/48` (local-use NAT64) opens no address in that. This holds for those Rust rules and for `allow` (and an `allowPrivate` list) of the Node gateway and `@johnhenry/wsh/address-guard`. **To reach such
   an address, name a block inside that prefix.** `spec/address-rules.vectors.json` has the cases, for both.
-- Wisp core (`createWispServer`, `createWispRelay`, `wsh-wisp`): `maxQueuedBytes` counts each DATA frame that waits for its destination as its data and 512 bytes
-  more, so that it bounds the memory of small frames too, and what a client has not used of its CONTINUEs adds up to `maxQueuedBytes / 512` frames at most
-  (16384 by default). Clients that follow the protocol are served as before. If you set `maxQueuedBytes` below `bufferFrames` x 512 bytes, raise it.
+- An IPv4-mapped address with a prefix below /96, such as `::ffff:10.0.0.0/8`, is refused as a rule, with a message that names what was probably meant (`10.0.0.0/8` or
+  `::ffff:10.0.0.0/104`). In Node it matched nothing; in Rust it was the IPv6 block around that notation (`::/8`), so `::1` was in it. **An `allow`, `deny`, `allowPrivate`
+  or `http-fetch` operator list with one now throws at start, `--relay-gateway-allow` and `--dynamic-allow` refuse it, and `wsh-server` logs and ignores it. Correct the
+  rule.** `parseCidr` gives null for it.
+- Wisp core (`createWispServer`, `createWispRelay`, `wsh-wisp`): what one client can make a relay hold is bounded in every direction. Clients that follow the protocol and read
+  what they are sent are served as before.
+  - DATA that waits for a destination: beside `maxQueuedBytes` for the data (8 MiB, as before), each waiting frame costs 512 bytes, and data and frames together may be
+    `maxQueuedBytes` + 512 x `bufferFrames` (or 2048 frames if that is more): 9 MiB by default. Past it a carrier that can pause is paused, and ended at twice that (at least 3 MiB
+    more); one that cannot is ended (`max-queued-bytes`). Every setting 0.69.0 accepted is accepted. **A client can use its whole grant if `maxQueuedBytes` is at least `bufferFrames` x its
+    frame size, so `bufferFrames` x (512 + frame size) is what one stream can hold.** What a client has not used of its CONTINUEs adds up to as many frames as could wait (18432 by default).
+  - Data of a stream the client has closed still goes to its destination, for up to 2 s, and now counts until it is written. If it would end the connection, the oldest of it is dropped
+    instead. A relay that is killed, or a connection that is cut, drops it at once.
+  - Replies: a client that lets 16384 of them wait (CLOSE for refused CONNECTs, CONTINUE, pongs) is ended with 1008 `replies-not-read`. Messages that come before the
+    session listens may be 1 MiB; past it the carrier is closed.
+- `rpc` channels: a peer that sends requests and reads no answers has its channel closed (`replies-not-read`) once 16384 answers and refusals wait, and while more than
+  `maxInflight` x `maxMessageBytes` bytes of answers wait (64 MiB by default) a further request is refused with `-32002`. In Rust, where answers were bounded already, the channel is closed once that much
+  input waits for a stream whose answers are not read. `createWshServer().listen()` and the pipe relay cut a WebSocket that sends 16384 pings and reads no pong.
 - Rust: `wsh-core` no longer depends on `ssh-key`, which nothing used. That removes 23 crates from the lockfile, `rsa` among them.
 - The JavaScript readers of `host:port` patterns, capabilities (`gateway:tcp:HOST:PORT`) and the relay policy's `destinations` and
   `registryProxy.allow`, share one parser and one matcher (#358). What each accepts and matches is unchanged. `spec/hostport.vectors.json`

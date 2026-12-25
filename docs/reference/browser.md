@@ -60,7 +60,7 @@ optional ML-KEM backend, is left out of the measurement. What a page ships is wh
 | `@johnhenry/wsh/identity` (whole entry point) | 15.7 kB | 5.7 kB |
 | `@johnhenry/wsh/http-fetch` (whole entry point) | 11.1 kB | 4.7 kB |
 | `@johnhenry/wsh/duplex` (whole entry point) | 156.9 kB | 48.6 kB |
-| `@johnhenry/wsh/address-guard` (whole entry point) | 9.1 kB | 3.6 kB |
+| `@johnhenry/wsh/address-guard` (whole entry point) | 10.1 kB | 4.0 kB |
 | `@johnhenry/wsh/gateway` (whole entry point) | 62.0 kB | 19.8 kB |
 | `@johnhenry/wsh/relay-policy` (whole entry point) | 15.4 kB | 6.1 kB |
 | `import { createRelayGuard, createWispServer } from '@johnhenry/wsh/wisp'` | 40.2 kB | 14.6 kB |

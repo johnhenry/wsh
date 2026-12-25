@@ -184,7 +184,8 @@ const { socket: udp } = await dialUdpChecked('example.com', 53);
   they are (`teredo`). The deprecated IPv4-compatible form (`::127.0.0.1`) and the local-use NAT64 prefix (`64:ff9b:1::/48`)
   are `reserved`. An IPv4-mapped address is matched by an `allow` or `deny` entry as the IPv4 address it carries, so `::/0` does not
   cover it. A NAT64 or 6to4 address that carries an IPv4 address which is not public is opened by an `allow` entry inside
-  `64:ff9b::/96` or `2002::/16` only, not by a wider block such as `::/0` (`spec/address-rules.vectors.json`, run by the Rust gateway too).
+  `64:ff9b::/96` or `2002::/16` only, and a local-use NAT64 address by one inside `64:ff9b:1::/48` only (no IPv4 address is read out of it: a `deny` entry for an
+  IPv4 block does not cover it), not by a wider block such as `::/0`. `::ffff:10.0.0.0/8`, an IPv4-mapped address with a prefix below /96, is an error (write `10.0.0.0/8`) (`spec/address-rules.vectors.json`, run by the Rust gateway too).
 - **Refusing those forms altogether (#381)**: `refuseEmbeddedIPv4: true`, on `checkAddress`, `resolveChecked` and the two dials,
   refuses an IPv4-mapped, NAT64 or 6to4 address whatever IPv4 address it carries. It is for a host that cannot vouch for the
   translator or tunnel on its path. The refused address keeps its class and the reason is `embedded-ipv4` (in `refused` too:
