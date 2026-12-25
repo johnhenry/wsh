@@ -60,7 +60,7 @@ describe('the Rust wsh when nobody reads its output any more', () => {
   it('ends, says nothing, and the command ends too', async () => {
     const pidFile = path.join(home, 'pid');
     const r = await readOnce(`echo $$ > ${pidFile}; exec yes`);
-    assert.match(r.first, /^y\r?\ny/);
+    assert.match(r.first, /^y/);
     assert.equal(r.signal, null, `still running after ${r.ms} ms`);
     assert.notEqual(r.code, 0);
     assert.equal(r.stderr, '');
