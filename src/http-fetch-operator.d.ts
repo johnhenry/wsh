@@ -21,12 +21,14 @@ export interface HttpFetchEvent {
   readonly refused?: HttpFetchRefusal;
   /** Why the body stopped early; `cancelled`: the host, or the channel closing. */
   readonly ended?: HttpFetchEnd | 'cancelled';
+  /** `HttpFetchOperator.unsettled` at that moment, this request included. One that stays up means a resolver or a `dial` that never answers. */
+  readonly unsettled: number;
 }
 
 export interface HttpFetchOperatorOptions {
   /**
    * Which hosts and ports may be fetched from: destination rules of `spec/hostport.md`, class `gateway-rule` (`api.example:443`, `*.example.com:443`, `example.com` for every
-   * port, `93.184.216.0/24:443`, `*`). Default: none, and every request is refused. A text that is no rule is a `TypeError`. Whatever a rule says, only public addresses are dialled.
+   * port, `93.184.216.0/24:443`, `*`). Default: none, and every request is refused. A text that is no rule, or that names no host (`*:443`), is a `TypeError`. Whatever a rule says, only public addresses are dialled.
    */
   allow?: readonly string[];
   /** Default `['GET', 'HEAD']`. `CONNECT` and `TRACE` cannot be listed. */
@@ -41,7 +43,10 @@ export interface HttpFetchOperatorOptions {
   maxHeaderBytes?: number;
   /** Default 5, at most 20. */
   maxRedirects?: number;
-  /** Requests at once, over every channel of this operator. Default 16. */
+  /**
+   * Requests at once, over every channel of this operator. Default 16. A request that is over, cancelled ones too, counts until every lookup, `dial` and write to the host it
+   * started has settled: see `unsettled`.
+   */
   maxConcurrent?: number;
   /** To the final response head, every hop together. Default 30000. */
   headTimeoutMs?: number;
@@ -49,9 +54,9 @@ export interface HttpFetchOperatorOptions {
   timeoutMs?: number;
   /** Default `wsh-http-fetch`. */
   userAgent?: string;
-  /** Every answer for a name, asked once for each hop. Default: the system resolver. */
+  /** Every answer for a name, asked once for each hop. Default: the system resolver. One that never settles holds its request's place in `maxConcurrent`. */
   lookup?: (name: string, options: { family: 0 | 4 | 6 }) => Promise<ReadonlyArray<string | { address: string }>>;
-  /** Connect a TCP socket to this address, which has been checked. Default: Node's own. */
+  /** Connect a TCP socket to this address, which has been checked. Default: Node's own. One that never settles holds its request's place: heed `signal`. */
   dial?: (target: { address: string; port: number; family: 4 | 6; signal: AbortSignal }) => Promise<Socket>;
   onEvent?: (event: HttpFetchEvent) => void;
 }
@@ -66,6 +71,8 @@ export interface HttpFetchOperator {
   answer(channel: RpcChannel): void;
   /** Requests being answered now. */
   readonly running: number;
+  /** Requests that are over and still hold a place in `maxConcurrent`, because something they started has not settled. At `maxConcurrent` every request is refused. */
+  readonly unsettled: number;
 }
 
 /** The answering side of `http-fetch`. Without `allow` it refuses every request. */

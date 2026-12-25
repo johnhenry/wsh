@@ -51,7 +51,10 @@ requires a port unless it says otherwise: a grant that leaves a port out by mist
 
 **Texts a `gateway-rule` accepts and gives no meaning.** That parser predates this document and refuses nothing it used to
 accept. Where the text is no pattern of the grammar (`a.*.example.com`, `**.example.com`) and for `*:PORT`, it reads a host
-literally named so, which no request names: the rule matches nothing. For "any host at one port" in this class, write a CIDR
+literally named so, which no request names: the rule matches nothing. White space around a rule (Unicode `White_Space`, so not
+U+FEFF) is taken off; white space or U+FEFF anywhere else makes such a text of a host (`[ ::1 ]:443`), and no address of a CIDR
+block, which is refused. A reader may refuse all of these where the rules are options of a program, as the operator of
+[`http-fetch`](fetch-form.md) does. For "any host at one port" in this class, write a CIDR
 block with a port (`0.0.0.0/0:443`), knowing that a rule naming a range also opens the non-public addresses in it.
 
 ## What a pattern matches
@@ -61,6 +64,7 @@ block with a port (`0.0.0.0/0:443`), knowing that a rule naming a range also ope
   and `a.b.example.com`, not `example.com`, `evilexample.com` or `example.com.evil.net`.
 - An address matches a destination that names that address.
 - A CIDR block matches an address inside it. An IPv4 block does not match the IPv4-mapped form of an address.
+  In the JavaScript reader an IPv6 block such as `::/0` does not cover IPv4-mapped addresses (`::ffff:93.184.216.34`) either.
 - A port range includes both ends.
 - A trailing dot on the requested name is ignored by `relay-destination` and `gateway-rule`; `capability` compares it as written.
 - `relay-destination` and `gateway-rule` compare addresses as addresses; `capability` compares their text, so another spelling of

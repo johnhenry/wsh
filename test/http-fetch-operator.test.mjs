@@ -91,7 +91,7 @@ describe('http-fetch, both sides', () => {
         host: 'a.example:8080', 'user-agent': 'wsh-http-fetch', 'accept-encoding': 'identity', connection: 'close', accept: 'x/y', 'content-type': 'text/plain;charset=UTF-8', 'content-length': '5',
       } }]);
       await eventually(() => events.length, 'the event');
-      assert.deepEqual(events, [{ method: 'POST', host: 'a.example', port: 8080, status: 201, bytes: 300_000, redirects: 0 }]);
+      assert.deepEqual(events, [{ method: 'POST', host: 'a.example', port: 8080, status: 201, bytes: 300_000, redirects: 0, unsettled: 0 }]);
     });
   }
 
@@ -200,6 +200,15 @@ describe('what an operator refuses', () => {
     await assert.rejects(web.fetch('http://a.example/'), code('connect-failed', { detail: 'refused' }));
     const other = await setup({ lookup: async () => { throw new Error('SERVFAIL at 10.0.0.1'); } });
     await assert.rejects(other.web.fetch('http://a.example/'), (e) => { code('lookup-failed')(e); assert.doesNotMatch(inspect(e), /10\.0\.0\.1/); return true; });
+  });
+
+  it('dials the one text of the address that was checked, not the text of the resolver', async () => {
+    const seen = [];
+    for (const [answer, address, family] of [['::ffff:93.184.216.34', A, 4], [` ${A} `, A, 4], ['2606:2800:0:0:0:0:0:ABCD', '2606:2800::abcd', 6]]) {
+      const { web } = await setup({ lookup: async () => [answer], dial: async (t) => { seen.push([t.address, t.family]); throw new Error('no'); } });
+      await assert.rejects(web.fetch('http://a.example/'), code('connect-failed', { detail: 'failed' }));
+      assert.deepEqual(seen.pop(), [address, family]);
+    }
   });
 
   it('tries the next checked address when one does not answer', async () => {
@@ -315,6 +324,59 @@ describe('budgets', () => {
     assert.equal((await third).status, 200);
   });
 
+  for (const work of ['lookup', 'dial']) {
+    it(`a ${work} that never settles keeps its place after the request is cancelled or out of time, and the owner is told`, async () => {
+      const stuck = [];
+      const { web, operator, events } = await setup({ maxConcurrent: 3, headTimeoutMs: 40, [work]: () => new Promise((_r, reject) => { stuck.push(reject); }) });
+      const outcomes = [];
+      for (let i = 0; i < 40; i++) {
+        const ac = new AbortController();
+        const r = web.fetch(`http://n${i}.example/`.replace(/n\d+/, work === 'dial' ? 'a' : '$&'), { signal: ac.signal }).catch((e) => outcomes.push(e.code ?? e.name));
+        if (i === 0) await r; // out of time; the others are cancelled
+        else { await new Promise((ok) => setTimeout(ok, 5)); ac.abort(); await r; }
+      }
+      assert.equal(stuck.length, 3, 'no more than maxConcurrent were started');
+      assert.deepEqual([outcomes[0], outcomes.at(-1)], ['connect-failed', 'budget-exceeded']);
+      await eventually(() => events.length === 40, 'the events');
+      assert.deepEqual([operator.running, operator.unsettled], [0, 3]);
+      assert.deepEqual([events[0].unsettled, events.at(-1).unsettled, events.at(-1).refused], [1, 3, 'budget-exceeded']);
+      stuck[0](Object.assign(new Error('x'), { code: 'ECONNREFUSED' }));
+      await eventually(() => operator.unsettled === 2, 'a place');
+      const again = web.fetch('http://a.example/');
+      again.catch(() => {});
+      await eventually(() => stuck.length === 4, 'the next one');
+      for (const f of stuck) f(new Error('x'));
+      await assert.rejects(again);
+      await eventually(() => operator.unsettled === 0, 'every place');
+    });
+  }
+
+  it('what was written for a cancelled request and not taken yet keeps its place, until it is taken or the channel is gone', async () => {
+    const s = await server(text('body'));
+    let fn; const taken = []; const channel = { closed: false, onRequest: (_n, h) => { fn = h; } };
+    const operator = createHttpFetchOperator({ allow: ['a.example'], maxConcurrent: 2, lookup: async () => [A], dial: async () => net.connect(s.port, '127.0.0.1') });
+    operator.answer(channel);
+    const ask = async (over = {}) => {
+      const ac = new AbortController();
+      const ctx = { signal: ac.signal, channel, progress: () => new Promise((r) => taken.push(r)), ...over };
+      const before = taken.length;
+      const r = fn({ url: 'http://a.example/', method: 'GET', headers: [], redirect: 'follow' }, ctx).catch((e) => e);
+      await Promise.race([r, eventually(() => taken.length > before, 'the head')]);
+      ac.abort();
+      return r;
+    };
+    await ask(); await ask();
+    assert.equal(operator.unsettled, 2);
+    assert.equal((await ask()).data.budget, 'fetch-concurrent');
+    for (const r of taken.splice(0)) r();
+    await eventually(() => operator.unsettled === 0, 'the places');
+    await ask();
+    assert.equal(operator.unsettled, 1);
+    channel.closed = true;
+    await ask({ channel: { closed: false } });
+    assert.equal(operator.unsettled, 1, 'the closed channel holds nothing');
+  });
+
   it('header blocks and request bodies', async () => {
     const s = await server((q, r) => { r.writeHead(200, q.url === '/raw' ? { 'x-big': 'x'.repeat(20_000) } : { etag: 'x'.repeat(3000) }); r.end(); });
     const { web } = await setup({ maxHeaderBytes: 2000, maxRequestBytes: 3, methods: ['POST', 'GET'] }, { [`${A}:80`]: s.port });
@@ -369,7 +431,7 @@ describe('ending', () => {
     await assert.rejects(web.fetch('http://a.example/SECRET1?k=SECRET2', { headers: { authorization: 'SECRET4' } }), (e) => { assert.doesNotMatch(inspect(e, { depth: 9 }), /SECRET/); return true; });
     await eventually(() => events.length, 'the event');
     assert.doesNotMatch(inspect(events), /SECRET/);
-    assert.deepEqual(events, [{ method: 'GET', host: 'b.example', port: 80, status: undefined, bytes: 0, redirects: 1, refused: 'connect-failed' }]);
+    assert.deepEqual(events, [{ method: 'GET', host: 'b.example', port: 80, status: undefined, bytes: 0, redirects: 1, refused: 'connect-failed', unsettled: 0 }]);
   });
 });
 
@@ -397,6 +459,21 @@ describe('https', () => {
     await assert.rejects(web.fetch(`https://${A}/`), code('connect-failed', { detail: 'certificate' }), 'another address');
   });
 
+  it('authorization is dropped from http to https on one host, and nothing at all is sent from https to http', async () => {
+    tls.setDefaultCACertificates([...defaults, cert]);
+    const safe = await server((q, r) => (q.url === '/down' ? to('http://a.example/plain') : text('safe'))(q, r), (h) => https.createServer({ cert, key }, h));
+    const plain = await server(to('https://a.example/up'));
+    const { web } = await setup({ allowCredentials: true }, { [`${A}:443`]: safe.port, [`${A}:80`]: plain.port });
+    const init = { headers: { authorization: 'S', accept: 'x/y' } };
+    assert.equal(await (await web.fetch('http://a.example/', init)).text(), 'safe');
+    const heads = (s) => s.seen.map((r) => [r.url, r.headers.authorization, r.headers.accept]);
+    assert.deepEqual(heads(plain), [['/', 'S', 'x/y']]);
+    assert.deepEqual(heads(safe), [['/up', undefined, 'x/y']]);
+    await assert.rejects(web.fetch('https://a.example/down', init), code('redirect-refused'));
+    assert.deepEqual(heads(safe).at(-1), ['/down', 'S', 'x/y']);
+    assert.equal(plain.seen.length, 1, 'the plain server saw no second request');
+  });
+
   it('https to http is not followed; not TLS at all is a failed connection', async () => {
     tls.setDefaultCACertificates([...defaults, cert]);
     const s = await server(to('http://a.example/'), (h) => https.createServer({ cert, key }, h));
@@ -409,7 +486,7 @@ describe('https', () => {
 });
 
 it('options that are wrong are refused at once', () => {
-  for (const o of [null, { allow: 'a.example' }, { allow: ['a.example:x'] }, { allow: [''] }, { methods: ['TRACE'] }, { methods: 'GET' }, { allowCredentials: 1 }, { maxResponseBytes: 0 }, { maxRedirects: -1 }, { maxRedirects: 21 }, { timeoutMs: Infinity }, { userAgent: 'a\r\nb' }, { lookup: 1 }, { dial: 1 }, { onEvent: 1 }]) {
+  for (const o of [null, { allow: 'a.example' }, { allow: ['a.example:x'] }, { allow: [''] }, { allow: ['*:443'] }, { allow: ['[ ::1 ]:443'] }, { allow: ['\ufeffa.example'] }, { methods: ['TRACE'] }, { methods: 'GET' }, { allowCredentials: 1 }, { maxResponseBytes: 0 }, { maxRedirects: -1 }, { maxRedirects: 21 }, { timeoutMs: Infinity }, { userAgent: 'a\r\nb' }, { lookup: 1 }, { dial: 1 }, { onEvent: 1 }]) {
     assert.throws(() => createHttpFetchOperator(o), TypeError, inspect(o));
   }
 });

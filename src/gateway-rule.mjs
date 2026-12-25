@@ -9,6 +9,12 @@
 import { parseIp, parseCidr, addressInCidr, sameAddress } from './address-class.mjs';
 import { hostPatternMatches, unbracket } from './hostport.mjs';
 
+/** What Rust's `str::trim` takes off: Unicode White_Space. `String.prototype.trim` differs in two (it takes off U+FEFF and leaves U+0085). */
+const AROUND = /^\p{White_Space}+|\p{White_Space}+$/gu;
+/** An address and nothing beside it: `parseIp` itself trims. */
+const ipOf = (text) => (/^[0-9A-Fa-f:.]+$/.test(text) ? parseIp(text) : null);
+/** What a requested host can be written with. A rule for any other host is read and names nothing. */
+const NAMEABLE = /^[!-~]+$/;
 const DOMAIN = /^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$/;
 
 /** An address of the same family: this class does not take an IPv4-mapped address for the IPv4 one. */
@@ -21,11 +27,11 @@ const GATEWAY_RULE = {
   normalize(host) {
     if (typeof host !== 'string') return null;
     const h = host.toLowerCase();
-    if (h.startsWith('[') && h.endsWith(']')) return parseIp(unbracket(h)) ? unbracket(h) : null;
+    if (h.startsWith('[') && h.endsWith(']')) return ipOf(unbracket(h)) ? unbracket(h) : null;
     if (h.includes('[')) return null;
     return h.endsWith('.') ? h.slice(0, -1) : h;
   },
-  addresses: { is: (h) => parseIp(h) !== null, same: (a, b) => sameFamily(a, b) && sameAddress(a, b) },
+  addresses: { is: (h) => ipOf(h) !== null, same: (a, b) => sameFamily(a, b) && sameAddress(a, b) },
 };
 
 /** @returns {[number, number] | null} both ends of a port or a range */
@@ -40,12 +46,12 @@ function parsePorts(text) {
  * Read one rule.
  * @param {string} input
  * @returns {{ ok: true, rule: { any: boolean, host: string | null, cidr: object | null, ports: [number, number] | null } } | { ok: false, reason: string }}
- *   `host: null` with neither `any` nor `cidr`: a text the class accepts and that names nothing (`*:443`)
+ *   `host: null` with neither `any` nor `cidr`: a text the class accepts and that names nothing (`*:443`, `[ ::1 ]:443`)
  */
 export function parseGatewayRule(input) {
   const no = (reason) => ({ ok: false, reason });
   if (typeof input !== 'string') return no('a rule is text');
-  const text = input.trim();
+  const text = input.replace(AROUND, '');
   const yes = (rule, portText) => {
     const ports = portText === null ? null : parsePorts(portText);
     if (portText !== null && !ports) return no(`${JSON.stringify(portText)} is not a port or a range LOW-HIGH`);
@@ -56,20 +62,20 @@ export function parseGatewayRule(input) {
 
   if (text.includes('/')) {
     const m = /^(\[[^\]]*\]|[^/[\]]*)\/(\d{1,3})(?::(.*))?$/.exec(text);
-    const cidr = m && parseCidr(`${unbracket(m[1])}/${m[2]}`);
+    const cidr = m && ipOf(unbracket(m[1])) && parseCidr(`${unbracket(m[1])}/${m[2]}`);
     return cidr ? yes({ cidr }, m[3] ?? null) : no(`${JSON.stringify(text)} is not an address block`);
   }
+  let host = text;
+  let port = null;
   if (text.startsWith('[')) {
-    const m = /^\[([^\]]*)\](?::(.*))?$/.exec(text);
-    return m && parseIp(m[1])?.v === 6 ? yes({ host: m[1].toLowerCase() }, m[2] ?? null) : no(`${JSON.stringify(text)} is not an IPv6 address in brackets, with or without a port`);
-  }
-  const parts = text.split(':');
-  const [host, port] = parts.length === 2 ? parts : [text, null];
+    const m = /^\[([^\]]*)\](?::(.*))?$/s.exec(text);
+    if (!m) return no(`${JSON.stringify(text)} is not a host in brackets, with or without a port`);
+    [, host, port = null] = m;
+  } else if (text.split(':').length === 2) [host, port] = text.split(':');
   if (host === '') return no('the host is empty');
-  if (parts.length > 2 && parseIp(text)?.v !== 6) return no(`${JSON.stringify(text)} is not an address`);
   const h = host.toLowerCase();
-  // A star anywhere but in front of a domain: read, and names nothing (spec/hostport.md).
-  const names = h.includes('*') ? h.startsWith('*.') && DOMAIN.test(h.slice(2)) : true;
+  // Read, and names nothing (spec/hostport.md): a star anywhere but in front of a domain, and what no requested host is.
+  const names = h.includes('*') ? h.startsWith('*.') && DOMAIN.test(h.slice(2)) : ipOf(h) !== null || (NAMEABLE.test(h) && !/[:[\]]/.test(h));
   return yes({ host: names ? h : null }, port);
 }
 
@@ -86,7 +92,7 @@ const portNamed = (ports, port) => ports === null || (port >= ports[0] && port <
 export function gatewayRulesAllow(rules, host, port) {
   const h = GATEWAY_RULE.normalize(host);
   if (h === null) return null;
-  const isAddress = parseIp(h) !== null;
+  const isAddress = ipOf(h) !== null;
   const inside = (cidr, address) => parseIp(address)?.v === cidr.v && addressInCidr(address, cidr);
   const blocks = [];
   for (const { any, host: pattern, cidr, ports } of rules) {

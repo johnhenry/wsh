@@ -13,13 +13,17 @@
  *  - every redirect is judged again from the start: rule, lookup, address;
  *  - a request with `authorization` is refused unless `allowCredentials`, and off the origin the host named the header is dropped for good;
  *  - mail ports are never dialled, and certificates are always checked.
+ *
+ * A lookup cannot be called back once it is asked for, so a request keeps its place in `maxConcurrent` until what it started has settled, also when the host cancelled it.
  */
 
 import http from 'node:http';
+import dns from 'node:dns/promises';
 import tls from 'node:tls';
 import { RpcError, RPC_ERROR } from './rpc.mjs';
 import { HTTP_FETCH_PROTOCOL } from './http-fetch.mjs';
 import { AddressGuardError, dialChecked, resolveChecked } from './address-guard.mjs';
+import { canonicalAddress, parseIp } from './address-class.mjs';
 import { MAIL_PORTS } from './relay-policy.mjs';
 import { gatewayRulesAllow, parseGatewayRule } from './gateway-rule.mjs';
 import {
@@ -121,15 +125,16 @@ const pairsOf = (raw) => Array.from({ length: raw.length / 2 }, (_, i) => [raw[2
  * @param {number} [options.maxResponseBytes=8388608]
  * @param {number} [options.maxHeaderBytes=16384] each way
  * @param {number} [options.maxRedirects=5]
- * @param {number} [options.maxConcurrent=16] requests at once, over every channel of this operator
+ * @param {number} [options.maxConcurrent=16] requests at once, over every channel of this operator. A request that is over still counts while a lookup, a
+ *   `dial` or a write to the host that it started has not settled (`unsettled`)
  * @param {number} [options.headTimeoutMs=30000] to the final response head, every hop together
  * @param {number} [options.timeoutMs=30000] the whole of one request
  * @param {string} [options.userAgent='wsh-http-fetch']
  * @param {(name: string, o: { family: 0 | 4 | 6 }) => Promise<Array<string | { address: string }>>} [options.lookup] every answer for a name; default: the system resolver
  * @param {(t: { address: string, port: number, family: 4 | 6, signal: AbortSignal }) => Promise<import('node:net').Socket>} [options.dial] connect a TCP socket to THIS address, which
  *   has been checked; default: Node's own
- * @param {(event: object) => void} [options.onEvent] one record for each request, when it is over: `{ method, host, port, status, bytes, redirects, refused, ended }`. The host and port
- *   are of the last hop; never a path, a query, a header or a body
+ * @param {(event: object) => void} [options.onEvent] one record for each request, when it is over: `{ method, host, port, status, bytes, redirects, refused, ended, unsettled }`. The host and
+ *   port are of the last hop; `unsettled` is the operator's figure at that moment: one that stays up means a resolver or a `dial` that never answers. Never a path, a query, a header or a body
  */
 export function createHttpFetchOperator(options = {}) {
   if (!isObj(options)) throw new TypeError('createHttpFetchOperator: options must be an object');
@@ -138,6 +143,7 @@ export function createHttpFetchOperator(options = {}) {
   const rules = allow.map((text) => {
     const r = parseGatewayRule(text);
     if (!r.ok) throw new TypeError(`createHttpFetchOperator: allow: ${r.reason}`);
+    if (!r.rule.any && !r.rule.cidr && r.rule.host === null) throw new TypeError(`createHttpFetchOperator: allow: ${JSON.stringify(text)} names no host`);
     return r.rule;
   });
   if (!Array.isArray(methods) || !methods.every((m) => FETCH_METHODS.includes(m))) throw new TypeError(`createHttpFetchOperator: methods is a list of ${FETCH_METHODS.join(', ')}`);
@@ -151,7 +157,22 @@ export function createHttpFetchOperator(options = {}) {
     limit[name] = v;
   }
   const allowed = Object.freeze([...methods]);
-  let running = 0;
+  /** Requests that hold a place: `over` once answered, `open` lookups and dials not settled, `writes` to `channel` not settled. */
+  const places = new Set();
+  /** How many places are held, after giving back what is free: a request that is over, with nothing left of it. What was written to a channel that is closed is no longer waiting. */
+  function held() {
+    for (const p of places) if (p.over && p.open === 0 && (p.writes === 0 || p.channel?.closed === true)) places.delete(p);
+    return places.size;
+  }
+  const unsettled = () => { held(); let n = 0; for (const p of places) if (p.over) n++; return n; };
+  /** Count `work` in `place[kind]` until it settles, whoever has stopped waiting for it. */
+  function track(place, kind, work) {
+    const done = () => { place[kind]--; };
+    place[kind]++;
+    Promise.resolve(work).then(done, done);
+    return work;
+  }
+  const resolver = lookup ?? ((name, o) => dns.lookup(name, { ...o, all: true, verbatim: true }));
 
   /** The checks of spec section 1 that need no network, for the first request. */
   function read(params) {
@@ -167,17 +188,18 @@ export function createHttpFetchOperator(options = {}) {
   }
 
   /** A connected socket to an address of `target` that a rule allows and the guard passed. `followed`: a redirect led here. */
-  async function connect(target, followed, signal) {
+  async function connect(target, followed, { signal, place }) {
     const denied = () => new Refused(followed ? 'redirect-refused' : 'no-grant');
     const may = gatewayRulesAllow(rules, target.host, target.port);
     if (!may) throw denied();
     if (MAIL_PORTS.includes(target.port)) throw new Refused('port-blocked');
-    const found = (await until(resolveChecked(target.host, { lookup, refuseMixed: true, timeoutMs: limit.headTimeoutMs, signal }), signal)).filter((a) => may(a.address));
+    const found = (await until(resolveChecked(target.host, { lookup: (name, o) => track(place, 'open', resolver(name, o)), refuseMixed: true, timeoutMs: limit.headTimeoutMs, signal }), signal)).filter((a) => may(a.address));
     if (!found.length) throw denied();
     let last;
-    for (const { address, family } of found) {
+    for (const checked of found) {
+      const address = canonicalAddress(checked.address); // one text for each address, whatever the resolver wrote
       try {
-        const work = dial ? dial({ address, port: target.port, family, signal }) : dialChecked(address, target.port, { timeoutMs: limit.headTimeoutMs, signal }).then((r) => r.socket);
+        const work = dial ? track(place, 'open', dial({ address, port: target.port, family: parseIp(address).v, signal })) : dialChecked(address, target.port, { timeoutMs: limit.headTimeoutMs, signal }).then((r) => r.socket);
         return await until(work, signal, (s) => s?.destroy?.());
       } catch (e) {
         if (signal.aborted) throw signal.reason;
@@ -188,13 +210,13 @@ export function createHttpFetchOperator(options = {}) {
   }
 
   /** Follow the request to its final head. `use(socket)` is told of every socket, for whoever stops the fetch. */
-  async function toHead(asked, { signal, use, event }) {
+  async function toHead(asked, { signal, use, event, place }) {
     let { target, method, body } = asked;
     let keepAuthorization = true;
     let keepContent = true;
     for (let followed = 0; ; followed++) {
       Object.assign(event, { host: target.host, port: target.port, redirects: followed });
-      const raw = await connect(target, followed > 0, signal);
+      const raw = await connect(target, followed > 0, { signal, place });
       use(raw);
       raw.on('error', () => {}); // told through the request, or no longer of interest
       const socket = target.secure ? await until(secure(raw, target), signal) : raw;
@@ -242,21 +264,21 @@ export function createHttpFetchOperator(options = {}) {
     const late = () => stop.abort(head ? new Ended('time-budget') : new Refused('connect-failed', { detail: 'timeout' }));
     const headTimer = setTimeout(late, limit.headTimeoutMs);
     const timer = setTimeout(late, limit.timeoutMs);
-    let counted = false;
+    const place = { over: false, open: 0, writes: 0, channel: ctx.channel };
+    const progress = (chunk) => track(place, 'writes', ctx.progress(chunk));
     try {
-      if (running >= limit.maxConcurrent) throw new Refused('budget-exceeded', { budget: 'fetch-concurrent' });
-      running++;
-      counted = true;
+      if (held() >= limit.maxConcurrent) throw new Refused('budget-exceeded', { budget: 'fetch-concurrent' });
+      places.add(place);
       const asked = read(params);
       event.method = asked.method;
-      const { res, method, url, redirected } = await toHead(asked, { signal: stop.signal, use: (s) => sockets.add(s), event });
+      const { res, method, url, redirected } = await toHead(asked, { signal: stop.signal, use: (s) => sockets.add(s), event, place });
       const headers = responseHeaders(pairsOf(res.rawHeaders), { maxBytes: limit.maxHeaderBytes });
       const statusText = /^[\t\x20-\x7e\x80-\xff]{0,256}$/.test(res.statusMessage ?? '') ? res.statusMessage ?? '' : '';
       head = true;
       clearTimeout(headTimer);
       event.status = res.statusCode;
-      await until(ctx.progress({ head: { status: res.statusCode, statusText, headers, url, redirected } }), stop.signal);
-      if (method !== 'HEAD' && !NO_BODY.has(res.statusCode)) await sendBody(res, { signal: stop.signal, progress: ctx.progress, event });
+      await until(progress({ head: { status: res.statusCode, statusText, headers, url, redirected } }), stop.signal);
+      if (method !== 'HEAD' && !NO_BODY.has(res.statusCode)) await sendBody(res, { signal: stop.signal, progress, event });
       return { bytes: event.bytes };
     } catch (e) {
       if (head) {
@@ -269,11 +291,12 @@ export function createHttpFetchOperator(options = {}) {
       const extra = Object.fromEntries(FETCH_REFUSALS[refused.code].filter((k) => refused.extra[k] !== undefined).map((k) => [k, refused.extra[k]]));
       throw new RpcError(RPC_ERROR.UNAUTHORIZED, refused.code, { reason: refused.code, ...extra });
     } finally {
-      if (counted) running--;
+      place.over = true;
       clearTimeout(headTimer);
       clearTimeout(timer);
       ctx.signal.removeEventListener('abort', onCancel);
       onStop();
+      event.unsettled = unsettled();
       if (onEvent) { try { onEvent(Object.freeze(event)); } catch { /* an observer's error is not the operator's */ } }
     }
   }
@@ -292,6 +315,8 @@ export function createHttpFetchOperator(options = {}) {
     /** Answer on an rpc channel opened another way. */
     answer(channel) { channel.onRequest('fetch', answer); },
     /** Requests being answered now. */
-    get running() { return running; },
+    get running() { return held() - unsettled(); },
+    /** Requests that are over and still hold a place in `maxConcurrent`: something they started has not settled. */
+    get unsettled() { return unsettled(); },
   };
 }
