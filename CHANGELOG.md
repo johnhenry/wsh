@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Fixed
+
+- Rust: `wsh` and `wsh-client` can log in over WebTransport (`-t wt`, `https://`). Every control message went out with its length prefix twice, so a host could read none of them and the
+  login ended in a timeout or an error, in every release up to now. Without `-t`, `wsh` tried WebTransport first and fell back to WebSocket, which hid it (#407). While a control message waits to go out, what the host sends is read, so that
+  a command with much input and output (`wsh host cat < file`) does not stop with both sides waiting. A quiet connection stays: it was dropped after 30 s, and so was output whose reader pauses that long (`| less`). `wsh` stops when a new host key is not accepted, and does not ask again for WebSocket.
+
 ### Added
 
 - `@johnhenry/wsh/http-fetch` (#356): `createHttpFetch()`, the asking side of `http-fetch`. A host, such as a page, asks an operator that opened the channel for an
