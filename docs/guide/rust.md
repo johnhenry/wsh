@@ -143,7 +143,7 @@ lists every row. The differences that most often matter:
 | Reverse dynamic forward (`-R PORT`) | Not built | CLI only |
 | Session recording | `SessionRecorder` / `SessionPlayer` | None |
 | Interactive shell UI | None: pair the client with a terminal widget | `wsh connect`, `wsh sftp` |
-| Data streams over WebSocket | The client opens QMux data streams | The client opens them; before `rust-v0.35.0`, serve it with `dataStreams: false` on a JS host |
+| Data streams over WebSocket | The client opens QMux data streams | The client opens them; up to `rust-v0.34.0`, serve it with `dataStreams: false` on a JS host |
 | `onRefused` callback | Every JS host | None; refusals are logged |
 
 Cross-implementation tests in the repo drive the real `wsh-server` and `wsh`
