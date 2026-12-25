@@ -613,7 +613,7 @@ export class FrameDecoder {
       }
       if (this.#buffer.length < 4 + len) break;
       const payload = this.#buffer.slice(4, 4 + len);
-      this.#buffer = this.#buffer.slice(4 + len);
+      this.#buffer = this.#buffer.subarray(4 + len); // no copy for each frame: many small ones may come at once
       try {
         messages.push(cborDecode(payload, this.#decodeOptions));
       } catch (err) {
@@ -623,6 +623,7 @@ export class FrameDecoder {
         throw err;
       }
     }
+    if (messages.length) this.#buffer = this.#buffer.slice(); // what is left does not keep the rest of the chunk
     return messages;
   }
 
@@ -638,10 +639,10 @@ export class FrameDecoder {
     let next = chunk;
     for (;;) {
       try {
-        messages.push(...this.feed(next));
+        for (const message of this.feed(next)) messages.push(message); // not a spread: one chunk can be more messages than a call takes arguments
         return { messages, errors, fatal: null };
       } catch (err) {
-        if (err?.decoded) messages.push(...err.decoded);
+        for (const message of err?.decoded ?? []) messages.push(message);
         if (err instanceof FrameSizeError) return { messages, errors, fatal: err };
         if (!(err instanceof CborError)) throw err;
         errors.push(err);
@@ -677,6 +678,7 @@ function concat(arrays) {
 
 function appendBuffer(existing, chunk) {
   if (existing.length === 0) return chunk;
+  if (chunk.length === 0) return existing;
   const result = new Uint8Array(existing.length + chunk.length);
   result.set(existing, 0);
   result.set(chunk, existing.length);

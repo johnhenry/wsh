@@ -32,6 +32,19 @@ describe('FrameDecoder: a bad frame among good ones (#324 review)', () => {
     assert.deepEqual(d.feed(frameEncode(good2)), [good2], 'and the decoder carries on');
   });
 
+  it('feedAll: very many small frames, good or bad, in one chunk', () => {
+    const count = 200_000;
+    for (const [byte, good, errors] of [[7, count, 0], [0xff, 0, count]]) {
+      const chunk = new Uint8Array(5 * count + 2);
+      for (let i = 0; i < 5 * count; i += 5) { chunk[i + 3] = 1; chunk[i + 4] = byte; }
+      const d = new FrameDecoder();
+      const started = performance.now();
+      const r = d.feedAll(chunk);
+      assert.deepEqual([r.messages.length, r.errors.length, r.fatal, d.pending], [good, errors, null, 2]);
+      assert.ok(performance.now() - started < 30_000, 'it took minutes when each frame copied the rest of the chunk');
+    }
+  });
+
   it('feedAll: every good message in order and every error, in one call', () => {
     const d = new FrameDecoder();
     const r = d.feedAll(cat(frameEncode(good1), bad(), frameEncode(good2), bad()));

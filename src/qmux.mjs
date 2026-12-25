@@ -197,6 +197,9 @@ export function encodeRecord(framesBytes) {
   return concat([encodeVarint(framesBytes.byteLength), framesBytes]);
 }
 
+/** The largest record a peer may announce: 16 MiB, as for a control frame. A stream's window is 1 MiB, so a write is far below it. */
+const MAX_RECORD_SIZE = 16 * 1024 * 1024;
+
 /**
  * Incrementally accumulates bytes from the underlying transport and
  * yields complete QMux Records (the raw Frames bytes, not yet parsed
@@ -216,20 +219,25 @@ export class RecordDecoder {
     this.#buffer = merged;
 
     const records = [];
+    let at = 0; // where the next record starts: what was read is let go once, at the end
     while (true) {
       let sizeField;
       try {
-        sizeField = decodeVarint(this.#buffer, 0);
+        sizeField = decodeVarint(this.#buffer, at);
       } catch {
         break; // not enough bytes yet for the Size varint
       }
       const size = Number(sizeField.value);
-      const total = sizeField.length + size;
-      if (this.#buffer.byteLength < total) break;
-
-      records.push(this.#buffer.slice(sizeField.length, total));
-      this.#buffer = this.#buffer.slice(total);
+      if (size > MAX_RECORD_SIZE) {
+        this.#buffer = new Uint8Array(0);
+        throw new QMuxProtocolError(ERROR_CODE.FRAME_ENCODING_ERROR, `record of ${size} bytes (max ${MAX_RECORD_SIZE})`);
+      }
+      const start = at + sizeField.length;
+      if (this.#buffer.byteLength < start + size) break;
+      records.push(this.#buffer.slice(start, start + size));
+      at = start + size;
     }
+    if (at) this.#buffer = this.#buffer.slice(at);
     return records;
   }
 

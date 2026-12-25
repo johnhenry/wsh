@@ -356,9 +356,10 @@ impl RecordDecoder {
     pub fn feed(&mut self, chunk: &[u8]) -> Result<Vec<Vec<u8>>, QMuxError> {
         self.buffer.extend_from_slice(chunk);
         let mut records = Vec::new();
+        let mut at = 0; // where the next record starts: what was read is let go once, at the end
 
         loop {
-            let (size, size_len) = match decode_varint(&self.buffer, 0) {
+            let (size, size_len) = match decode_varint(&self.buffer, at) {
                 Ok(v) => v,
                 Err(_) => break, // not enough bytes yet for the Size varint
             };
@@ -369,13 +370,15 @@ impl RecordDecoder {
                     format!("a record of {size} bytes exceeds the maximum of {MAX_RECORD_SIZE}"),
                 ));
             }
-            let total = size_len + size as usize;
-            if self.buffer.len() < total {
+            let start = at + size_len;
+            let end = start + size as usize;
+            if self.buffer.len() < end {
                 break;
             }
-            records.push(self.buffer[size_len..total].to_vec());
-            self.buffer.drain(..total);
+            records.push(self.buffer[start..end].to_vec());
+            at = end;
         }
+        self.buffer.drain(..at);
         Ok(records)
     }
 

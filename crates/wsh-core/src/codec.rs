@@ -191,30 +191,21 @@ impl FrameDecoder {
         }
         self.buffer.extend_from_slice(data);
         let mut frames = Vec::new();
+        let mut at = 0; // where the next frame starts: what was read is let go once, at the end
 
-        loop {
-            if self.buffer.len() < 4 {
-                break;
-            }
-            let len = u32::from_be_bytes([
-                self.buffer[0],
-                self.buffer[1],
-                self.buffer[2],
-                self.buffer[3],
-            ]) as usize;
+        while let Some(prefix) = self.buffer.get(at..at + 4) {
+            let len = u32::from_be_bytes([prefix[0], prefix[1], prefix[2], prefix[3]]) as usize;
             if len > MAX_FRAME_SIZE {
                 self.refuse(len);
-                break;
+                return frames;
             }
-
-            if self.buffer.len() < 4 + len {
+            let Some(payload) = self.buffer.get(at + 4..at + 4 + len) else {
                 break;
-            }
-
-            let payload = self.buffer[4..4 + len].to_vec();
-            frames.push(payload);
-            self.buffer.drain(..4 + len);
+            };
+            frames.push(payload.to_vec());
+            at += 4 + len;
         }
+        self.buffer.drain(..at);
 
         frames
     }
