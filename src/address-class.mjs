@@ -199,6 +199,18 @@ function ipInCidr(ip, cidr) {
   return samePrefix(a.bytes, c.bytes, bits);
 }
 
+/**
+ * Does an `allow` entry open the address? Whatever is in the block, with one exception: a NAT64 or 6to4 address that carries an IPv4
+ * address which is not public is opened only by a block inside that translation prefix. A wider one (`::/0`, `2000::/3`) names
+ * IPv6 addresses; it says nothing of the IPv4 network behind a translator.
+ */
+function opens(ip, cidr) {
+  if (!ipInCidr(ip, cidr)) return false;
+  const a = normalized(ip);
+  const inner = a.v === 6 ? embeddedV4(a.bytes) : null;
+  return !inner || cidr.bits >= (a.bytes[0] === 0x20 ? 16 : 96) || v4Class(inner) === 'public';
+}
+
 /** Is `text` inside the CIDR block (see `parseCidr`)? A mapped IPv6 address is tested as the IPv4 one it wraps. */
 export function addressInCidr(text, cidr) {
   const ip = parseIp(text);
@@ -281,7 +293,7 @@ const PRIVATE_NETWORK_CLASSES = new Set(['private', 'loopback', 'link-local', 'u
 /**
  * @typedef {object} AddressPolicy
  * @property {boolean} [allowPrivate=false]  let the private-network classes through (`private`, `loopback`, `link-local`, `unique-local`, `carrier-nat`); never `metadata`, `unspecified`, `multicast`, `reserved`, `documentation`, `benchmarking`, `teredo`
- * @property {Array<string | { v: 4 | 6, bytes: Uint8Array, bits: number }>} [allow=[]]  CIDR blocks or addresses that are permitted whatever their class
+ * @property {Array<string | { v: 4 | 6, bytes: Uint8Array, bits: number }>} [allow=[]]  CIDR blocks or addresses that are permitted whatever their class (a NAT64 or 6to4 address that carries a non-public IPv4 one only by a block inside `64:ff9b::/96` or `2002::/16`)
  * @property {Array<string | { v: 4 | 6, bytes: Uint8Array, bits: number }>} [deny=[]]  CIDR blocks or addresses that are always refused, public ones included; wins over `allow` and `allowPrivate`
  * @property {boolean} [refuseEmbeddedIPv4=false]  refuse every IPv4-mapped (`::ffff:0:0/96`), NAT64 (`64:ff9b::/96`) and 6to4 (`2002::/16`) address, whatever IPv4 address it carries; wins over `allow` and `allowPrivate`
  */
@@ -324,7 +336,7 @@ export function checkCompiled(address, compiled) {
   }
   if (wrapped && compiled.refuseEmbeddedIPv4) return { permitted: false, class: cls, reason: 'embedded-ipv4' };
   if (cls === 'public') return { permitted: true, class: cls };
-  if (compiled.allow.some((c) => ipInCidr(ip, c))) return { permitted: true, class: cls };
+  if (compiled.allow.some((c) => opens(ip, c))) return { permitted: true, class: cls };
   if (compiled.allowPrivate && PRIVATE_NETWORK_CLASSES.has(cls)) return { permitted: true, class: cls };
   return { permitted: false, class: cls, reason: 'class' };
 }

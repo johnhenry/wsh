@@ -9,6 +9,13 @@
 
 ### Changed
 
+- Rust gateway rules (`wsh --relay-gateway-allow`, `--dynamic-allow`, `[gateway] allowed_destinations`) compare an IPv4-mapped address as the IPv4 address it
+  carries, in the rule and in the destination, as the Node host does. `10.0.0.0/8` matches `::ffff:10.0.0.1`; `::/0` no longer does, and `::ffff:0:0/96` means
+  every IPv4 address. **If you rely on an IPv6 block for IPv4-mapped addresses, add the IPv4 block.**
+- An address block that is wider than `64:ff9b::/96` (NAT64) or `2002::/16` (6to4) no longer opens an address in them that carries an IPv4 address which is not
+  public. This holds for those Rust rules and for `allow` (and an `allowPrivate` list) of the Node gateway and `@johnhenry/wsh/address-guard`. **To reach such
+  an address, name a block inside that prefix.** `spec/address-rules.vectors.json` has the cases, for both.
+
 - Rust: `wsh-core` no longer depends on `ssh-key`, which nothing used. That removes 23 crates from the lockfile, `rsa` among them.
 - The JavaScript readers of `host:port` patterns, capabilities (`gateway:tcp:HOST:PORT`) and the relay policy's `destinations` and
   `registryProxy.allow`, share one parser and one matcher (#358). What each accepts and matches is unchanged. `spec/hostport.vectors.json`

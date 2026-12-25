@@ -182,7 +182,9 @@ const { socket: udp } = await dialUdpChecked('example.com', 53);
   tunnel sends the packet: IPv4-mapped (`::ffff:a.b.c.d`), NAT64 (`64:ff9b::/96`) and 6to4 (`2002::/16`). `::ffff:10.0.0.1`
   is `private`; `64:ff9b::808:808` is `public`. Teredo (`2001::/32`) hides the addresses it carries and is refused whatever
   they are (`teredo`). The deprecated IPv4-compatible form (`::127.0.0.1`) and the local-use NAT64 prefix (`64:ff9b:1::/48`)
-  are `reserved`.
+  are `reserved`. An IPv4-mapped address is matched by an `allow` or `deny` entry as the IPv4 address it carries, so `::/0` does not
+  cover it. A NAT64 or 6to4 address that carries an IPv4 address which is not public is opened by an `allow` entry inside
+  `64:ff9b::/96` or `2002::/16` only, not by a wider block such as `::/0` (`spec/address-rules.vectors.json`, run by the Rust gateway too).
 - **Refusing those forms altogether (#381)**: `refuseEmbeddedIPv4: true`, on `checkAddress`, `resolveChecked` and the two dials,
   refuses an IPv4-mapped, NAT64 or 6to4 address whatever IPv4 address it carries. It is for a host that cannot vouch for the
   translator or tunnel on its path. The refused address keeps its class and the reason is `embedded-ipv4` (in `refused` too:

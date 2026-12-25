@@ -538,3 +538,13 @@ describe('the gateway calls the exported functions (one implementation)', () => 
     } finally { await fx.teardown(); }
   });
 });
+
+const RULES = JSON.parse(readFileSync(new URL('../spec/address-rules.vectors.json', import.meta.url), 'utf8'));
+
+describe('spec/address-rules.vectors.json: what an address or a block in `allow` opens, shared with the Rust gateway', () => {
+  for (const { name, vectors } of RULES.groups) {
+    it(name, () => {
+      for (const { rule, address, permitted } of vectors) assert.equal(checkAddress(address, { allow: [rule] }).permitted, permitted, `${rule} ${address}`);
+    });
+  }
+});
