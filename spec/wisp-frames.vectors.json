@@ -1,0 +1,273 @@
+{
+  "description": "The frames of the Wisp protocol, versions 1 and 2, as src/wisp/frames.mjs and wsh_core::wisp_frames read and write them. `frames`: the bytes read as the frame; unless `canonical` is false, the frame also writes as exactly those bytes. `refused`: bytes that are not a frame. Bytes are hex. A stream type, a reason, an extension id or a stream id that makes no sense is still a frame: the session judges it.",
+  "frames": [
+    {
+      "name": "CONNECT over TCP; numbers little-endian",
+      "hex": "010102030401bb01612e696f",
+      "frame": {
+        "type": "connect",
+        "streamId": 67305985,
+        "streamType": 1,
+        "port": 443,
+        "host": "a.io"
+      }
+    },
+    {
+      "name": "CONNECT over UDP",
+      "hex": "014d00000002e91468c3b673742e6578616d706c65",
+      "frame": {
+        "type": "connect",
+        "streamId": 77,
+        "streamType": 2,
+        "port": 5353,
+        "host": "h\u00f6st.example"
+      }
+    },
+    {
+      "name": "CONNECT with a stream type nobody defines: read, for the session to refuse",
+      "hex": "010100000009ffff61",
+      "frame": {
+        "type": "connect",
+        "streamId": 1,
+        "streamType": 9,
+        "port": 65535,
+        "host": "a"
+      }
+    },
+    {
+      "name": "CONNECT with an empty host",
+      "hex": "0101000000015000",
+      "frame": {
+        "type": "connect",
+        "streamId": 1,
+        "streamType": 1,
+        "port": 80,
+        "host": ""
+      }
+    },
+    {
+      "name": "CONNECT: a host that is not clean UTF-8 reads with replacement characters",
+      "hex": "0101000000015000ff61",
+      "frame": {
+        "type": "connect",
+        "streamId": 1,
+        "streamType": 1,
+        "port": 80,
+        "host": "\ufffda"
+      },
+      "canonical": false
+    },
+    {
+      "name": "CONNECT: a truncated sequence is one replacement character",
+      "hex": "0101000000015000e28261",
+      "frame": {
+        "type": "connect",
+        "streamId": 1,
+        "streamType": 1,
+        "port": 80,
+        "host": "\ufffda"
+      },
+      "canonical": false
+    },
+    {
+      "name": "CONNECT: an encoded surrogate is three",
+      "hex": "0101000000015000eda080",
+      "frame": {
+        "type": "connect",
+        "streamId": 1,
+        "streamType": 1,
+        "port": 80,
+        "host": "\ufffd\ufffd\ufffd"
+      },
+      "canonical": false
+    },
+    {
+      "name": "CONNECT: a leading byte order mark is kept",
+      "hex": "0101000000015000efbbbf61",
+      "frame": {
+        "type": "connect",
+        "streamId": 1,
+        "streamType": 1,
+        "port": 80,
+        "host": "\ufeffa"
+      }
+    },
+    {
+      "name": "CONNECT: a NUL in the host is kept",
+      "hex": "0101000000015000610062",
+      "frame": {
+        "type": "connect",
+        "streamId": 1,
+        "streamType": 1,
+        "port": 80,
+        "host": "a\u0000b"
+      }
+    },
+    {
+      "name": "DATA",
+      "hex": "02070000000908",
+      "frame": {
+        "type": "data",
+        "streamId": 7,
+        "data": "0908"
+      }
+    },
+    {
+      "name": "DATA with no bytes",
+      "hex": "0207000000",
+      "frame": {
+        "type": "data",
+        "streamId": 7,
+        "data": ""
+      }
+    },
+    {
+      "name": "CONTINUE on stream 0",
+      "hex": "030000000004030201",
+      "frame": {
+        "type": "continue",
+        "streamId": 0,
+        "remaining": 16909060
+      }
+    },
+    {
+      "name": "CONTINUE, the largest figure",
+      "hex": "0301000000ffffffff",
+      "frame": {
+        "type": "continue",
+        "streamId": 1,
+        "remaining": 4294967295
+      }
+    },
+    {
+      "name": "CONTINUE: bytes after its field are ignored",
+      "hex": "03010000000100000007",
+      "frame": {
+        "type": "continue",
+        "streamId": 1,
+        "remaining": 1
+      },
+      "canonical": false
+    },
+    {
+      "name": "CLOSE on the last stream id",
+      "hex": "04ffffffff48",
+      "frame": {
+        "type": "close",
+        "streamId": 4294967295,
+        "reason": 72
+      }
+    },
+    {
+      "name": "CLOSE: bytes after its field are ignored",
+      "hex": "040100000002776879",
+      "frame": {
+        "type": "close",
+        "streamId": 1,
+        "reason": 2
+      },
+      "canonical": false
+    },
+    {
+      "name": "INFO with no extensions",
+      "hex": "05000000000200",
+      "frame": {
+        "type": "info",
+        "streamId": 0,
+        "major": 2,
+        "minor": 0,
+        "extensions": []
+      }
+    },
+    {
+      "name": "INFO with UDP and an extension nobody defines",
+      "hex": "050000000002000100000000090100000005",
+      "frame": {
+        "type": "info",
+        "streamId": 0,
+        "major": 2,
+        "minor": 0,
+        "extensions": [
+          {
+            "id": 1,
+            "payload": ""
+          },
+          {
+            "id": 9,
+            "payload": "05"
+          }
+        ]
+      }
+    },
+    {
+      "name": "INFO on another stream is read, for the session to refuse",
+      "hex": "05030000000201",
+      "frame": {
+        "type": "info",
+        "streamId": 3,
+        "major": 2,
+        "minor": 1,
+        "extensions": []
+      },
+      "canonical": false
+    }
+  ],
+  "refused": [
+    {
+      "name": "no bytes",
+      "hex": ""
+    },
+    {
+      "name": "shorter than a header",
+      "hex": "02010000"
+    },
+    {
+      "name": "type 0",
+      "hex": "0001000000"
+    },
+    {
+      "name": "type 6",
+      "hex": "0601000000"
+    },
+    {
+      "name": "type 0x10, wsh's own REVERSE_OPEN",
+      "hex": "10010000000102"
+    },
+    {
+      "name": "CONNECT without its port",
+      "hex": "01010000000150"
+    },
+    {
+      "name": "CONTINUE of three bytes",
+      "hex": "0301000000010000"
+    },
+    {
+      "name": "CLOSE without a reason",
+      "hex": "0401000000"
+    },
+    {
+      "name": "INFO of one byte",
+      "hex": "050000000002"
+    },
+    {
+      "name": "INFO: an extension without its length",
+      "hex": "0500000000020001"
+    },
+    {
+      "name": "INFO: a length cut short",
+      "hex": "0500000000020001000000"
+    },
+    {
+      "name": "INFO: an extension longer than the frame",
+      "hex": "05000000000200010200000007"
+    },
+    {
+      "name": "INFO: the largest length",
+      "hex": "0500000000020001ffffffff"
+    },
+    {
+      "name": "INFO: a good extension, then a cut one",
+      "hex": "0500000000020001000000000200"
+    }
+  ]
+}

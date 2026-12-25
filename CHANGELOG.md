@@ -8,6 +8,8 @@
   HTTP request and gets a `Response`: `web.fetch(url, init)`, refused with `no-operator` when nobody opened it. `createPageHost({ httpFetch: web })`, or
   `rpc: { 'http-fetch': web.handler }` on any other host. Off unless written. The answer is the operator's word: see the Security model. There is no answering side yet: neither
   a JavaScript operator nor a command of the Rust `wsh`.
+- Rust: `wsh_core::wisp_frames`, the frames of Wisp v1 and v2, read and written with no dependency (#368). No command uses it yet: there is still no
+  `wsh wisp`. `spec/wisp-frames.vectors.json` holds for it and for `@johnhenry/wsh/wisp`.
 
 ### Changed
 

@@ -409,5 +409,6 @@ The design text above is kept as approved; where the code chose a name or a deta
 | Not in the design: an embedder's own counts | `reserve`, step 7b of section 6.1 (after the guard's caps, before the lookup): refused as `not-reserved` (`0x49`) or with the embedder's own reason and code. A guard has one policy; an embedder with rules per client makes one guard per client and counts what they share here. `lease.end()` and `connection.end()` are its revocation. |
 | Not in the design: a dialler that takes a name | `dialHost` and `dialHostUdp`, in place of steps 8 to 10: the embedder resolves once, checks and connects, and reports the address; the guard classifies that address (refused as `address-refused`, the socket closed, unless public) and applies `perHost` to it. |
 | The UDP extension | A UDP stream from a v2 client that did not list the extension is served, as before; `requireUdpExtension: true` refuses it. |
-| Questions 5 and 6 (an `rpc:wisp` channel; Rust) | Not built; still follow-ups. |
+| Question 5 (an `rpc:wisp` channel) | Not built; still a follow-up. |
+| Question 6 (Rust) | In parts (#368): the policy (`wsh_core::relay_policy`), the guard (`wsh_core::relay_guard`) and the frames (`wsh_core::wisp_frames`, no crate for them; `spec/wisp-frames.vectors.json` holds for both codecs). The session, the socket and `wsh wisp` are not built. |
 
