@@ -93,8 +93,9 @@ pub async fn run(
             let Some(io) = e.chain().find_map(|c| c.downcast_ref::<std::io::Error>()) else {
                 return Err(e);
             };
-            // As with ssh, a reader that has gone (`| head`) is no error to talk about.
-            if io.kind() != std::io::ErrorKind::BrokenPipe {
+            // As with ssh, a reader that has gone (`| head`; a reset, if stdout is a socket) is no error to talk about.
+            use std::io::ErrorKind::{BrokenPipe, ConnectionReset};
+            if !matches!(io.kind(), BrokenPipe | ConnectionReset) {
                 let _ = writeln!(std::io::stderr(), "wsh: {e:#}");
             }
             std::process::exit(end_unread(&session, &client).await);
