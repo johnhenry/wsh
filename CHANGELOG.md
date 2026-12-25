@@ -26,6 +26,7 @@
 
 ### Changed
 
+- Rust, for code that implements `wsh_core::transport::ByteStream` itself: the trait has a new required method, `split`, which gives the reading and the writing half (`ByteReader`, `ByteWriter`) (#405).
 - Rust: `wsh-core` no longer depends on `ssh-key`, which nothing used. That removes 23 crates from the lockfile, `rsa` among them.
 - The JavaScript readers of `host:port` patterns, capabilities (`gateway:tcp:HOST:PORT`) and the relay policy's `destinations` and
   `registryProxy.allow`, share one parser and one matcher (#358). What each accepts and matches is unchanged. `spec/hostport.vectors.json`
