@@ -44,12 +44,15 @@ describe('the Rust wsh logs in over WebTransport', () => {
   });
   after(() => { if (home) rmSync(home, { recursive: true, force: true }); });
 
-  const wsh = (hash, args, { input, accept = true } = {}) => new Promise((resolve) => {
+  const wsh = (hash, args, { input, accept = true, pause = 0 } = {}) => new Promise((resolve) => {
     const proc = spawn(WSH_BIN, [...(accept ? ['--accept-new-host-key'] : []), '--cert-hash', hash, ...args], { env, stdio: [input ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
     proc.stdin?.on('error', () => {});
     proc.stdin?.end(input);
     const out = []; const err = [];
-    proc.stdout.on('data', (d) => out.push(d));
+    proc.stdout.on('data', (d) => {
+      out.push(d);
+      if (pause && out.length === 1) { proc.stdout.pause(); setTimeout(() => proc.stdout.resume(), pause); }
+    });
     proc.stderr.on('data', (d) => err.push(d));
     const timer = setTimeout(() => proc.kill('SIGKILL'), 60_000);
     proc.once('close', (code) => { clearTimeout(timer); const raw = Buffer.concat(out); resolve({ code, raw, stdout: raw.toString(), stderr: Buffer.concat(err).toString() }); });
@@ -124,6 +127,17 @@ describe('the Rust wsh logs in over WebTransport', () => {
       assert.deepEqual([r.code, r.raw.length, sum(r.raw)], [0, bytes.length, sum(bytes)], r.stderr);
     }));
   }
+
+  // QUIC gives a connection up after 30 s without a packet.
+  it('a connection that is quiet for more than 30 s stays, and a reader that pauses that long gets every byte', { timeout: 90_000 }, async () => withServer(async (hash, port, target) => {
+    const bytes = randomBytes(8 * 1024 * 1024);
+    const [quiet, paused] = await Promise.all([
+      wsh(hash, ['-t', 'wt', '-p', port, target, 'sleep 36; echo still-here']),
+      wsh(hash, ['-t', 'wt', '-p', port, target, 'cat'], { input: bytes, pause: 36_000 }),
+    ]);
+    assert.deepEqual([quiet.code, quiet.stdout.trim()], [0, 'still-here'], quiet.stderr);
+    assert.deepEqual([paused.code, paused.raw.length, paused.raw.equals(bytes)], [0, bytes.length, true], paused.stderr);
+  }));
 
   it('a host key that is not accepted ends it: WebSocket is not tried with the same question', { skip: skipNpm }, async () => {
     const cert = generateSelfSignedCertificate();
