@@ -6,6 +6,8 @@
 
 - Rust: `wsh` running a command on a listening npm host (`createWshServer().listen()`) over `ws://` usually printed nothing and exited with 0, after 3 s; when the output did arrive, the exit code was
   lost (255). It waited for a lock before it opened the stream for the output, and did not wait for the exit status, which comes after the output's end (#405). `dataStreams: false` is no longer needed for the Rust client's commands over WebSocket.
+- Rust: `wsh` and `wsh-client` can log in over WebTransport (`-t wt`, `https://`). Every control message went out with its length prefix twice, so a host could read none of them and the
+  login ended in a timeout or an error, in every release up to now. Without `-t`, `wsh` tried WebTransport first and fell back to WebSocket, which hid it (#407).
 
 ### Added
 
