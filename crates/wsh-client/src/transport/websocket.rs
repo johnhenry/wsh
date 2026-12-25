@@ -452,6 +452,7 @@ impl WebSocketSession {
         let control_stream_id = qmux.open_stream().await?;
         let ws_sink_for_io = ws_sink.clone();
         let qmux_for_io = qmux.clone();
+        let qmux_for_close = qmux.clone();
         let alive_for_io = alive.clone();
         let io_handle = tokio::spawn(async move {
             Self::io_loop(
@@ -470,6 +471,8 @@ impl WebSocketSession {
                 error_code: wsh_core::qmux::ErrorCode::NoError,
                 reason: "websocket closed".to_string(),
             });
+            // Nor would a write that waits for room: the host that would have granted it is gone.
+            qmux_for_close.destroy();
         });
 
         let (control_tx, control_rx) = mpsc::channel::<Vec<u8>>(256);
@@ -683,5 +686,39 @@ impl Drop for WebSocketSession {
     fn drop(&mut self) {
         self.io_handle.abort();
         self.event_handle.abort();
+    }
+}
+
+#[cfg(test)]
+mod close_tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// A host that takes what fits, grants nothing more and goes away.
+    #[tokio::test]
+    async fn a_write_that_waits_for_the_host_ends_when_the_host_goes_away() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let host = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+            let mut taken = 0;
+            while taken < 1_000_000 {
+                taken += ws.next().await.unwrap().unwrap().len();
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        });
+        let mut session = WebSocketSession::connect(&format!("ws://127.0.0.1:{port}/"))
+            .await
+            .unwrap();
+        let sent = tokio::time::timeout(
+            Duration::from_secs(10),
+            session.send_control(&vec![0u8; 3_000_000]),
+        )
+        .await
+        .expect("still waiting for a host that is gone");
+        assert!(sent.is_err());
+        assert!(session.recv_control().await.is_err());
+        host.await.unwrap();
     }
 }
