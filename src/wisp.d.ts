@@ -261,7 +261,7 @@ export interface WispServerOptions {
   guard: RelayGuard;
   /** DATA frames a client may send per TCP stream before the next CONTINUE. Default 32. */
   bufferFrames?: number;
-  /** Bytes waiting for destinations over a connection. Default 8 MiB. */
+  /** Bytes waiting for destinations over a connection; each waiting DATA frame counts as its data and 512 bytes more. Default 8 MiB. */
   maxQueuedBytes?: number;
   /** Default 10000. */
   handshakeTimeoutMs?: number;

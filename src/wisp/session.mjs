@@ -13,8 +13,10 @@
  * CONTINUE, counted in frames: each TCP stream may have `bufferFrames` DATA frames waiting for its destination; a frame is
  * consumed when the destination's write completes, and a CONTINUE goes out once half the grant is consumed. A client that
  * sends more than the protocol could have allowed it (the first grant plus every CONTINUE's figure: a CONTINUE can cross
- * frames already on the way) gets its stream closed (0x49). A destination that stops reading stops the CONTINUEs and so
- * the client; a connection whose waiting bytes pass `maxQueuedBytes` is ended whatever the client does.
+ * frames already on the way) gets its stream closed (0x49). That allowance grows with every CONTINUE a slow client does not
+ * use up, so it is capped: no more frames than could wait within `maxQueuedBytes` anyway. A destination that stops reading
+ * stops the CONTINUEs and so the client; a connection whose waiting bytes pass `maxQueuedBytes` is ended whatever the client
+ * does. A waiting frame counts as `FRAME_COST` bytes more than its data, so frames without data count too.
  */
 
 import { WISP_CLOSE, RelayRefusal } from './guard.mjs';
@@ -23,13 +25,15 @@ import {
   encodeWispClose, encodeWispContinue, encodeWispData, encodeWispInfo,
 } from './frames.mjs';
 
+/** What a frame that waits costs beside its data: its objects here and in the socket's queue. */
+const FRAME_COST = 512;
 const TYPES = { [WISP_STREAM.TCP]: 'tcp', [WISP_STREAM.UDP]: 'udp' };
 
 /**
  * @param {object} options
  * @param {ReturnType<import('./guard.mjs').createRelayGuard>} options.guard required: there is no relay without one
  * @param {number} [options.bufferFrames=32] DATA frames a client may send per TCP stream before the next CONTINUE
- * @param {number} [options.maxQueuedBytes=8388608] bytes waiting for destinations over a whole connection
+ * @param {number} [options.maxQueuedBytes=8388608] bytes waiting for destinations over a whole connection; each waiting DATA frame counts as its data and 512 bytes more
  * @param {number} [options.handshakeTimeoutMs=10000] how long a v2 client has to answer INFO
  * @param {number} [options.version] 2 or 1 for every transport that does not say (a WebSocket says, by its subprotocol); default 2
  * @param {boolean} [options.requireUdpExtension=false] v2: refuse UDP streams (0x48, counted as `udpNotNegotiated`) from a client whose INFO did not list the UDP extension
@@ -46,6 +50,8 @@ export function createWispServer(options = {}) {
   if (typeof requireUdpExtension !== 'boolean') throw new TypeError('createWispServer: requireUdpExtension must be true or false');
   if (onEvent !== undefined && typeof onEvent !== 'function') throw new TypeError('createWispServer: onEvent must be a function');
 
+  /** The most DATA frames a client may be owed: more could not wait here. Far above what a client that follows the protocol has on the way. */
+  const maxOwed = Math.max(4 * bufferFrames, Math.floor(maxQueuedBytes / FRAME_COST));
   const live = new Set();
   const stats = { connections: 0, served: 0, ignoredData: 0, protocolErrors: 0, droppedDatagrams: 0, grantExceeded: 0, udpNotNegotiated: 0 };
   const emit = (event) => {
@@ -151,12 +157,12 @@ export function createWispServer(options = {}) {
     function write(s, bytes) {
       if (!s.lease.account('up', bytes.byteLength)) return; // the byte cap: the connection is ending
       if (s.type === 'udp') {
-        s.queuedBytes -= bytes.byteLength;
-        queuedBytes -= bytes.byteLength;
+        s.queuedBytes -= bytes.byteLength + FRAME_COST;
+        queuedBytes -= bytes.byteLength + FRAME_COST;
         try { s.socket.send(bytes); } catch { /* closed */ }
         return;
       }
-      const n = bytes.byteLength;
+      const n = bytes.byteLength + FRAME_COST;
       s.socket.write(bytes, () => {
         if (s.state === 'closed') return;
         s.queuedFrames--;
@@ -169,7 +175,7 @@ export function createWispServer(options = {}) {
           // go out as a u32 near 2^32, an unlimited grant. With none to give, the next CONTINUE comes as the queue drains.
           const grant = Math.max(0, bufferFrames - s.queuedFrames);
           if (grant > 0) {
-            s.limit += grant;
+            s.limit = Math.min(s.limit + grant, s.received + maxOwed);
             sendContinue(s.id, grant);
           }
           s.lease.touch();
@@ -228,12 +234,12 @@ export function createWispServer(options = {}) {
         s.queuedFrames++;
         s.received++;
         // `limit` is the most DATA frames a client that follows the protocol can have sent: a client resets its count to each
-        // CONTINUE's figure on arrival, while frames it sent before are still on the way, so each CONTINUE adds its figure.
+        // CONTINUE's figure on arrival, while frames it sent before are still on the way, so each CONTINUE adds its figure (up to `maxOwed`).
         // More than that is a client ignoring its grant.
         if (s.received > s.limit) { stats.grantExceeded++; closeStream(s, WISP_CLOSE.throttled, 'grant-exceeded'); return; }
       } else if (s.state === 'opening' && s.pending.length >= bufferFrames) { stats.droppedDatagrams++; return; }
-      s.queuedBytes += bytes.byteLength;
-      queuedBytes += bytes.byteLength;
+      s.queuedBytes += bytes.byteLength + FRAME_COST;
+      queuedBytes += bytes.byteLength + FRAME_COST;
       queueChanged();
       if (ended || s.state === 'closed') return;
       if (s.state === 'opening') s.pending.push(bytes); else write(s, bytes);

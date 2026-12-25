@@ -207,8 +207,9 @@ before the next CONTINUE. The session:
 - sends a CONTINUE with `buffer_remaining = bufferFrames - queued` once half the grant has been consumed, so a destination that
   stops reading stops the client within one grant;
 - closes a stream whose client sends beyond its grant (`0x49`), and the connection if the frames queued over all its streams
-  pass `maxQueuedBytes` (default 8 MiB). So client-to-relay memory is bounded by
-  `min(maxQueuedBytes, streams x bufferFrames x maxMessageBytes)` per connection whatever the client does.
+  pass `maxQueuedBytes` (default 8 MiB; twice that where the transport can pause its input). A queued frame counts as its data
+  and 512 bytes more, so frames without data count too. So client-to-relay memory is bounded by `maxQueuedBytes` per connection
+  whatever the client does; a client that follows the protocol usually has no more than `bufferFrames` frames a stream waiting.
 - UDP has no CONTINUE (as the protocol says): a datagram that arrives while the socket's queue is full is dropped and counted.
 
 Where the transport can pause its input (`pauseReceive`), the session also pauses it while `maxQueuedBytes` is reached; where
@@ -402,7 +403,7 @@ The design text above is kept as approved; where the code chose a name or a deta
 | `parseRelayPolicy` throws `RelayPolicyError` | `parseRelayPolicy` returns `{ ok, policy }` or `{ ok: false, error, path }` and never throws (`src/relay-policy.mjs`); `createRelayGuard` throws a TypeError on a missing or invalid policy, so "refuse everything" is always explicit (`refuseAllPolicy(reason)`). |
 | The guard | `createRelayGuard(policy, { lookup, dial, dialUdp, authorizeDestination, connectTimeoutMs, clock, onEvent })` in `src/wisp/guard.mjs`: `connect(client)` gives a connection whose `openStream({ type, host, port })` runs the checks of section 6.1 in order and rejects with a `RelayRefusal { reason, closeCode }`. Also `admit`, `check` (counts the refusal: for a relay that refuses at an HTTP upgrade), `kill`, `replacePolicy` (null or invalid refuses everything and ends what is open, `policy-invalid`), `sweep` (the idle cut, also run on a timer while anything is open) and `counters`. |
 | Transports | `websocketTransport`, `dataChannelTransport`, `framedStreamTransport` in `src/wisp/transports.mjs`, as section 5. A message that arrives before the session listens is kept, in order. |
-| Flow control | A client's grant is exact: a stream that receives more DATA than the first grant plus the figures of every CONTINUE sent so far is closed with `0x49` (a CONTINUE can cross frames already sent, which this bound allows for). |
+| Flow control | A client's grant is exact: a stream that receives more DATA than the first grant plus the figures of every CONTINUE sent so far is closed with `0x49` (a CONTINUE can cross frames already sent, which this bound allows for). What a client has not used of it adds up only to `maxQueuedBytes / 512` frames (16384), or four times `bufferFrames` if that is more. |
 | The conformance kit | `runRelayGuardConformance({ describe, it, name, makeRelay, clientKinds, versions })`, with `createFakeNetwork` and `wispTestClient`, exported from `@johnhenry/wsh/testing` (it has no Node imports, so it runs where the relay runs). `test/wisp-core.test.mjs` runs it over a WebSocket (`createWispRelay`), a data channel, length-prefixed web streams and a length-prefixed TCP socket. |
 | wisp-js's codec and extension classes, as an optional peer dependency (sections 0 and 3) | Its own codec, `src/wisp/frames.mjs`, written from the protocol's text (johnhenry/browsermesh#490: an embedder must not gain an LGPL runtime dependency). wisp-js is a development dependency for the interoperability tests: its client against the session, and each side's frames read by the other. It is still an optional peer for the deprecated `loadWispCodec()`. |
 | `authorizeDestination` (step 6 of section 6.1) | Also gets the `context` that `openStream` was given, and may answer with a `closeCode`. |

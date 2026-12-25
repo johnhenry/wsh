@@ -14,6 +14,7 @@ import { client as wispClient, packet as wispPacket } from '@mercuryworkshop/wis
 const { ClientConnection } = wispClient;
 import {
   createRelayGuard, createWispServer, websocketTransport, dataChannelTransport, framedStreamTransport, WISP_CLOSE,
+  WISP_FRAME, WISP_STREAM, parseWispFrame, encodeWispConnect, encodeWispData, encodeWispInfo,
 } from '../src/wisp.mjs';
 import { createFakeNetwork, wispTestClient, CONFORMANCE_KEY as KEY } from '../src/testing.mjs';
 import { fakeDataChannelPair, webStreamPair } from './helpers/wisp-fakes.mjs';
@@ -182,6 +183,70 @@ describe('flow control', () => {
     assert.equal(c.packets.some((p) => p.type === 0x04 && p.id === 1), false, 'the stream stays open');
     await release(held.length);
     cli.close();
+  });
+
+  /** A destination that takes writes until `sock.stop()`, then none. */
+  function stoppable() {
+    const handlers = {}; let takes = true;
+    return {
+      waiting: 0,
+      on(t, f) { (handlers[t] ??= []).push(f); return this; },
+      write(_b, cb) { if (takes) queueMicrotask(cb); else this.waiting++; return takes; },
+      stop() { takes = false; },
+      pause() {}, resume() {}, end() {}, destroy() { for (const f of handlers.close ?? []) f(false); },
+    };
+  }
+  const frame = (n = 0) => encodeWispData(1, new Uint8Array(n));
+  /** A session over a carrier of the test's own, which can pause its input or not, and may go on sending while it is paused. */
+  async function direct(sock, options, pauses) {
+    const guard = createRelayGuard(doc(), { dialHost: async () => ({ socket: sock, address: PUBLIC, class: 'public' }) });
+    const t = { sent: [], paused: 0, client: { kind: 'key', fingerprint: KEY }, maxMessageBytes: 65536, bufferedAmount: 0, send(b) { this.sent.push(parseWispFrame(b)); }, onMessage(cb) { this.receive = cb; }, onClose() {}, onDrain() {}, close(info) { this.closed = info; } };
+    if (pauses) Object.assign(t, { pauseReceive() { this.paused++; }, resumeReceive() {} });
+    const server = createWispServer({ guard, ...options });
+    server.serve(t);
+    t.receive(encodeWispInfo());
+    t.receive(encodeWispConnect(1, WISP_STREAM.TCP, 443, 'a.test'));
+    await tick(10);
+    return { t, server, closeOf: () => t.sent.find((f) => f.type === WISP_FRAME.CLOSE)?.reason };
+  }
+  const paced = async (t, frames) => { for (let i = 0; i < frames; i++) { t.receive(frame()); if (i % 4 === 3) await null; } await tick(5); };
+
+  it('a client that sent slowly for long has no more in hand for it: what may wait is bounded, in frames too', async () => {
+    for (const pauses of [false, true]) {
+      const sock = stoppable();
+      const { t, server, closeOf } = await direct(sock, { bufferFrames: 8, maxQueuedBytes: 64 * 1024 }, pauses);
+      await paced(t, 5000);
+      assert.deepEqual([t.closed, closeOf()], [undefined, undefined], 'a client within its grant is served');
+      sock.stop();
+      let sent = 0;
+      while (!t.closed && closeOf() === undefined && sent < 3000) { t.receive(frame(pauses ? 0 : 1)); sent++; }
+      assert.ok(sent <= 129, `${sent} frames were taken`);
+      if (pauses) assert.deepEqual([t.paused > 0, closeOf(), server.counters().grantExceeded], [true, WISP_CLOSE.throttled, 1]);
+      else assert.equal(t.closed.reason, 'max-queued-bytes');
+    }
+  });
+
+  it('a carrier that can pause its input is paused for frames that wait, however small they are', async () => {
+    const sock = stoppable();
+    const { t, closeOf } = await direct(sock, { bufferFrames: 64, maxQueuedBytes: 16 * 1024 }, true);
+    sock.stop();
+    for (let i = 0; i < 32; i++) t.receive(frame(1));
+    assert.deepEqual([t.paused, t.closed, closeOf()], [1, undefined, undefined]);
+  });
+
+  it('a client that uses every CONTINUE in full, and one that has many on the way, is never cut', async () => {
+    const sock = stoppable();
+    const { t, closeOf } = await direct(sock, { bufferFrames: 32 }, true);
+    // Every CONTINUE gives a new figure that is used up at once, so the frames in hand double from round to round.
+    let seen = 0; let sent = 0; let next = 32;
+    for (let round = 0; round < 8; round++) {
+      for (let i = 0; i < next; i++) { t.receive(frame(100)); sent++; if (i % 16 === 15) await null; }
+      await tick(1);
+      const given = t.sent.filter((f) => f.type === WISP_FRAME.CONTINUE && f.streamId === 1).map((f) => f.remaining);
+      next = given.slice(seen).reduce((a, b) => a + b, 0); seen = given.length;
+    }
+    assert.ok(sent > 2000, String(sent));
+    assert.deepEqual([t.closed, closeOf()], [undefined, undefined]);
   });
 
   it('a connection whose waiting bytes pass maxQueuedBytes is ended (a carrier that cannot pause its input)', async () => {
