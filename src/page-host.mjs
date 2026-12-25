@@ -230,7 +230,7 @@ export async function createPageHost(options = {}) {
   if (mcp !== undefined && !isObj(mcp)) throw new TypeError('createPageHost: mcp must be an object { allow: [...tool names] }');
   if (expose !== undefined && !isObj(expose)) throw new TypeError('createPageHost: expose must be an object of named roots: { window: { mode: \'values\', allow: { get: [...] } } }');
   if (httpFetch !== undefined && (!isObj(httpFetch) || typeof httpFetch.handler !== 'function')) throw new TypeError('createPageHost: httpFetch must be what createHttpFetch() of @johnhenry/wsh/http-fetch gives');
-  if (mcp === undefined && expose === undefined && httpFetch === undefined) throw new TypeError('createPageHost: nothing to serve: pass mcp: { allow: [...tool names] } and/or expose: { window: { allow } }');
+  if (mcp === undefined && expose === undefined && httpFetch === undefined) throw new TypeError('createPageHost: nothing to serve: pass mcp: { allow: [...tool names] } and/or expose: { window: { allow } } (or httpFetch: createHttpFetch(), to ask the operator for HTTP requests)');
   const exposed = expose === undefined ? null : exposedRoots(window, expose);
   const doc = window.document ?? null;
   const callbacks = isObj(indicator) ? indicator : null;

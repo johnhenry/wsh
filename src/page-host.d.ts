@@ -2,8 +2,8 @@ import type { RpcChannel } from './index.js';
 import type { WshRpcContext } from './server/index.js';
 import type { WshOnRefused } from './host.js';
 import type { ObjectsAllow, ObjectsWho, ObjectsOperation, ObjectsLimits, ObjectsMcpTool } from './objects.js';
-
 import type { HttpFetch } from './http-fetch.js';
+
 export { exposeObjects } from './objects.js';
 
 /** The part of a `Window` (or `WorkerGlobalScope`, or a test double) this entry point reads. Everything is optional except what the call needs. */
