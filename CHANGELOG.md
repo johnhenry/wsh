@@ -9,7 +9,8 @@
   there too (`echo hello | wsh host cat`): `WshSession` reads and writes a data stream independently, and `close_stdin()` ends its input. `dataStreams: false` is no longer needed for commands of the Rust client.
 - Rust: `wsh host command` exits with 255, not 1, when the connection fails while it reads the output, and with 255, not 0, when the output of a successful command was cut short.
 - Rust: `wsh` and `wsh-client` can log in over WebTransport (`-t wt`, `https://`). Every control message went out with its length prefix twice, so a host could read none of them and the
-  login ended in a timeout or an error, in every release up to now. Without `-t`, `wsh` tried WebTransport first and fell back to WebSocket, which hid it (#407).
+  login ended in a timeout or an error, in every release up to now. Without `-t`, `wsh` tried WebTransport first and fell back to WebSocket, which hid it (#407). While a control message waits to go out, what the host sends is read, so that
+  a command with much input and output (`wsh host cat < file`) does not stop with both sides waiting. `wsh` stops when a new host key is not accepted, and does not ask again for WebSocket.
 
 ### Added
 

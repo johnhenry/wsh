@@ -84,6 +84,17 @@ impl AnyTransport {
         }
     }
 
+    /// Bytes of control messages that were read while one was being sent, and wait for [`recv_control`](Self::recv_control).
+    pub fn read_ahead(&self) -> usize {
+        match self {
+            Self::WebTransport(s) => s.read_ahead(),
+            // Its messages arrive in a queue of their own.
+            Self::WebSocket(_) => 0,
+            #[cfg(test)]
+            Self::Test(_) => 0,
+        }
+    }
+
     pub async fn open_stream(&mut self) -> WshResult<IdentifiedStream> {
         match self {
             Self::WebSocket(s) => s.open_stream().await,

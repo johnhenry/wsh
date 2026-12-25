@@ -11,6 +11,7 @@ import { mkdtempSync, mkdirSync, rmSync, readFileSync, writeFileSync, existsSync
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createHash, randomBytes } from 'node:crypto';
 import { createWshServer } from '@johnhenry/wsh/server';
 import { generateSelfSignedCertificate } from '../../src/server/self-signed.mjs';
 
@@ -43,13 +44,15 @@ describe('the Rust wsh logs in over WebTransport', () => {
   });
   after(() => { if (home) rmSync(home, { recursive: true, force: true }); });
 
-  const wsh = (hash, args) => new Promise((resolve) => {
-    const proc = spawn(WSH_BIN, ['--accept-new-host-key', '--cert-hash', hash, ...args], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  const wsh = (hash, args, { input, accept = true } = {}) => new Promise((resolve) => {
+    const proc = spawn(WSH_BIN, [...(accept ? ['--accept-new-host-key'] : []), '--cert-hash', hash, ...args], { env, stdio: [input ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
+    proc.stdin?.on('error', () => {});
+    proc.stdin?.end(input);
     const out = []; const err = [];
     proc.stdout.on('data', (d) => out.push(d));
     proc.stderr.on('data', (d) => err.push(d));
-    const timer = setTimeout(() => proc.kill('SIGKILL'), 20_000);
-    proc.once('close', (code) => { clearTimeout(timer); resolve({ code, stdout: Buffer.concat(out).toString(), stderr: Buffer.concat(err).toString() }); });
+    const timer = setTimeout(() => proc.kill('SIGKILL'), 60_000);
+    proc.once('close', (code) => { clearTimeout(timer); const raw = Buffer.concat(out); resolve({ code, raw, stdout: raw.toString(), stderr: Buffer.concat(err).toString() }); });
   });
 
   it('to a listening npm host', { skip: skipNpm }, async () => {
@@ -71,8 +74,9 @@ describe('the Rust wsh logs in over WebTransport', () => {
     } finally { await server.close(); }
   });
 
-  it('to wsh-server, and runs a command there', async () => {
-    const dir = path.join(home, 'server');
+  /** Run `fn(certificate hash, port, user@host)` with a `wsh-server` of its own; its log goes with a failure. */
+  async function withServer(fn) {
+    const dir = mkdtempSync(path.join(home, 'server-'));
     mkdirSync(path.join(dir, '.wsh'), { recursive: true, mode: 0o700 });
     writeFileSync(path.join(dir, '.wsh', 'authorized_keys'), `${authorizedKeys}\n`, { mode: 0o600 });
     const cert = generateSelfSignedCertificate();
@@ -95,12 +99,42 @@ describe('the Rust wsh logs in over WebTransport', () => {
         proc.once('exit', (code) => { clearTimeout(timer); reject(new Error(`wsh-server exited (${code}): ${log}`)); });
       });
       const user = execFileSync('id', ['-un'], { encoding: 'utf8' }).trim();
-      const r = await wsh(cert.hashHex, ['-t', 'wt', '-p', String(port), `${user}@127.0.0.1`, 'echo', 'over-quic']);
-      assert.deepEqual([r.code, r.stdout.trim()], [0, 'over-quic'], `${r.stderr}\n${log}`);
+      await fn(cert.hashHex, String(port), `${user}@127.0.0.1`);
+    } catch (err) {
+      err.message += `\n${log}`;
+      throw err;
     } finally {
       const gone = new Promise((resolve) => { proc.once('exit', resolve); if (proc.exitCode !== null) resolve(); });
       proc.kill();
       await gone;
     }
+  }
+
+  it('to wsh-server, and runs a command there', async () => withServer(async (hash, port, target) => {
+    const r = await wsh(hash, ['-t', 'wt', '-p', port, target, 'echo', 'over-quic']);
+    assert.deepEqual([r.code, r.stdout.trim()], [0, 'over-quic'], r.stderr);
+  }));
+
+  // `wsh-server` handles one control message at a time, and its answer waits while the client does not read.
+  for (const transport of [['-t', 'wt'], []]) {
+    it(`8 MB go through a command on wsh-server and come back whole, ${transport.length ? 'over -t wt' : 'without -t'}`, async () => withServer(async (hash, port, target) => {
+      const bytes = randomBytes(8 * 1024 * 1024);
+      const sum = (b) => createHash('sha256').update(b).digest('hex');
+      const r = await wsh(hash, [...transport, '-p', port, target, 'cat'], { input: bytes });
+      assert.deepEqual([r.code, r.raw.length, sum(r.raw)], [0, bytes.length, sum(bytes)], r.stderr);
+    }));
+  }
+
+  it('a host key that is not accepted ends it: WebSocket is not tried with the same question', { skip: skipNpm }, async () => {
+    const cert = generateSelfSignedCertificate();
+    const server = createWshServer({ auth: { authorizedKeys }, hostKey: true, exec: true, webTransport: { cert: cert.cert, privKey: cert.privKey, path: '/' } });
+    try {
+      await server.listen();
+      const { port } = new URL(server.webTransport().url);
+      const r = await wsh(cert.hashHex, ['-p', port, 'tester@127.0.0.1', 'true'], { accept: false });
+      assert.notEqual(r.code, 0);
+      assert.match(r.stderr, /authenticity of host/);
+      assert.doesNotMatch(r.stderr, /across transports/);
+    } finally { await server.close(); }
   });
 });

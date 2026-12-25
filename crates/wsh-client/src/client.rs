@@ -202,6 +202,9 @@ pub const EXEC_PIPES_FEATURE: &str = "exec-pipes";
 /// field rejects an `Open` that carries it.
 pub const TARGETS_FEATURE: &str = "targets";
 
+/// How many bytes of the host's control messages may wait to be handled before input to it pauses.
+const READ_AHEAD_PAUSE: usize = 1024 * 1024;
+
 /// How many channels may be waiting for their session at once.
 const EARLY_MAX_CHANNELS: usize = 16;
 /// Largest backlog kept per channel: messages, and payload bytes. A host that
@@ -2586,6 +2589,10 @@ impl WshClient {
                 break;
             }
 
+            // Input waits while much of what the host sent is unread, or a long exchange would pile it up here. Only input:
+            // the answers to what is read go through `outgoing_rx`, which must not fill up.
+            let behind = transport.lock().await.read_ahead() > READ_AHEAD_PAUSE;
+
             tokio::select! {
                 // Handle outgoing control messages
                 Some(frame) = outgoing_rx.recv() => {
@@ -2601,7 +2608,7 @@ impl WshClient {
                 }
 
                 // Handle control actions from sessions (resize, signal, close)
-                Some(action) = action_rx.recv() => {
+                Some(action) = action_rx.recv(), if !behind => {
                     let envelope = match action {
                         ControlAction::Data { channel_id, data } => Envelope {
                             msg_type: MsgType::SessionData,
