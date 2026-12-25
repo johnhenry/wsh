@@ -8,8 +8,8 @@ body. This document is the contract between them: what may be asked, what is sen
 of the refusals. It has two users:
 
 - `http-fetch`, an rpc protocol of wsh: a host (a page) asks its operator over the session that is already open. Its wire shape is
-  [below](#over-a-wsh-session-http-fetch). **Status: the contract, its vectors and the pure half (`src/fetch-form.mjs`, internal) exist;
-  nothing asks or answers yet** (#356).
+  [below](#over-a-wsh-session-http-fetch). **Status: the asking side exists in JavaScript (`@johnhenry/wsh/http-fetch`);
+  nothing in this repository answers yet** (#356).
 - the fetch form of `@johnhenry/browsermesh-egress`, from which the rules were lifted. It has its own wire and its own grants.
 
 **The fetcher is the HTTP client, so it reads everything**: the URL, the headers, both bodies, also for `https:`. The asker cannot check a
@@ -91,6 +91,7 @@ A status outside 200 to 599 is `bad-response`. HEAD, 204, 205 and 304 have no bo
 | --- | --- | --- |
 | request body | 1 MiB | `budget-exceeded`, `budget: 'fetch-request-bytes'` |
 | response body | 8 MiB | the body ends with `byte-budget` |
+| requests open at once | the fetcher's to say; 64 on an rpc channel at most | `budget-exceeded`, `budget: 'fetch-concurrent'` |
 | header block, each way | 16 KiB | `bad-request`, `bad-response` |
 | redirects | 5 | `too-many-redirects` |
 | time to the final response head, every hop together | 30 s | `connect-failed`, `detail: 'timeout'` |
@@ -136,7 +137,8 @@ An [rpc channel](../docs/reference/rpc.md) with the protocol name `http-fetch`. 
   ```
 
   The body travels in the request, so the whole message must fit the channel's message limit (1 MiB by default) whatever the body budget says.
-  The host refuses a larger one itself, with `budget-exceeded` and `fetch-request-bytes`. An unknown member is ignored.
+  The host refuses a larger one itself, with `budget-exceeded` and `fetch-request-bytes`. An unknown member is ignored. An rpc channel answers a request over its limit of requests in
+  flight with code `-32002`; the host reads that as `budget-exceeded` with `fetch-concurrent`.
 - **The answer** is a series of `$/progress` chunks for that request and then its result:
 
   ```

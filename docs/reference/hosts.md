@@ -106,6 +106,9 @@ await host.revoke(fingerprint);   // end that key's session and refuse it until 
 await host.close();               // an operator that states `shutdown-reason` is told "the page host was closed" (a Shutdown) first
 ```
 
+With `httpFetch: createHttpFetch()` the page can also ask the operator for HTTP requests. Nothing in the package answers them yet: see
+[`http-fetch`](rpc.md#http-fetch-a-host-asks-its-operator-for-an-http-request-356). It is off unless written, and enough on its own (no `mcp`, no `expose`).
+
 On the far side nothing new is needed: `wsh-mcp --sealed --host-key <host.fingerprint> --identity KEY <host.operatorUrl>` is a stdio MCP
 server any MCP client can launch, and in code `client.connect(host.operatorUrl, { keyPair, sealSession: true })` then
 `client.openRpc('mcp')`. The host serves one operator at a time and dials the relay again when a session ends.
@@ -115,7 +118,7 @@ instead of waiting behind a relay: `createPageHost({ window, connect: 'wss://ope
 there is no `operatorUrl` and no rendezvous id, both are `null`). The URL is dialled **exactly as written** (no role or rendezvous id is added), must be `ws://` or `wss://` with
 no user name, password or fragment in it, and is **never logged** (its query may hold a secret). Everything after the socket opens is what it is behind a relay: key login only
 (`authorizedKeys`), a sealed session, `onSession`, the person's approval for consequential tools, the visible indicator and **Stop** (which also refuses that key), the
-`mcp` and `wsh-objects` channels, closing when the window leaves its origin, and dialling again after a session or a failed attempt (`reconnect`, with the same backoff). The login
+`mcp`, `wsh-objects` and `http-fetch` channels, closing when the window leaves its origin, and dialling again after a session or a failed attempt (`reconnect`, with the same backoff). The login
 deadline (`loginTimeoutMs`, default 60 s, also an option of `createPageHost`, behind a relay as well) counts from the first byte the listener sends, not from the dial (above). The operator
 is the wsh *client* on what it accepts, for example in Node:
 

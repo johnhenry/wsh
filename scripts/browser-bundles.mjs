@@ -33,6 +33,7 @@ export const ENTRY_POINTS = [
   { name: './objects-types', entry: 'src/objects-types.mjs' },
   { name: './capabilities', entry: 'src/capabilities.mjs' },
   { name: './identity', entry: 'src/identity.mjs' },
+  { name: './http-fetch', entry: 'src/http-fetch.mjs' },
   { name: './duplex', entry: 'src/duplex.mjs' },
   { name: './address-guard', entry: 'src/address-guard.mjs' },
   { name: './gateway', entry: 'src/gateway.mjs' },

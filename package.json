@@ -69,6 +69,10 @@
       "types": "./src/duplex.d.ts",
       "import": "./src/duplex.mjs"
     },
+    "./http-fetch": {
+      "types": "./src/http-fetch.d.ts",
+      "import": "./src/http-fetch.mjs"
+    },
     "./identity": {
       "types": "./src/identity.d.ts",
       "import": "./src/identity.mjs"

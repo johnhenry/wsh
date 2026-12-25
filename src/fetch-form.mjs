@@ -3,7 +3,7 @@
  * redirect leads to. No I/O, no Node built-in, so the side that asks and the side that fetches run the same functions, and both run
  * spec/fetch-form.vectors.json. The rules were lifted from the fetch form of `@johnhenry/browsermesh-egress`.
  *
- * Internal: no entry point of the package exports it yet. What asks (a host) and what answers (an operator) are not built.
+ * Internal. What asks (a host) is `http-fetch.mjs`; what answers (an operator) is not built.
  *
  * Both header lists are ALLOW-lists: a cookie, a proxy header, a hop-by-hop header or one nobody thought of stays off without being named.
  */
