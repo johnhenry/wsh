@@ -6,6 +6,7 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
+import { Duplex } from 'node:stream';
 import http from 'node:http';
 import { createHash, randomBytes } from 'node:crypto';
 import { WebSocketServer } from 'ws';
@@ -296,10 +297,11 @@ describe('flow control', () => {
   const openStreams = async (t, from, n) => { for (let i = 0; i < n; i++) t.receive(encodeWispConnect(from + i, WISP_STREAM.TCP, 443, 'a.test')); await tick(30); };
 
   for (const pauses of [true, false]) {
-    it(`data of a stream the client closed counts until it is written or dropped (a carrier that ${pauses ? 'pauses' : 'cannot pause'})`, async (ctx) => {
-      const dst = await destination(ctx);
+    it(`data of a stream the client closed counts until it is written or dropped (a carrier that ${pauses ? 'pauses' : 'cannot pause'})`, async () => {
+      // A socket that takes nothing: how much a kernel takes for a destination that does not read differs by system.
+      const stuck = async () => ({ socket: new Duplex({ read() {}, write() {} }), address: PUBLIC, class: 'public' });
       const sockets = [];
-      const { t } = await direct(dst.dial, { }, pauses, (s) => sockets.push(s));
+      const { t } = await direct(stuck, { }, pauses, (s) => sockets.push(s));
       const big = new Uint8Array(65_000);
       let id = 2; let peak = 0; let taken = 0;
       for (let round = 0; round < 12 && !t.closed; round++) {
