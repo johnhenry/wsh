@@ -6,6 +6,7 @@ Three places in wsh name destinations with a pattern. They share most of a notat
 purpose or for compatibility. This document writes the notation once and says, class by class, which part of it a place
 accepts. The vectors record both as data: what each class accepts, and what each accepted pattern matches. An
 implementation declares the class it reads and runs the vectors of that class.
+In JavaScript both classes read there go through one parser and one matcher (`src/hostport.mjs`).
 
 | Class | Where it is read | Implementations |
 | --- | --- | --- |
@@ -63,7 +64,7 @@ block with a port (`0.0.0.0/0:443`), knowing that a rule naming a range also ope
 - A port range includes both ends.
 - A trailing dot on the requested name is ignored by `relay-destination` and `gateway-rule`; `capability` compares it as written.
 - `relay-destination` and `gateway-rule` compare addresses as addresses; `capability` compares their text, so another spelling of
-  the same IPv6 address does not match.
+  the same IPv6 address does not match, and `*.0.0.1` matches `127.0.0.1`, which no name pattern does in the other two classes.
 
 A match on the name is not the last word. The gateway and a relay also judge the address that is dialled
 ([`address-class.vectors.json`](address-class.vectors.json)): in the `gateway-rule` class `*`, a name and `*.domain` reach public

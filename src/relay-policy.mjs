@@ -16,11 +16,12 @@
  *  - `loadRelayPolicy(file)` and `openRelayPolicy(file)` (with `reload()`): read a file; missing, unreadable, not JSON or
  *    invalid gives a policy that refuses everything, never "allow all" and never "the defaults".
  *
- * Pure: the only import is the address classifier (which imports nothing), and the file reader is loaded by name when a
- * loader is called, so a page can bundle the validator.
+ * Pure: the only imports are the address classifier and the `host:port` patterns (`hostport.mjs`), which import nothing else, and
+ * the file reader is loaded by name when a loader is called, so a page can bundle the validator.
  */
 
 import { parseIp, sameAddress } from './address-class.mjs';
+import { parseHostPortPattern, hostPatternMatches, portPatternMatches, unbracket } from './hostport.mjs';
 
 /** The format versions this module reads. */
 export const RELAY_POLICY_VERSION = 1;
@@ -117,27 +118,29 @@ function integer(v, path, { min, max }) {
   return v;
 }
 
-/** An all-digits-and-dots host is four canonical decimal octets; a bracketed one is an IPv6 address. */
-function checkLiteralHost(host, path) {
-  if (host.startsWith('[')) {
-    const ip = parseIp(host.slice(1, -1));
-    if (!ip || ip.v !== 6) fail(path, `${host} is not an IPv6 address`);
-    return;
-  }
-  if (/^[0-9.]+$/.test(host)) {
-    const octets = host.split('.');
-    const canonical = octets.length === 4 && octets.every((o) => /^(0|[1-9][0-9]{0,2})$/.test(o) && Number(o) <= 255);
-    if (!canonical) fail(path, `${host} is not four canonical decimal octets (spellings like 127.1 or 010.0.0.1 are refused)`);
-  }
-}
+/** The `relay-destination` class of spec/hostport.md: canonical spellings only, and addresses compared as addresses. */
+const RELAY_DESTINATION = {
+  shape: RE.hostport,
+  what: 'a hostport pattern (name:port, *.suffix:port with two or more labels after the star, a canonical IPv4 address, or [IPv6]; port a number or *; no bare *)',
+  refuseHost(host) {
+    if (host.startsWith('[')) return parseIp(unbracket(host))?.v === 6 ? null : `${host} is not an IPv6 address`;
+    // `parseIp` takes four decimal octets without leading zeros, and no other IPv4 spelling.
+    if (/^[0-9.]+$/.test(host) && !parseIp(host)) return `${host} is not four canonical decimal octets (spellings like 127.1 or 010.0.0.1 are refused)`;
+    return null;
+  },
+  normalize(host) {
+    if (typeof host !== 'string') return null;
+    const h = unbracket(host.trim());
+    if (parseIp(h)) return h;
+    return h.toLowerCase().replace(/\.$/, '') || null;
+  },
+  addresses: { is: (host) => parseIp(host) !== null, same: sameAddress },
+};
 
 function hostport(v, path) {
-  string(v, path, { maxLength: 262, pattern: RE.hostport, what: 'a hostport pattern (name:port, *.suffix:port with two or more labels after the star, a canonical IPv4 address, or [IPv6]; port a number or *; no bare *)' });
-  const i = v.lastIndexOf(':');
-  const host = v.slice(0, i);
-  const port = v.slice(i + 1);
-  checkLiteralHost(host, path);
-  if (port !== '*' && Number(port) > 65535) fail(path, `port ${port} is above 65535`);
+  string(v, path, { maxLength: 262 });
+  const r = parseHostPortPattern(v, RELAY_DESTINATION);
+  if (!r.ok) fail(path, r.reason);
   return v;
 }
 
@@ -262,16 +265,8 @@ function parseRules(doc, path) {
   };
 }
 
-/** A destination pattern as a matcher: { kind: 'name' | 'suffix' | 'ip', host, port: number | '*' }. */
-function compilePattern(entry) {
-  const i = entry.lastIndexOf(':');
-  const host = entry.slice(0, i);
-  const port = entry.slice(i + 1) === '*' ? '*' : Number(entry.slice(i + 1));
-  if (host.startsWith('*.')) return { kind: 'suffix', host: host.slice(2), port };
-  if (host.startsWith('[')) return { kind: 'ip', host: host.slice(1, -1), port };
-  if (parseIp(host)) return { kind: 'ip', host, port };
-  return { kind: 'name', host, port };
-}
+/** A destination pattern that `hostport()` has accepted, as a matcher. */
+const compilePattern = (entry) => parseHostPortPattern(entry, RELAY_DESTINATION);
 
 const freezeDeep = (o) => {
   for (const v of Object.values(o)) if (v && typeof v === 'object' && !Object.isFrozen(v)) freezeDeep(v);
@@ -421,21 +416,8 @@ export function keyAllowed(policy, key) {
   return fp !== null && policy.keyFingerprints.includes(fp);
 }
 
-function hostMatches(p, host) {
-  if (p.kind === 'ip') return parseIp(host) !== null && sameAddress(p.host, host);
-  if (parseIp(host)) return false; // a name pattern never matches an address, and no rule resolves anything
-  if (p.kind === 'name') return host === p.host;
-  return host.length > p.host.length + 1 && host.endsWith(`.${p.host}`);
-}
-
-function normalizeName(host) {
-  if (typeof host !== 'string') return null;
-  let h = host.trim();
-  if (h.startsWith('[') && h.endsWith(']')) h = h.slice(1, -1);
-  if (parseIp(h)) return h;
-  h = h.toLowerCase();
-  return h.endsWith('.') ? h.slice(0, -1) : h;
-}
+const names = (patterns, host, port) =>
+  patterns.some((p) => portPatternMatches(p.port, port) && hostPatternMatches(p.host, host, RELAY_DESTINATION));
 
 /**
  * May a stream name `host:port` as far as `destinations` goes? True when the policy has no `destinations` (then only the port and
@@ -447,17 +429,13 @@ export function destinationAllowed(policy, host, port) {
   const compiled = PATTERNS_OF.get(policy);
   if (!compiled) throw new TypeError('destinationAllowed: the policy must come from parseRelayPolicy or refuseAllPolicy');
   if (compiled.destinations === null) return true;
-  const h = normalizeName(host);
-  if (!h) return false;
-  return compiled.destinations.some((p) => (p.port === '*' || p.port === port) && hostMatches(p, h));
+  return names(compiled.destinations, host, port);
 }
 
 /** May the registry proxy fetch from `host:port` (enabled, and listed)? */
 export function registryAllowed(policy, host, port) {
   if (!policy || policy.refuseAll || !policy.registryProxy.enabled) return false;
-  const h = normalizeName(host);
-  if (!h) return false;
-  return PATTERNS_OF.get(policy).registry.some((p) => (p.port === '*' || p.port === port) && hostMatches(p, h));
+  return names(PATTERNS_OF.get(policy).registry, host, port);
 }
 
 /** Ports as text: `80, 443, 8000-8100`. */
