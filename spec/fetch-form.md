@@ -8,8 +8,8 @@ body. This document is the contract between them: what may be asked, what is sen
 of the refusals. It has two users:
 
 - `http-fetch`, an rpc protocol of wsh: a host (a page) asks its operator over the session that is already open. Its wire shape is
-  [below](#over-a-wsh-session-http-fetch). **Status: the asking side exists in JavaScript (`@johnhenry/wsh/http-fetch`);
-  nothing in this repository answers yet** (#356).
+  [below](#over-a-wsh-session-http-fetch). **Status: both sides exist in JavaScript (`@johnhenry/wsh/http-fetch` asks,
+  `@johnhenry/wsh/http-fetch-operator` answers); the Rust client has neither** (#356).
 - the fetch form of `@johnhenry/browsermesh-egress`, from which the rules were lifted. It has its own wire and its own grants.
 
 **The fetcher is the HTTP client, so it reads everything**: the URL, the headers, both bodies, also for `https:`. The asker cannot check a
@@ -46,7 +46,8 @@ The request headers are an **allow-list**; everything else the asker sent is dro
 `if-none-match`, `if-range`, `if-unmodified-since`, `pragma`, `range`
 
 A name given more than once is sent once, its values joined with `, `; of `authorization` and `content-length` the last one counts.
-`content-length` is sent only when it is 1 to 15 digits. The fetcher sets `host` from the URL, `accept-encoding: identity`, `connection: close` and a
+`content-length` is sent only when it is 1 to 15 digits, and a fetcher that has the whole body sends the
+length of that body instead. The fetcher sets `host` from the URL, `accept-encoding: identity`, `connection: close` and a
 `user-agent` of its own. It adds no cookie, no `origin`, no `referer` and no credential of its own.
 
 **The address is checked, then dialled.** The name is resolved once per hop, the answers are judged by the address classes
@@ -65,7 +66,8 @@ each, in this order:
 4. The method: a 303 becomes `GET`, except after `HEAD`, which stays; a 301 or 302 after `POST` becomes `GET`. The body goes, and with it
    `content-type` and `content-length`. Any other redirect keeps the method, and if the request had a body it is `redirect-refused`: a body is
    not kept to be sent twice.
-5. `authorization` goes only to the **origin** (scheme, host and port) the asker named. On any other it is dropped.
+5. `authorization` goes only to the **origin** (scheme, host and port) the asker named. On any other it is dropped. A fetcher may leave it off from
+   then on, also when a later redirect leads back; `http-fetch`'s does.
 6. The allow rule must cover the new host and port: `redirect-refused` otherwise, before any lookup.
 
 ## 4. What comes back
@@ -155,7 +157,9 @@ An [rpc channel](../docs/reference/rpc.md) with the protocol name `http-fetch`. 
   writes the next chunk only when the channel has taken the last.
 - **On a relay.** A sealed session hides all of it from the relay; on an unsealed one the relay reads the URL, the headers and the bodies.
 
-The operator's flags are not defined here. The allow rules take the `gateway-rule` notation of [`hostport.md`](hostport.md).
+The allow rules take the `gateway-rule` notation of [`hostport.md`](hostport.md), with two points of its own. A name that only an address block could cover is looked up, and is
+`no-grant` when no address of it is in the block. And a rule that names an address or a block does **not** open the addresses in it that are not public: `http-fetch` dials public
+addresses only, and refuses a name when any of its addresses is not public (`destination-refused`).
 
 ## The vectors
 

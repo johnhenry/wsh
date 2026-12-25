@@ -201,6 +201,10 @@ out explicitly below rather than left to be discovered.
   an `https:` request, and it can answer anything; the host checks only the shape of the answer and applies the header allow-list again. Any key that may open the channel
   can be the one that answers (`rpc:http-fetch` for a key with a capability list, any key without options), so give the page no secret and no code to fetch this way that
   you would not hand to every such operator, or name one (`{ operator: fingerprint }`). A page host's sessions are sealed; on an unsealed relayed session the relay reads it all as well.
+- **What answering `http-fetch` (`@johnhenry/wsh/http-fetch-operator`, #356) gives the host is requests from your machine.** The host, or whoever controls the page, chooses the URL, the headers of the
+  contract's list and the body, and reads the answer. It reaches what `allow` names at public addresses and nothing else: no loopback, private, link-local or metadata address by any rule, name, redirect
+  or second DNS answer. It does reach public services that trust your address, so name hosts and ports, not `*`. With `methods` beyond `GET` and `HEAD` it can change things there; with
+  `allowCredentials` it can sign in with credentials the host has.
 - **Objects and MCP over a transport that is not wsh (`createDuplexPeer`, `serveMcpOverDuplex`, #220) are only as authenticated as that transport.** The
   identity they hand to `authorize(who, op)`, a prompt and `onCall` is whatever the adapter gave (`who`, `permit`, `permits`): `fingerprint` and `podId`
   are checked to agree, nothing else is verified, and the messages carry no proof of either. They bound what they receive (message size, requests in

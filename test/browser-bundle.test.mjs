@@ -19,8 +19,9 @@ describe('browser entry points (#115, #128)', () => {
     // ./mcp-stdio (#127) is the `wsh-mcp` bridge: it reads a key file and speaks stdio, so it is Node-only.
     // ./wisp (#362) has the loopback Wisp relay, which listens on a socket and dials TCP and UDP, so it is not bundled whole;
     // the core in it is (an entry of its own in ENTRY_POINTS, and the next test).
+    // ./http-fetch-operator (#356) makes HTTP requests over Node's own sockets: a page is the side that asks, not the one that answers.
     // ./spec/* are data files (the notation, its vectors, the wire spec), not code.
-    const expected = Object.keys(pkg.exports).filter((k) => k !== './server' && k !== './mcp-stdio' && k !== './wisp' && !k.startsWith('./spec/'));
+    const expected = Object.keys(pkg.exports).filter((k) => k !== './server' && k !== './mcp-stdio' && k !== './wisp' && k !== './http-fetch-operator' && !k.startsWith('./spec/'));
     assert.deepEqual([...bundled].sort(), expected.sort());
     assert.equal(pkg.sideEffects, false);
   });
