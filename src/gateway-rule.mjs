@@ -6,7 +6,7 @@
  * A rule says which host and port may be asked for. It is never the last word on the address: that is the address guard's.
  */
 
-import { parseIp, parseCidr, addressInCidr, sameAddress } from './address-class.mjs';
+import { parseIp, parseCidr, cidrOpens, sameAddress } from './address-class.mjs';
 import { hostPatternMatches, unbracket } from './hostport.mjs';
 
 /** What Rust's `str::trim` takes off: Unicode White_Space. `String.prototype.trim` differs in two (it takes off U+FEFF and leaves U+0085). */
@@ -16,9 +16,6 @@ const ipOf = (text) => (/^[0-9A-Fa-f:.]+$/.test(text) ? parseIp(text) : null);
 /** What a requested host can be written with. A rule for any other host is read and names nothing. */
 const NAMEABLE = /^[!-~]+$/;
 const DOMAIN = /^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$/;
-
-/** An address of the same family: this class does not take an IPv4-mapped address for the IPv4 one. */
-const sameFamily = (a, b) => parseIp(a)?.v === parseIp(b)?.v;
 
 /** @type {import('./hostport.mjs').HostPortClass} */
 const GATEWAY_RULE = {
@@ -31,7 +28,7 @@ const GATEWAY_RULE = {
     if (h.includes('[')) return null;
     return h.endsWith('.') ? h.slice(0, -1) : h;
   },
-  addresses: { is: (h) => ipOf(h) !== null, same: (a, b) => sameFamily(a, b) && sameAddress(a, b) },
+  addresses: { is: (h) => ipOf(h) !== null, same: sameAddress },
 };
 
 /** @returns {[number, number] | null} both ends of a port or a range */
@@ -93,14 +90,13 @@ export function gatewayRulesAllow(rules, host, port) {
   const h = GATEWAY_RULE.normalize(host);
   if (h === null) return null;
   const isAddress = ipOf(h) !== null;
-  const inside = (cidr, address) => parseIp(address)?.v === cidr.v && addressInCidr(address, cidr);
   const blocks = [];
   for (const { any, host: pattern, cidr, ports } of rules) {
     if (!portNamed(ports, port)) continue;
     if (any || (pattern !== null && hostPatternMatches(pattern, h, GATEWAY_RULE))) return () => true;
     if (!cidr) continue;
     if (!isAddress) blocks.push(cidr);
-    else if (inside(cidr, h)) return () => true;
+    else if (cidrOpens(h, cidr)) return () => true;
   }
-  return blocks.length ? (address) => blocks.some((cidr) => inside(cidr, address)) : null;
+  return blocks.length ? (address) => blocks.some((cidr) => cidrOpens(address, cidr)) : null;
 }

@@ -218,6 +218,12 @@ export function addressInCidr(text, cidr) {
   return ipInCidr(ip, cidr);
 }
 
+/** Does an `allow` entry for this block open the address `text` (see `opens`)? */
+export function cidrOpens(text, cidr) {
+  const ip = parseIp(text);
+  return ip !== null && opens(ip, cidr);
+}
+
 /** Do two address strings name the same address (a mapped IPv6 address equals the IPv4 one it wraps)? */
 export function sameAddress(a, b) {
   const x = parseIp(a); const y = parseIp(b);
