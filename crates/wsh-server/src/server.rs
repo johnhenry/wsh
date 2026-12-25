@@ -950,6 +950,7 @@ impl WshServer {
                     session_id = %result.session_id,
                     "WebTransport auth OK"
                 );
+                webtransport::logged_in(&conn.connection);
 
                 let (peer_tx, peer_rx) =
                     mpsc::channel::<Envelope>(crate::relay::bridges::PEER_QUEUE_DEPTH);

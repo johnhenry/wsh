@@ -23,6 +23,22 @@ pub struct WebTransportConnection {
 /// Shared endpoint handle used to keep the listener alive.
 pub type WebTransportEndpoint = Arc<Endpoint<endpoint_side::Server>>;
 
+/// What a connection may send that nobody has read yet, on all its streams together, until [`logged_in`]. A login is a few KiB.
+const UNREAD_BEFORE_LOGIN: u32 = 1024 * 1024;
+
+fn before_login() -> wtransport::config::QuicTransportConfig {
+    let mut config = wtransport::config::QuicTransportConfig::default();
+    config.receive_window(wtransport::quinn::VarInt::from_u32(UNREAD_BEFORE_LOGIN));
+    config
+}
+
+/// The login is complete: from here each stream has its own limit only, the default of `quinn`.
+pub fn logged_in(connection: &wtransport::Connection) {
+    connection
+        .quic_connection()
+        .set_receive_window(wtransport::quinn::VarInt::MAX);
+}
+
 /// Start the WebTransport listener.
 pub async fn start_listener(
     bind_addr: SocketAddr,
@@ -34,7 +50,7 @@ pub async fn start_listener(
         .map_err(|e| WshError::Transport(format!("failed to load WebTransport identity: {e}")))?;
     let server_config = ServerConfig::builder()
         .with_bind_address(bind_addr)
-        .with_identity(identity)
+        .with_custom_transport(identity, before_login())
         .build();
     let endpoint = Arc::new(
         Endpoint::server(server_config)
