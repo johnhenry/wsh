@@ -64,7 +64,6 @@ block with a port (`0.0.0.0/0:443`), knowing that a rule naming a range also ope
   and `a.b.example.com`, not `example.com`, `evilexample.com` or `example.com.evil.net`.
 - An address matches a destination that names that address.
 - A CIDR block matches an address inside it. An IPv4 block does not match the IPv4-mapped form of an address.
-  In the JavaScript reader an IPv6 block such as `::/0` does not cover IPv4-mapped addresses (`::ffff:93.184.216.34`) either.
 - A port range includes both ends.
 - A trailing dot on the requested name is ignored by `relay-destination` and `gateway-rule`; `capability` compares it as written.
 - `relay-destination` and `gateway-rule` compare addresses as addresses; `capability` compares their text, so another spelling of

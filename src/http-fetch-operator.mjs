@@ -40,6 +40,7 @@ const LIMITS = Object.freeze({
   maxHeaderBytes: [16 * 1024, 1024 * 1024],
   maxRedirects: [DEFAULT_MAX_REDIRECTS, 20],
   maxConcurrent: [16, 1024],
+  maxConcurrentPerChannel: [undefined, 1024], // half of maxConcurrent, rounded up
   headTimeoutMs: [30_000, 2 ** 31 - 1],
   timeoutMs: [30_000, 2 ** 31 - 1],
 });
@@ -125,8 +126,10 @@ const pairsOf = (raw) => Array.from({ length: raw.length / 2 }, (_, i) => [raw[2
  * @param {number} [options.maxResponseBytes=8388608]
  * @param {number} [options.maxHeaderBytes=16384] each way
  * @param {number} [options.maxRedirects=5]
- * @param {number} [options.maxConcurrent=16] requests at once, over every channel of this operator. A request that is over still counts while a lookup, a
- *   `dial` or a write to the host that it started has not settled (`unsettled`)
+ * @param {number} [options.maxConcurrent=16] requests at once, over every channel of this operator. A request that is over still counts while a lookup or
+ *   a `dial` that it started has not settled (`unsettled`)
+ * @param {number} [options.maxConcurrentPerChannel] the share one channel, so one host, may take of those; default: half, rounded up. Here a request that is over also
+ *   counts while the host has not taken what was written to it
  * @param {number} [options.headTimeoutMs=30000] to the final response head, every hop together
  * @param {number} [options.timeoutMs=30000] the whole of one request
  * @param {string} [options.userAgent='wsh-http-fetch']
@@ -152,19 +155,22 @@ export function createHttpFetchOperator(options = {}) {
   for (const [name, fn] of [['lookup', lookup], ['dial', dial], ['onEvent', onEvent]]) if (fn !== undefined && typeof fn !== 'function') throw new TypeError(`createHttpFetchOperator: ${name} must be a function`);
   const limit = {};
   for (const [name, [fallback, max]] of Object.entries(LIMITS)) {
-    const v = options[name] ?? fallback;
+    const v = options[name] ?? fallback ?? Math.ceil(limit.maxConcurrent / 2);
     if (!Number.isSafeInteger(v) || v < (name === 'maxRedirects' ? 0 : 1) || v > max) throw new TypeError(`createHttpFetchOperator: ${name} must be a whole number up to ${max}`);
     limit[name] = v;
   }
   const allowed = Object.freeze([...methods]);
   /** Requests that hold a place: `over` once answered, `open` lookups and dials not settled, `writes` to `channel` not settled. */
   const places = new Set();
-  /** How many places are held, after giving back what is free: a request that is over, with nothing left of it. What was written to a channel that is closed is no longer waiting. */
-  function held() {
+  /** Give back what is free: a request that is over, with nothing left of it. What was written to a channel that is closed is no longer waiting. */
+  function sweep() {
     for (const p of places) if (p.over && p.open === 0 && (p.writes === 0 || p.channel?.closed === true)) places.delete(p);
-    return places.size;
   }
-  const unsettled = () => { held(); let n = 0; for (const p of places) if (p.over) n++; return n; };
+  const count = (which) => { sweep(); let n = 0; for (const p of places) if (which(p)) n++; return n; };
+  const running = () => count((p) => !p.over);
+  const unsettled = () => count((p) => p.over && p.open > 0);
+  /** Is there no place for one more request of `channel`? What a host has not taken counts against its own share only: it must not lock out the others. */
+  const full = (channel) => running() + unsettled() >= limit.maxConcurrent || count((p) => p.channel === channel) >= limit.maxConcurrentPerChannel;
   /** Count `work` in `place[kind]` until it settles, whoever has stopped waiting for it. */
   function track(place, kind, work) {
     const done = () => { place[kind]--; };
@@ -267,7 +273,7 @@ export function createHttpFetchOperator(options = {}) {
     const place = { over: false, open: 0, writes: 0, channel: ctx.channel };
     const progress = (chunk) => track(place, 'writes', ctx.progress(chunk));
     try {
-      if (held() >= limit.maxConcurrent) throw new Refused('budget-exceeded', { budget: 'fetch-concurrent' });
+      if (full(ctx.channel)) throw new Refused('budget-exceeded', { budget: 'fetch-concurrent' });
       places.add(place);
       const asked = read(params);
       event.method = asked.method;
@@ -315,8 +321,8 @@ export function createHttpFetchOperator(options = {}) {
     /** Answer on an rpc channel opened another way. */
     answer(channel) { channel.onRequest('fetch', answer); },
     /** Requests being answered now. */
-    get running() { return held() - unsettled(); },
-    /** Requests that are over and still hold a place in `maxConcurrent`: something they started has not settled. */
+    get running() { return running(); },
+    /** Requests that are over and still hold a place in `maxConcurrent`: a lookup or a `dial` they started has not settled. */
     get unsettled() { return unsettled(); },
   };
 }

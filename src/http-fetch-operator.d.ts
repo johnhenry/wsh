@@ -44,10 +44,15 @@ export interface HttpFetchOperatorOptions {
   /** Default 5, at most 20. */
   maxRedirects?: number;
   /**
-   * Requests at once, over every channel of this operator. Default 16. A request that is over, cancelled ones too, counts until every lookup, `dial` and write to the host it
-   * started has settled: see `unsettled`.
+   * Requests at once, over every channel of this operator. Default 16. A request that is over, cancelled ones too, counts until every lookup and `dial` it started has
+   * settled: see `unsettled`.
    */
   maxConcurrent?: number;
+  /**
+   * The share of `maxConcurrent` one channel, so one host, may take. Default: half, rounded up. Here a request that is over also counts while the host has not taken what was
+   * written to it.
+   */
+  maxConcurrentPerChannel?: number;
   /** To the final response head, every hop together. Default 30000. */
   headTimeoutMs?: number;
   /** The whole of one request. Default 30000. */
@@ -71,7 +76,7 @@ export interface HttpFetchOperator {
   answer(channel: RpcChannel): void;
   /** Requests being answered now. */
   readonly running: number;
-  /** Requests that are over and still hold a place in `maxConcurrent`, because something they started has not settled. At `maxConcurrent` every request is refused. */
+  /** Requests that are over and still hold a place in `maxConcurrent`, because a lookup or a `dial` they started has not settled. At `maxConcurrent` every request is refused. */
   readonly unsettled: number;
 }
 

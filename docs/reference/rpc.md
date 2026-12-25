@@ -208,12 +208,14 @@ const channel = await operator.serve(client);   // a connected WshClient; channe
 - **Credentials.** A request with `authorization` is refused with `credentials-not-allowed` unless `allowCredentials: true`; then the header goes to the origin the host named, and is dropped
   for good at the first redirect off it. The operator adds no credential, cookie or proxy of its own. Certificates are always checked.
 - **Methods**: `GET` and `HEAD` unless `methods` lists more.
-- **Limits**: `maxRequestBytes` (1 MiB), `maxResponseBytes` (8 MiB), `maxHeaderBytes` (16 KiB each way), `maxRedirects` (5), `maxConcurrent` (16, over all channels), `headTimeoutMs` and `timeoutMs`
+- **Limits**: `maxRequestBytes` (1 MiB), `maxResponseBytes` (8 MiB), `maxHeaderBytes` (16 KiB each way), `maxRedirects` (5), `maxConcurrent` (16, over all channels), `maxConcurrentPerChannel` (8), `headTimeoutMs` and `timeoutMs`
   (30 s each). A destination is read only as fast as the host's channel takes the body.
 - **A place is given back when the work is over, not when the host stops waiting.** The system resolver cannot be interrupted, so a request that was cancelled or ran out of time still counts in
-  `maxConcurrent` until its lookup, its `dial` and what was written to the host have settled; otherwise a host could pile up lookups by asking and cancelling. `operator.unsettled` is how many
+  `maxConcurrent` until its lookup and its `dial` have settled; otherwise a host could pile up lookups by asking and cancelling. `operator.unsettled` is how many
   such requests there are, and every `onEvent` record has the figure. **If it stays at `maxConcurrent`, a resolver or `dial` never answers and every request is refused** with `budget-exceeded`
   (`fetch-concurrent`): fix that, or make a new operator. Lookups of the system resolver share Node's small thread pool (4 threads unless `UV_THREADPOOL_SIZE` says more) with the rest of the
   process, so slow ones can still delay its other lookups and file work: lower `maxConcurrent`, or give a `lookup` that does not use the pool (`dns.resolve4`) or has a time limit.
+- **One host cannot take every place.** `maxConcurrentPerChannel` (half of `maxConcurrent`, rounded up) is the most one channel may have. There, a request that is over also counts while the host has not
+  taken what was written to it: a host that stops reading uses up its own share, and nobody else's.
 - **What you can log.** `onEvent` gets one record for each request: method, host, port, status, bytes, redirects, `unsettled`, and why it was refused or ended. Never a path, a query, a header or a body.
 - **Not there**: a command (`bin`), an operator in the Rust `wsh`, HTTP/2, a proxy, a switch for private addresses.

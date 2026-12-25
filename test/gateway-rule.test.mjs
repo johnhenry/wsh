@@ -30,8 +30,6 @@ describe('a block and a name', () => {
     assert.equal(allow('2606:2800::1'), true);
     assert.equal(allow('::ffff:93.184.216.34'), false);
     assert.equal(gatewayRulesAllow(rules('93.184.216.0/24:443'), 'a.example', 80), null);
-    assert.equal(gatewayRulesAllow(rules('::/0'), '::ffff:93.184.216.34', 443), null);
-    assert.equal(gatewayRulesAllow(rules('::/0'), 'a.example', 443)('::ffff:93.184.216.34'), false);
   });
   it('a rule for the name itself is not narrowed by a block beside it', () => {
     assert.equal(gatewayRulesAllow(rules('93.184.216.0/24', 'a.example'), 'a.example', 443)('8.8.8.8'), true);

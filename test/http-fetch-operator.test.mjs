@@ -312,7 +312,7 @@ describe('budgets', () => {
   it('requests at once, over every channel; the place is given back', async () => {
     const waiting = [];
     const s = await server((_q, r) => waiting.push(r));
-    const { web } = await setup({ maxConcurrent: 2 }, { [`${A}:80`]: s.port });
+    const { web } = await setup({ maxConcurrent: 2, maxConcurrentPerChannel: 2 }, { [`${A}:80`]: s.port });
     const two = [web.fetch('http://a.example/'), web.fetch('http://a.example/')];
     await eventually(() => waiting.length === 2, 'two requests');
     await assert.rejects(web.fetch('http://a.example/'), code('budget-exceeded', { budget: 'fetch-concurrent' }));
@@ -327,7 +327,7 @@ describe('budgets', () => {
   for (const work of ['lookup', 'dial']) {
     it(`a ${work} that never settles keeps its place after the request is cancelled or out of time, and the owner is told`, async () => {
       const stuck = [];
-      const { web, operator, events } = await setup({ maxConcurrent: 3, headTimeoutMs: 40, [work]: () => new Promise((_r, reject) => { stuck.push(reject); }) });
+      const { web, operator, events } = await setup({ maxConcurrent: 3, maxConcurrentPerChannel: 3, headTimeoutMs: 40, [work]: () => new Promise((_r, reject) => { stuck.push(reject); }) });
       const outcomes = [];
       for (let i = 0; i < 40; i++) {
         const ac = new AbortController();
@@ -351,30 +351,48 @@ describe('budgets', () => {
     });
   }
 
-  it('what was written for a cancelled request and not taken yet keeps its place, until it is taken or the channel is gone', async () => {
+  it('a host that does not take what was written to it uses up its own share, not the places of another host', async () => {
     const s = await server(text('body'));
-    let fn; const taken = []; const channel = { closed: false, onRequest: (_n, h) => { fn = h; } };
-    const operator = createHttpFetchOperator({ allow: ['a.example'], maxConcurrent: 2, lookup: async () => [A], dial: async () => net.connect(s.port, '127.0.0.1') });
-    operator.answer(channel);
-    const ask = async (over = {}) => {
-      const ac = new AbortController();
-      const ctx = { signal: ac.signal, channel, progress: () => new Promise((r) => taken.push(r)), ...over };
-      const before = taken.length;
-      const r = fn({ url: 'http://a.example/', method: 'GET', headers: [], redirect: 'follow' }, ctx).catch((e) => e);
-      await Promise.race([r, eventually(() => taken.length > before, 'the head')]);
-      ac.abort();
-      return r;
+    const stuck = [];
+    const operator = createHttpFetchOperator({ allow: ['*.example'], maxConcurrent: 4, timeoutMs: 100, lookup: (n) => (n === 'slow.example' ? new Promise((r) => stuck.push(r)) : Promise.resolve([A])), dial: async () => net.connect(s.port, '127.0.0.1') });
+    const host = () => {
+      let fn; const h = { channel: { closed: false, onRequest: (_n, f) => { fn = f; } }, taken: [], reads: true };
+      operator.answer(h.channel);
+      h.ask = (url = 'http://a.example/') => fn({ url, method: 'GET', headers: [], redirect: 'follow' }, { signal: new AbortController().signal, channel: h.channel, progress: () => (h.reads ? Promise.resolve() : new Promise((r) => h.taken.push(r))) }).catch((e) => e.data.budget ?? e.data.reason);
+      return h;
     };
-    await ask(); await ask();
-    assert.equal(operator.unsettled, 2);
-    assert.equal((await ask()).data.budget, 'fetch-concurrent');
-    for (const r of taken.splice(0)) r();
-    await eventually(() => operator.unsettled === 0, 'the places');
-    await ask();
-    assert.equal(operator.unsettled, 1);
-    channel.closed = true;
-    await ask({ channel: { closed: false } });
-    assert.equal(operator.unsettled, 1, 'the closed channel holds nothing');
+    const bad = host(); const good = host();
+    bad.reads = false;
+    assert.deepEqual(await Promise.all([bad.ask(), bad.ask(), bad.ask()]), ['time-budget', 'time-budget', 'fetch-concurrent']);
+    assert.equal(await bad.ask(), 'fetch-concurrent', 'its share is used until it reads');
+    assert.deepEqual([operator.running, operator.unsettled], [0, 0]);
+    assert.deepEqual(await Promise.all([good.ask(), good.ask(), good.ask()]), [{ bytes: 4 }, { bytes: 4 }, 'fetch-concurrent']);
+    for (const r of bad.taken.splice(0)) r();
+    bad.reads = true;
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(await bad.ask(), { bytes: 4 });
+    // lookups that never settle: the same share, and it stays when the channel closes
+    assert.deepEqual(await Promise.all([1, 2, 3].map(() => bad.ask('http://slow.example/'))), ['connect-failed', 'connect-failed', 'fetch-concurrent']);
+    bad.channel.closed = true;
+    assert.deepEqual([operator.unsettled, await good.ask()], [2, { bytes: 4 }]);
+    for (const r of stuck) r([]);
+  });
+
+  it('a real host that stops reading does not lock out another one', async () => {
+    const big = await server((_q, r) => { r.writeHead(200); const more = () => { while (!r.destroyed && r.write(Buffer.alloc(65536))); }; r.on('drain', more); more(); });
+    const s = await server(text('ok'));
+    const { web, operator } = await setup({ timeoutMs: 400 }, { [`${A}:80`]: s.port, [`${B}:80`]: big.port });
+    let ch;
+    const p = await createMemoryPair({ host: { rpc: { [HTTP_FETCH_PROTOCOL]: (c) => { ch = c; } }, hostKey: true, dataStreams: false, sealSession: 'offer' }, credentials: { sealSession: true } });
+    closers.push(() => p.close());
+    await operator.serve(p.client);
+    await eventually(() => ch, 'the channel');
+    for (let i = 0; i < 16; i++) ch.request('fetch', { url: 'http://b.example/', method: 'GET', headers: [], redirect: 'follow' }).catch(() => {});
+    ch.hold();
+    await eventually(() => operator.running === 8, 'its share');
+    assert.equal(await (await web.fetch('http://a.example/')).text(), 'ok');
+    await eventually(() => operator.running === 0, 'the time');
+    assert.equal(await (await web.fetch('http://a.example/')).text(), 'ok');
   });
 
   it('header blocks and request bodies', async () => {
@@ -486,7 +504,7 @@ describe('https', () => {
 });
 
 it('options that are wrong are refused at once', () => {
-  for (const o of [null, { allow: 'a.example' }, { allow: ['a.example:x'] }, { allow: [''] }, { allow: ['*:443'] }, { allow: ['[ ::1 ]:443'] }, { allow: ['\ufeffa.example'] }, { methods: ['TRACE'] }, { methods: 'GET' }, { allowCredentials: 1 }, { maxResponseBytes: 0 }, { maxRedirects: -1 }, { maxRedirects: 21 }, { timeoutMs: Infinity }, { userAgent: 'a\r\nb' }, { lookup: 1 }, { dial: 1 }, { onEvent: 1 }]) {
+  for (const o of [null, { allow: 'a.example' }, { allow: ['a.example:x'] }, { allow: [''] }, { allow: ['*:443'] }, { allow: ['[ ::1 ]:443'] }, { allow: ['\ufeffa.example'] }, { methods: ['TRACE'] }, { methods: 'GET' }, { allowCredentials: 1 }, { maxResponseBytes: 0 }, { maxRedirects: -1 }, { maxRedirects: 21 }, { maxConcurrentPerChannel: 0 }, { timeoutMs: Infinity }, { userAgent: 'a\r\nb' }, { lookup: 1 }, { dial: 1 }, { onEvent: 1 }]) {
     assert.throws(() => createHttpFetchOperator(o), TypeError, inspect(o));
   }
 });
