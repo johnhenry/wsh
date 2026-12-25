@@ -16,7 +16,7 @@ import { buildBackends } from './backends.mjs';
 import { SessionRegistry } from './sessions.mjs';
 import { RelayHub } from './relay.mjs';
 import { startWebTransport } from './webtransport.mjs';
-import { createConnectionFactory, STREAM_ANNOUNCE, DEFAULT_SEAL_TIMEOUT_MS, assertSealTimeoutMs, DEFAULT_LOGIN_TIMEOUT_MS, assertLoginTimeoutMs } from './connection.mjs';
+import { createConnectionFactory, STREAM_ANNOUNCE, DEFAULT_SEAL_TIMEOUT_MS, assertSealTimeoutMs, DEFAULT_LOGIN_TIMEOUT_MS, assertLoginTimeoutMs, MAX_LOGIN_BYTES } from './connection.mjs';
 import { validateOnShare } from '../shares.mjs';
 import { validateOnRefused } from '../refusal.mjs';
 import { normalizeGateway, createGatewaySession } from './gateway.mjs';
@@ -231,6 +231,15 @@ export function createWshServer({
           conn.receive(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength));
         });
         ws.on('close', () => conn.close());
+        // `ws` keeps a message until all of it is here (up to 100 MiB): before the login, count what comes in as it comes in.
+        const sock = req.socket;
+        let early = 0;
+        const count = (d) => {
+          if (conn.loggedIn) { sock.off('data', count); return; }
+          early += d.length;
+          if (early > 2 * MAX_LOGIN_BYTES) { sock.off('data', count); ws.terminate(); }
+        };
+        sock.on('data', count);
         limitPongs(ws, () => ws.terminate());
         ws.on('error', () => {});
       });

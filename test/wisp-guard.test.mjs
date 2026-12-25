@@ -119,6 +119,19 @@ describe('guard: the order of the checks (spec/wisp-core.md 6.1)', () => {
     lease.release();
   });
 
+  it('questions to authorizeDestination that wait for an answer are bounded by streamsPerConnection, closed streams\' too', async () => {
+    const waiting = [];
+    const { conn } = setup(doc({ caps: { streamsPerConnection: 3 } }), { options: { authorizeDestination: () => new Promise((r) => waiting.push(r)) } });
+    const open = () => conn.openStream({ type: 'tcp', host: 'public.test', port: 443 }).then(() => 'open', (e) => e.reason);
+    const first = [open(), open(), open()];
+    assert.deepEqual([await Promise.race([open(), tick()]), await Promise.race([open(), tick()]), waiting.length], ['cap-per-connection', 'cap-per-connection', 3]);
+    waiting.splice(0).forEach((r) => r(false));
+    assert.deepEqual(await Promise.all(first), ['not-authorized', 'not-authorized', 'not-authorized']);
+    const next = open(); // answered: there is room again
+    waiting[0](false);
+    assert.equal(await next, 'not-authorized');
+  });
+
   it('an embedder\'s rule that throws or says no without a reason refuses as not-authorized', async () => {
     for (const authorizeDestination of [() => { throw new Error('boom'); }, () => false, async () => ({})]) {
       const { conn } = setup(doc(), { options: { authorizeDestination } });

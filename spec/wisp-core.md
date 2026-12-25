@@ -225,7 +225,7 @@ or the limit with the frames is reached; where it cannot (a data channel), CONTI
 
 A reply (the CLOSE of a refused CONNECT, a CONTINUE) goes out whether the client reads or not. The session counts those that are still in the
 transport's `bufferedAmount`, and ends the connection with 1008 `replies-not-read` past 16384 of them. `websocketTransport` does the same for the pongs that `ws`
-sends by itself. A transport keeps messages that arrive before the session listens up to 1 MiB (each its bytes and 512 more), then closes.
+sends by itself (counted by position in what the socket was given: over TLS the socket always has something left to send). A transport keeps messages that arrive before the session listens up to 1 MiB (each its bytes and 512 more), then closes.
 
 ### Name resolution in guests
 
@@ -269,6 +269,7 @@ Each step refuses before the next runs, so a refused request costs no lookup and
 | 4 | the host is not a DNS name, a canonical IPv4 address or an IPv6 address (legacy spellings refused, #360) | `invalid-host` | `0x41` |
 | 5 | `destinations` is set and no entry matches | `destination-refused` | `0x48` |
 | 6 | the embedder's `authorizeDestination` says no | its reason (egress: `no-grant`) | `0x48` |
+| 6 | as many of the connection's questions to it wait for an answer as it may have streams | `cap-per-connection` | `0x49` |
 | 7 | `streamsPerConnection`, `perClient` or `total` reached | `cap-per-connection` / `cap-per-client` / `cap-total` | `0x49` |
 | 8 | resolve once; refuse if **any** answer is not public (`refuseMixed`, as egress does), or there is none | `address-refused` (with the classes) / `name-not-found` | `0x48` / `0x42` |
 | 9 | `perHost` reached for the address to be dialled | `cap-per-host` | `0x49` |

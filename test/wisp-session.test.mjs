@@ -482,10 +482,10 @@ describe('transports', () => {
   it('a WebSocket whose client sends pings and reads no pong is ended; one that reads is not', () => {
     for (const reads of [false, true]) {
       const on = {}; let closed = null;
-      const ws = { bufferedAmount: 0, readyState: 1, on(t, f) { (on[t] ??= []).push(f); }, send() {}, close(code, reason) { closed ??= [code, reason]; }, terminate() {} };
+      const ws = { bufferedAmount: 0, readyState: 1, _socket: { bytesWritten: 0, writableLength: 0 }, on(t, f) { (on[t] ??= []).push(f); }, send() {}, close(code, reason) { closed ??= [code, reason]; }, terminate() {} };
       websocketTransport(ws, { client: { kind: 'key', fingerprint: KEY } });
-      let n = 0;
-      for (; n < 40_000 && !closed; n++) { if (!reads) ws.bufferedAmount += 2; for (const f of on.ping ?? []) f(); }
+      let n = 0; // the last pong is always still on its way, as over TLS
+      for (; n < 40_000 && !closed; n++) { ws._socket.bytesWritten += 2; ws._socket.writableLength = reads ? 2 : ws._socket.writableLength + 2; for (const f of on.ping ?? []) f(); }
       if (reads) assert.deepEqual([n, closed], [40_000, null]);
       else { assert.deepEqual(closed, [1008, 'replies-not-read']); assert.ok(n < 17_000, String(n)); }
     }
@@ -493,7 +493,7 @@ describe('transports', () => {
 
   it('what arrives before a session listens is bounded: past it the carrier is closed', () => {
     const on = {}; let closed = null;
-    const ws = { bufferedAmount: 0, readyState: 1, on(t, f) { (on[t] ??= []).push(f); }, send() {}, close(code, reason) { closed ??= [code, reason]; }, terminate() {} };
+    const ws = { bufferedAmount: 0, readyState: 1, _socket: { bytesWritten: 0, writableLength: 0 }, on(t, f) { (on[t] ??= []).push(f); }, send() {}, close(code, reason) { closed ??= [code, reason]; }, terminate() {} };
     websocketTransport(ws, { client: { kind: 'key', fingerprint: KEY } });
     let n = 0;
     for (; n < 40_000 && !closed; n++) for (const f of on.message) f(Buffer.alloc(1), true);

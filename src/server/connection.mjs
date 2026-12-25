@@ -121,6 +121,14 @@ export function assertLoginTimeoutMs(v, where) {
   if (typeof v !== 'number' || !Number.isFinite(v) || v < 0) throw new TypeError(`${where}: loginTimeoutMs must be a non-negative number of milliseconds (0 = no deadline)`);
 }
 
+/**
+ * What a peer may send before it has logged in, all told: a login is a few messages and a few kB, and whoever sends more is not logging in.
+ * It bounds what waits for the login in both directions (each of the few messages gets at most a short answer).
+ */
+export const MAX_LOGIN_BYTES = 256 * 1024;
+/** Control messages and streams a peer may send and open before it has logged in. */
+const MAX_LOGIN_ITEMS = 256;
+
 const MAX_PENDING_WRITES = 8;
 const MAX_RENAME_PATH_BYTES = 4096;
 const WRITE_IDLE_MS = 30_000;
@@ -355,6 +363,24 @@ export function createConnectionFactory(cfg) {
     let loginTimer = null;
     /** Set when the login deadline has passed: nothing the peer sends after that is handled, and a login still in flight does not complete. */
     let loginExpired = false;
+    /** Set when the login was refused: the peer is being told, and nothing more of it is handled. */
+    let loginRefused = false;
+    let loginBytes = 0;
+    let loginItems = 0;
+
+    /**
+     * Whether `bytes` more bytes and `items` more messages or streams of the peer are taken in: always after login; before it, up to the
+     * limits, past which the connection is closed at once (a peer that floods is not told why: it may not be reading).
+     */
+    function admit(bytes, items = 0) {
+      if (state.closed) return false;
+      if (state.authed) return true;
+      loginBytes += bytes; loginItems += items;
+      if (loginBytes <= MAX_LOGIN_BYTES && loginItems <= MAX_LOGIN_ITEMS) return true;
+      reportRefused('bad-request', 'too much was sent before the login');
+      shutdown('too much was sent before the login');
+      return false;
+    }
 
     // A sealed session (#155): after login, a signed KeyExchange for this connection's session id seals everything
     // that follows (control messages, gateway and endpoint data included) as EncryptedFrames on channel 0.
@@ -506,7 +532,7 @@ export function createConnectionFactory(cfg) {
         const { messages: msgs, errors, fatal } = decoder.feedAll(d);
         for (const e of errors) log(`frame decode error: ${e.message}`);
         if (fatal) log(`frame decode error: ${fatal.message}`);
-        for (const m of msgs) chain = chain.then(() => handle(m)).catch((e) => log(`handler error: ${e.message}`));
+        for (const m of msgs) if (admit(0, 1)) chain = chain.then(() => handle(m)).catch((e) => log(`handler error: ${e.message}`));
       };
       s.onEnd = () => shutdownAfterQueue('control stream FIN');
       s.onReset = () => shutdownAfterQueue('control stream reset');
@@ -516,6 +542,7 @@ export function createConnectionFactory(cfg) {
     }
 
     function bindDataStream(s) {
+      if (!admit(0, 1)) return;
       const channelId = pendingStreams.shift();
       const ch = channelId !== undefined ? channels.get(channelId) : undefined;
       if (!ch?.bind) { s.close().catch(() => {}); return; }
@@ -525,7 +552,7 @@ export function createConnectionFactory(cfg) {
     // ── Auth ──────────────────────────────────────────────────────────
 
     async function handle(m) {
-      if (state.closed || loginExpired) return;
+      if (state.closed || loginExpired || loginRefused) return;
       if (!state.authed) return handleAuth(m);
       if (sealOn) {
         const inner = await sealedInput(m);
@@ -670,6 +697,7 @@ export function createConnectionFactory(cfg) {
     }
 
     async function refuse(reason, code = 'bad-request', who) {
+      loginRefused = true;
       log(`AUTH_FAIL: ${reason}`);
       reportRefused(code, reason, who);
       await boundedFinal(send(authFail({ reason })));
@@ -678,6 +706,7 @@ export function createConnectionFactory(cfg) {
 
     async function handleAuth(m) {
       if (m.type === MSG.HELLO) {
+        if (state.method !== undefined) return refuse('a second Hello');
         const user = String(m.username ?? '');
         if (!usernameAllowed(cfg.usernamePattern, user)) return refuse(`bad username ${JSON.stringify(user)}`);
         const method = m.auth_method || 'pubkey';
@@ -1615,14 +1644,18 @@ export function createConnectionFactory(cfg) {
       receive(bytes) {
         if (state.closed) return;
         if (waitForPeer && bytes?.length) armLoginDeadline(); // the far side is there: the first byte starts its login clock (#253)
+        if (!admit(bytes?.length ?? 0)) return;
         qmux?.receiveBytes(bytes);
       },
       /** The far side of a `waitForPeer` connection is there (a relay said its partner arrived): start the login clock, once. Nothing otherwise. */
       startLoginClock() { if (waitForPeer) armLoginDeadline(); },
       /** A transport datagram (WebTransport) arrived: only the gateway's UDP flows use them. */
       receiveDatagram(bytes) { if (!state.closed && state.authed) gateway?.handleDatagram?.(bytes); },
-      receiveMessage(msg) { if (!state.closed && waitForPeer) armLoginDeadline(); if (!state.closed) chain = chain.then(() => handle(msg)).catch((e) => log(`handler error: ${e.message}`)); },
+      receiveMessage(msg) { if (!state.closed && waitForPeer) armLoginDeadline(); if (admit(0, 1)) chain = chain.then(() => handle(msg)).catch((e) => log(`handler error: ${e.message}`)); },
       bindStream: bindDataStream,
+      /** For a transport that decodes messages itself (`receiveMessage`): count bytes it is about to take in. False: the connection is closed. */
+      admit: (bytes) => admit(bytes),
+      get loggedIn() { return state.authed; },
       close() { shutdownAfterQueue('transport closed'); },
       /**
        * #349: the EMBEDDER ends this connection on purpose. A logged-in client that stated `shutdown-reason` is told why (a `Shutdown` with `reason`, best

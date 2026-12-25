@@ -14,6 +14,15 @@
 - Rust: `wsh_core::wisp_frames`, the frames of Wisp v1 and v2, read and written with no dependency (#368). No command uses it yet: there is still no
   `wsh wisp`. `spec/wisp-frames.vectors.json` holds for it and for `@johnhenry/wsh/wisp`.
 
+### Upgrading
+
+- **Rust: `::/0` and other IPv6 blocks no longer cover IPv4-mapped addresses.** In Rust and Node they no longer cover a private IPv4 address behind NAT64 or 6to4 either. Add the IPv4 block, or a block
+  inside the prefix of the translator.
+- Rust: `10.0.0.0/8` and `127.0.0.1` in a rule also match the `::ffff:` spelling of those addresses.
+- Node: an entry such as `::ffff:10.0.0.0/8` did nothing before, in `deny` too, and now throws at start. `wsh-server` logs such a block and ignores it: look at its log after the upgrade.
+- A client that does not read what it is sent is disconnected, and an `rpc` request can be answered with `-32002` while earlier answers have not been read.
+- Plan about 9 MiB of memory for a Wisp connection.
+
 ### Changed
 
 - Rust gateway rules (`wsh --relay-gateway-allow`, `--dynamic-allow`, `[gateway] allowed_destinations`) compare an IPv4-mapped address as the IPv4 address it
@@ -26,8 +35,8 @@
   `::ffff:10.0.0.0/104`). In Node it matched nothing; in Rust it was the IPv6 block around that notation (`::/8`), so `::1` was in it. **An `allow`, `deny`, `allowPrivate`
   or `http-fetch` operator list with one now throws at start, `--relay-gateway-allow` and `--dynamic-allow` refuse it, and `wsh-server` logs and ignores it. Correct the
   rule.** `parseCidr` gives null for it.
-- Wisp core (`createWispServer`, `createWispRelay`, `wsh-wisp`): what one client can make a relay hold is bounded in every direction. Clients that follow the protocol and read
-  what they are sent are served as before.
+- Wisp core (`createWispServer`, `createWispRelay`, `wsh-wisp`): more of what one client can make a relay hold has a limit. Clients that follow the protocol and read
+  what they are sent are served as before. Plan about 9 MiB for a connection whose destinations do not read (twice that where the carrier can pause).
   - DATA that waits for a destination: beside `maxQueuedBytes` for the data (8 MiB, as before), each waiting frame costs 512 bytes, and data and frames together may be
     `maxQueuedBytes` + 512 x `bufferFrames` (or 2048 frames if that is more): 9 MiB by default. Past it a carrier that can pause is paused, and ended at twice that (at least 3 MiB
     more); one that cannot is ended (`max-queued-bytes`). Every setting 0.69.0 accepted is accepted. **A client can use its whole grant if `maxQueuedBytes` is at least `bufferFrames` x its
@@ -36,9 +45,13 @@
     instead. A relay that is killed, or a connection that is cut, drops it at once.
   - Replies: a client that lets 16384 of them wait (CLOSE for refused CONNECTs, CONTINUE, pongs) is ended with 1008 `replies-not-read`. Messages that come before the
     session listens may be 1 MiB; past it the carrier is closed.
+  - CONNECTs that wait for an answer of your `authorizeDestination` may be as many as `streamsPerConnection`; a further one is refused (`cap-per-connection`).
 - `rpc` channels: a peer that sends requests and reads no answers has its channel closed (`replies-not-read`) once 16384 answers and refusals wait, and while more than
   `maxInflight` x `maxMessageBytes` bytes of answers wait (64 MiB by default) a further request is refused with `-32002`. In Rust, where answers were bounded already, the channel is closed once that much
-  input waits for a stream whose answers are not read. `createWshServer().listen()` and the pipe relay cut a WebSocket that sends 16384 pings and reads no pong.
+  input waits for a stream whose answers are not read. `createWshServer().listen()` and the pipe relay cut a WebSocket once 16384 pongs wait for it.
+- A Node or page host (`createWshServer`, `createMemoryHost`) takes in at most 256 kB and 256 messages or streams before the login is complete, and refuses a second `Hello`, as `wsh-server`
+  does; past that the connection is closed (`bad-request` for `onRefused`). A login is a few messages and a few kB. The login deadline (`loginTimeoutMs`) is as before.
+  What a peer that has logged in can make a host hold is described in `docs/reference/server.md`.
 - Rust: `wsh-core` no longer depends on `ssh-key`, which nothing used. That removes 23 crates from the lockfile, `rsa` among them.
 - The JavaScript readers of `host:port` patterns, capabilities (`gateway:tcp:HOST:PORT`) and the relay policy's `destinations` and
   `registryProxy.allow`, share one parser and one matcher (#358). What each accepts and matches is unchanged. `spec/hostport.vectors.json`

@@ -22,8 +22,12 @@ export class WaitingReplies {
    * this at most a little too high.
    */
   waiting(bufferedAmount) {
-    this.#ends.push(this.#sent);
-    const out = this.#sent - bufferedAmount;
+    return this.waitingAt(this.#sent, this.#sent - bufferedAmount);
+  }
+
+  /** The same for a carrier that counts for itself: a reply ends at `end` of all it was given, and it has handed on `out` of that. */
+  waitingAt(end, out) {
+    this.#ends.push(end);
     while (this.#from < this.#ends.length && this.#ends[this.#from] <= out) this.#from++;
     if (this.#from > 1024 && this.#from * 2 > this.#ends.length) { this.#ends = this.#ends.slice(this.#from); this.#from = 0; }
     return this.#ends.length - this.#from;
@@ -32,14 +36,17 @@ export class WaitingReplies {
 
 /**
  * The `ws` library answers every ping by itself. End a WebSocket whose client sends pings and reads no pong: `cut` is called once
- * more than `MAX_WAITING_REPLIES` pings came since the socket had last sent everything.
+ * more than `MAX_WAITING_REPLIES` pongs wait. A pong waits until the socket has handed on the bytes up to its end; that the socket
+ * once has nothing to send is no measure (over TLS, and on a busy connection, that need never happen).
  * @param {import('ws').WebSocket} ws
  * @param {() => void} cut
  */
 export function limitPongs(ws, cut) {
-  let pings = 0;
+  const pongs = new WaitingReplies();
+  let done = false;
   ws.on('ping', () => {
-    pings = (ws.bufferedAmount ?? 0) === 0 ? 0 : pings + 1;
-    if (pings > MAX_WAITING_REPLIES) { pings = 0; cut(); }
+    const sock = ws._socket; // `ws` has written the pong; it has no public name for its socket
+    if (done || typeof sock?.bytesWritten !== 'number') return;
+    if (pongs.waitingAt(sock.bytesWritten, sock.bytesWritten - sock.writableLength) > MAX_WAITING_REPLIES) { done = true; cut(); }
   });
 }

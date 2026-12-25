@@ -98,7 +98,7 @@ export interface RelayGuardOptions {
   dialHost?: HostDialer;
   /** The same for a datagram socket, instead of `dialUdp`. */
   dialHostUdp?: HostDialer;
-  /** An embedder's own rule; it can only narrow. */
+  /** An embedder's own rule; it can only narrow. At most `streamsPerConnection` calls of a connection wait for an answer; a further stream is refused (`cap-per-connection`). */
   authorizeDestination?: (d: StreamRequest) => boolean | StreamVeto | Promise<boolean | StreamVeto>;
   /**
    * An embedder's own count of one more stream (a cap over several guards, a budget), asked after the guard's caps and before the

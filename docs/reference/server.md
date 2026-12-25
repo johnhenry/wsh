@@ -66,6 +66,16 @@ ends every authenticated connection `n` ms after login and advertises it
 limit and sends `ttl: 0`. Before 0.36 it sent an unenforced 3600. The Rust
 `wsh-server` still sends its `session_ttl` setting unenforced.
 
+**What a peer can make the host hold.** Before the login is complete a connection may send 256 kB and 256 messages or streams, all told, and one `Hello`; past that it is closed
+(`bad-request` for `onRefused`). A login is a few messages and a few kB. This holds for `listen()`, `accept()` and WebTransport. The host has no limit on the number of connections: put one in front of a
+host that strangers can reach. After the login these have no limit of their own, so give an account only to those you trust with the memory of the process, and give the process a memory limit:
+
+- output for a client that granted a large flow-control window and does not read (`ws` holds it);
+- messages that wait behind one that is still being handled, for example while the client withholds the credit an answer needs;
+- one WebSocket message, up to the 100 MiB `ws` allows.
+
+An `rpc` channel does have limits ([rpc.md](rpc.md)).
+
 **Login deadline (`loginTimeoutMs`, #248).** A connection that is accepted and never completes its login (Hello and Auth) -- one that
 says nothing, or stops half way -- used to hold its connection (and, on a relay, its pipe) for as long as it liked. Every JS host
 (`createWshServer`, `createMemoryHost`, `createConnectionFactory`; a page host and a duplex host are memory hosts and take the default) now ends it
