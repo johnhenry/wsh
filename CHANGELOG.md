@@ -22,6 +22,10 @@
   has cases for two points it did not record: a suffix made of digits (`*.0.0.1`), which only a capability matches against an address, and an
   address in brackets with a trailing dot, which nothing matches.
 
+### Fixed
+
+- Rust: `wsh` and `wsh-client` over `ws://` hung for good when the host went away while a large input waited for room (#411). The write now fails, and `wsh` ends with 255.
+
 ## 0.69.0 / Rust `rust-v0.34.0` (2026-12-24)
 
 ### Added
