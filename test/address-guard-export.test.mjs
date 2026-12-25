@@ -547,4 +547,13 @@ describe('spec/address-rules.vectors.json: what an address or a block in `allow`
       for (const { rule, address, permitted } of vectors) assert.equal(checkAddress(address, { allow: [rule] }).permitted, permitted, `${rule} ${address}`);
     });
   }
+  it('an IPv4-mapped address with a prefix below /96 is refused as a rule, by name, in `allow` and in `deny`', () => {
+    assert.ok(RULES.refused.length > 5);
+    for (const rule of RULES.refused) {
+      for (const list of ['allow', 'deny']) assert.throws(() => checkAddress('93.184.216.34', { [list]: [rule] }), { name: 'TypeError', message: /IPv4-mapped.*below \/96/ }, `${list} ${rule}`);
+    }
+    // Only the text is a mistake: the same length on an address that is not mapped is an IPv6 block.
+    assert.doesNotThrow(() => checkAddress('93.184.216.34', { allow: ['::/8', '::fffe:0:0/95', '::ffff:10.0.0.0/104'], deny: ['::ffff:0:0/96'] }));
+    assert.throws(() => checkAddress('::1', { deny: ['::ffff:10.0.0.0/8'] }), { message: /"10\.0\.0\.0\/8" or "::ffff:10\.0\.0\.0\/104"/ });
+  });
 });

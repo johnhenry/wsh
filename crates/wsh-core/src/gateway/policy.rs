@@ -29,7 +29,9 @@
 //! name rules never do. An IPv4-mapped address is the IPv4 address it carries, in a rule and
 //! in a request: `::/0` does not match `::ffff:10.0.0.1`, and `10.0.0.0/8` and
 //! `::ffff:0:0/96` do. A NAT64 or 6to4 address that carries an IPv4 address which is not public
-//! needs a rule inside `64:ff9b::/96` or `2002::/16`; a wider block does not open it. There is no `allowPrivate`-style switch here: private space needs
+//! needs a rule inside `64:ff9b::/96` or `2002::/16`, and a local-use NAT64 address one inside
+//! `64:ff9b:1::/48`; a wider block does not open it. An IPv4-mapped address with a prefix below /96
+//! (`::ffff:10.0.0.0/8`) is no rule. There is no `allowPrivate`-style switch here: private space needs
 //! a rule that names it.
 //!
 //! # Rules
@@ -194,9 +196,13 @@ impl Rule {
             if prefix > max {
                 return Err(format!("prefix /{prefix} is longer than {max} bits"));
             }
-            // A block inside ::ffff:0:0/96 is the IPv4 block it stands for.
+            // A block inside ::ffff:0:0/96 is the IPv4 block it stands for. The same notation with a
+            // shorter prefix is the IPv6 block around it, which holds no IPv4 address: a mistake.
             let (network, prefix) = match network.to_canonical() {
-                v4 @ IpAddr::V4(_) if network.is_ipv6() && prefix >= 96 => (v4, prefix - 96),
+                v4 @ IpAddr::V4(_) if network.is_ipv6() => match prefix.checked_sub(96) {
+                    Some(prefix) => (v4, prefix),
+                    None => return Err(mapped_block_mistake(v4, prefix)),
+                },
                 _ => (network, prefix),
             };
             return Ok(Rule::Cidr {
@@ -239,6 +245,19 @@ impl Rule {
             port,
         })
     }
+}
+
+/// Why an IPv4-mapped address with a prefix below /96 is no rule, and what may have been meant.
+fn mapped_block_mistake(v4: IpAddr, prefix: u8) -> String {
+    let mut why =
+        "an IPv4-mapped address with a prefix below /96 names no IPv4 address".to_string();
+    if prefix <= 32 {
+        why += &format!(
+            " (write {v4}/{prefix} or ::ffff:{v4}/{})",
+            u16::from(prefix) + 96
+        );
+    }
+    why
 }
 
 /// `443`, or a range `8000-8100` (1 to 65535, the first below the second, no leading zero).
@@ -312,8 +331,8 @@ fn parse_ip(text: &str) -> Option<IpAddr> {
 }
 
 /// Does a rule for this block name `ip` (canonical, see [`parse_ip`])? Whatever is in the block, with
-/// one exception: a NAT64 or 6to4 address that carries an IPv4 address which is not public is named
-/// only by a block inside that translation prefix. A wider one (`::/0`, `2000::/3`) names IPv6
+/// one exception: a NAT64 or 6to4 address that carries an IPv4 address which is not public, and any
+/// local-use NAT64 one, is named only by a block inside that translation prefix. A wider one (`::/0`, `2000::/3`) names IPv6
 /// addresses; it says nothing of the IPv4 network behind a translator.
 fn block_names(ip: IpAddr, network: IpAddr, prefix: u8) -> bool {
     in_cidr(ip, network, prefix)
@@ -921,6 +940,13 @@ mod tests {
         }
         assert!(count > 40, "{count} cases");
         assert!(failed.is_empty(), "{failed:#?}");
+        for rule in v["refused"].as_array().unwrap() {
+            let rule = rule.as_str().unwrap();
+            let why = parse_rule_check(rule).expect_err(rule);
+            assert!(why.contains("IPv4-mapped") && why.contains("below /96"), "{rule}: {why}");
+        }
+        let why = parse_rule_check("[::ffff:10.0.0.0]/8:443").unwrap_err();
+        assert!(why.contains("10.0.0.0/8 or ::ffff:10.0.0.0/104"), "{why}");
     }
 
     #[test]

@@ -159,12 +159,16 @@ fn embedded_v4(b: &[u8; 16]) -> Option<[u8; 4]> {
 }
 
 /// The length of the prefix that makes `ip` a translated IPv4 address: 96 for NAT64
-/// (`64:ff9b::/96`), 16 for 6to4 (`2002::/16`), `None` for any other (an IPv4-mapped address too).
+/// (`64:ff9b::/96`), 48 for local-use NAT64 (`64:ff9b:1::/48`), 16 for 6to4 (`2002::/16`),
+/// `None` for any other (an IPv4-mapped address too).
 pub(super) fn translation_prefix(ip: IpAddr) -> Option<u8> {
     let IpAddr::V6(a) = ip.to_canonical() else {
         return None;
     };
     let b = a.octets();
+    if b[..6] == [0, 0x64, 0xff, 0x9b, 0, 1] {
+        return Some(48);
+    }
     embedded_v4(&b).map(|_| if b[0] == 0x20 { 16 } else { 96 })
 }
 

@@ -6,7 +6,7 @@
  * A rule says which host and port may be asked for. It is never the last word on the address: that is the address guard's.
  */
 
-import { parseIp, parseCidr, cidrOpens, sameAddress } from './address-class.mjs';
+import { parseIp, parseCidr, cidrMistake, cidrOpens, sameAddress } from './address-class.mjs';
 import { hostPatternMatches, unbracket } from './hostport.mjs';
 
 /** What Rust's `str::trim` takes off: Unicode White_Space. `String.prototype.trim` differs in two (it takes off U+FEFF and leaves U+0085). */
@@ -59,8 +59,10 @@ export function parseGatewayRule(input) {
 
   if (text.includes('/')) {
     const m = /^(\[[^\]]*\]|[^/[\]]*)\/(\d{1,3})(?::(.*))?$/.exec(text);
-    const cidr = m && ipOf(unbracket(m[1])) && parseCidr(`${unbracket(m[1])}/${m[2]}`);
-    return cidr ? yes({ cidr }, m[3] ?? null) : no(`${JSON.stringify(text)} is not an address block`);
+    const block = m && ipOf(unbracket(m[1])) ? `${unbracket(m[1])}/${m[2]}` : '';
+    const cidr = parseCidr(block);
+    const why = cidrMistake(block);
+    return cidr ? yes({ cidr }, m[3] ?? null) : no(`${JSON.stringify(text)} is not an address block${why ? `: ${why}` : ''}`);
   }
   let host = text;
   let port = null;
