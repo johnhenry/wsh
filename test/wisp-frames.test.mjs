@@ -3,6 +3,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { packet, extensions as wispJsExtensions } from '@mercuryworkshop/wisp-js/client';
 import {
@@ -63,6 +64,35 @@ describe('reading', () => {
     assert.equal(parseWispFrame(u8(1, 1, 0, 0, 0, 1, 80, 0, 0xef, 0xbb, 0xbf, 0x61)).host, '\ufeffa');
     assert.equal(parseWispFrame(u8(1, 1, 0, 0, 0, 1, 80, 0)).host, '');
   });
+});
+
+describe('the vectors the Rust codec runs too (spec/wisp-frames.vectors.json, #368)', () => {
+  const vectors = JSON.parse(readFileSync(new URL('../spec/wisp-frames.vectors.json', import.meta.url), 'utf8'));
+  const hex = (b) => Buffer.from(b).toString('hex');
+  const NAMES = Object.fromEntries(Object.entries(WISP_FRAME).map(([name, type]) => [type, name.toLowerCase()]));
+  const plain = (f) => ({
+    ...f,
+    type: NAMES[f.type],
+    ...(f.data && { data: hex(f.data) }),
+    ...(f.extensions && { extensions: f.extensions.map((e) => ({ id: e.id, payload: hex(e.payload) })) }),
+  });
+  const write = {
+    connect: (f) => encodeWispConnect(f.streamId, f.streamType, f.port, f.host),
+    data: (f) => encodeWispData(f.streamId, f.data),
+    continue: (f) => encodeWispContinue(f.streamId, f.remaining),
+    close: (f) => encodeWispClose(f.streamId, f.reason),
+    info: (f) => encodeWispInfo(f),
+  };
+  for (const { name, hex: text, frame, canonical = true } of vectors.frames) {
+    it(name, () => {
+      const read = parseWispFrame(Buffer.from(text, 'hex'));
+      assert.deepEqual(plain(read), frame);
+      if (canonical) assert.equal(hex(write[frame.type](read)), text);
+    });
+  }
+  for (const { name, hex: text } of vectors.refused) {
+    it(`refused: ${name}`, () => assert.throws(() => parseWispFrame(Buffer.from(text, 'hex')), WispFrameError));
+  }
 });
 
 describe('interoperability with wisp-js', () => {
