@@ -33,6 +33,9 @@ use crate::terminal as term;
 /// Size of the read buffers for output and stdin.
 const OUTPUT_BUFFER: usize = 64 * 1024;
 
+/// How long a command whose output nobody takes has to end.
+const HANG_UP_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Execute a remote command and print its output.
 pub async fn run(
     target: &str,
@@ -85,7 +88,17 @@ pub async fn run(
         if !stdin_is_tty {
             forward_stdin(session.clone());
         }
-        copy_output(&session).await?;
+        if let Err(e) = copy_output(&session).await {
+            // Only writing our own output fails with an `io::Error`; the rest is the connection's.
+            let Some(io) = e.chain().find_map(|c| c.downcast_ref::<std::io::Error>()) else {
+                return Err(e);
+            };
+            // As with ssh, a reader that has gone (`| head`) is no error to talk about.
+            if io.kind() != std::io::ErrorKind::BrokenPipe {
+                let _ = writeln!(std::io::stderr(), "wsh: {e:#}");
+            }
+            std::process::exit(end_unread(&session, &client).await);
+        }
     }
 
     let exit_code = session.exit_code().await;
@@ -120,7 +133,31 @@ pub async fn run(
     std::process::exit(code);
 }
 
-/// Copy the command's stdout and stderr to ours until both end.
+/// Nobody takes the output any more: hang up on the command, and return its exit status, or 255 without one.
+///
+/// What still arrives is read and dropped meanwhile, or the connection would stop at it and carry neither the signal nor
+/// the status. A command that ignores the signal is left to the host after [`HANG_UP_WAIT`].
+async fn end_unread(session: &WshSession, client: &wsh_client::WshClient) -> i32 {
+    let out = async {
+        let mut buf = vec![0u8; OUTPUT_BUFFER];
+        while matches!(session.read(&mut buf).await, Ok(n) if n > 0) {}
+    };
+    let err = async {
+        let mut buf = vec![0u8; OUTPUT_BUFFER];
+        while matches!(session.read_stderr(&mut buf).await, Ok(n) if n > 0) {}
+    };
+    let ending = async {
+        let _ = session.signal("HUP").await;
+        session.wait_closed(HANG_UP_WAIT).await;
+    };
+    let _ = tokio::time::timeout(HANG_UP_WAIT, async { tokio::join!(out, err, ending) }).await;
+    let code = session.exit_code().await.unwrap_or(255);
+    let _ = tokio::time::timeout(HANG_UP_WAIT, client.disconnect()).await;
+    crate::commands::forward::cleanup();
+    code
+}
+
+/// Copy the command's stdout and stderr to ours until both end, or until one of them cannot be written.
 ///
 /// The handles are not `.lock()`ed: a lock held across an `await` blocks every other
 /// thread that prints (the client's own `eprintln!` for an exit, the tracing output),
@@ -165,8 +202,7 @@ async fn copy_output(session: &Arc<WshSession>) -> Result<()> {
             stderr.flush().context("failed flushing stderr")?;
         }
     };
-    let (out, err) = tokio::join!(stdout_side, stderr_side);
-    out.and(err)
+    tokio::try_join!(stdout_side, stderr_side).map(|_| ())
 }
 
 /// Send local stdin to the command, and its end as EOF where the host can take it.

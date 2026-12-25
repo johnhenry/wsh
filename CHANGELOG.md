@@ -22,6 +22,10 @@
   has cases for two points it did not record: a suffix made of digits (`*.0.0.1`), which only a capability matches against an address, and an
   address in brackets with a trailing dot, which nothing matches.
 
+### Fixed
+
+- Rust: `wsh host command | head` ends when nobody reads its output any more, as `ssh` does (#412). It hangs up on the command and returns its exit status, or 255 when it reports none within 2 s.
+
 ## 0.69.0 / Rust `rust-v0.34.0` (2026-12-24)
 
 ### Added
