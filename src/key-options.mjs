@@ -12,6 +12,7 @@
  */
 
 import { parseSSHPublicKey, extractRawFromSSHWire } from './auth.mjs';
+import { parseHostPortPattern, parsePortPattern, hostPatternMatches, portPatternMatches } from './hostport.mjs';
 
 /** The refusal codes of a key line, stable across both hosts. */
 export const KEY_OPTION_ERRORS = Object.freeze(['unknown-option', 'bad-syntax', 'bad-value', 'duplicate-option', 'unknown-capability', 'bad-capability']);
@@ -54,39 +55,22 @@ const fail = (code, reason) => ({ ok: false, code, reason });
 
 const NAME_CAP_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const TOOL_CAP_RE = /^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}$/;
-const DOMAIN_RE = /^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?$/;
 const OBJECT_ROOT_RE = /^[A-Za-z_$][A-Za-z0-9_$-]{0,63}$/;
 /** The operations of `wsh-objects` a capability can name (`objects:ROOT:OP`). */
 const OBJECT_OPS = ['get', 'call', 'set', 'on'];
 const SIMPLE_CAPS =new Set(['exec', 'pty', 'relay', 'fs:read', 'fs:write']);
 
+/** The `capability` class of spec/hostport.md: any case, and addresses compared as text. */
+const CAPABILITY_HOSTPORT = {
+  shape: /^(\*|(\*\.)?[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?|\[[0-9A-Fa-f:.]+\]):(\*|[1-9][0-9]{0,4})$/,
+  what: 'a host and a port',
+  normalize(host) {
+    const h = String(host).toLowerCase();
+    return h.includes(':') && !h.startsWith('[') ? `[${h}]` : h;
+  },
+};
+
 const capFail = (code, reason) => ({ ok: false, code, reason });
-
-function parsePort(s) {
-  if (s === '*') return { port: '*' };
-  if (!/^[1-9][0-9]{0,4}$/.test(s) || Number(s) > 65535) return null;
-  return { port: Number(s) };
-}
-
-function parseHostPort(s) {
-  let host; let port;
-  if (s.startsWith('[')) {
-    const close = s.indexOf(']');
-    if (close < 0 || s[close + 1] !== ':') return null;
-    host = s.slice(0, close + 1);
-    port = s.slice(close + 2);
-    if (!/^\[[0-9A-Fa-f:.]+\]$/.test(host)) return null;
-  } else {
-    const idx = s.lastIndexOf(':');
-    if (idx < 0) return null;
-    host = s.slice(0, idx);
-    port = s.slice(idx + 1);
-    const domain = host.startsWith('*.') ? host.slice(2) : host;
-    if (host !== '*' && !DOMAIN_RE.test(domain)) return null;
-  }
-  const p = parsePort(port);
-  return p ? { host: host.toLowerCase(), port: p.port } : null;
-}
 
 /** The segments of an absolute path with no empty, `.` or `..` segment, or null. */
 function pathSegments(path) {
@@ -115,12 +99,12 @@ function parseCapability(raw) {
   if (raw.startsWith('gateway:')) {
     const rest = raw.slice('gateway:'.length);
     if (rest.startsWith('tcp:') || rest.startsWith('udp:')) {
-      const hp = parseHostPort(rest.slice(4));
-      return hp ? { ok: true, cap: { raw, kind: rest.slice(0, 3), host: hp.host, port: hp.port } } : bad('expected gateway:<tcp|udp>:<host>:<port>');
+      const hp = parseHostPortPattern(rest.slice(4), CAPABILITY_HOSTPORT);
+      return hp.ok ? { ok: true, cap: { raw, kind: rest.slice(0, 3), host: hp.host, port: hp.port } } : bad('expected gateway:<tcp|udp>:<host>:<port>');
     }
     if (rest.startsWith('listen:tcp:')) {
-      const p = parsePort(rest.slice('listen:tcp:'.length));
-      return p ? { ok: true, cap: { raw, kind: 'listen-tcp', port: p.port } } : bad('expected gateway:listen:tcp:<port>');
+      const port = parsePortPattern(rest.slice('listen:tcp:'.length));
+      return port !== null ? { ok: true, cap: { raw, kind: 'listen-tcp', port } } : bad('expected gateway:listen:tcp:<port>');
     }
     return capFail('unknown-capability', `unknown capability ${JSON.stringify(raw)}`);
   }
@@ -312,14 +296,7 @@ const capsOf = (p) => p._caps ?? (Array.isArray(p.capabilities) ? parseCapabilit
 
 const FS_READ_OPS = new Set(['stat', 'list', 'read']);
 
-function hostMatches(patternHost, host) {
-  const h = String(host).toLowerCase();
-  const norm = h.includes(':') && !h.startsWith('[') ? `[${h}]` : h;
-  if (patternHost === '*') return true;
-  if (patternHost.startsWith('*.')) return norm.endsWith(patternHost.slice(1)) && norm.length > patternHost.length - 1;
-  return norm === patternHost;
-}
-const portMatches = (patternPort, port) => patternPort === '*' || patternPort === port;
+const hostMatches = (pattern, host) => hostPatternMatches(pattern, host, CAPABILITY_HOSTPORT);
 function pathMatches(cap, path) {
   const segs = pathSegments(path);
   if (!segs) return false;
@@ -380,10 +357,10 @@ function capabilityRefusal(p, req) {
     case 'key-admin': return { code: 'key-admin-not-permitted', reason: 'installing a key is not permitted for a restricted key' };
     case 'tcp': case 'udp': {
       const raw = `gateway:${req.kind}:${req.host}:${req.port}`;
-      return need(raw, caps.some((c) => c.kind === req.kind && hostMatches(c.host, req.host) && portMatches(c.port, req.port)));
+      return need(raw, caps.some((c) => c.kind === req.kind && hostMatches(c.host, req.host) && portPatternMatches(c.port, req.port)));
     }
     case 'dns': return need(`gateway:tcp:${req.name}:*`, caps.some((c) => c.kind === 'tcp' && hostMatches(c.host, req.name)));
-    case 'listen-tcp': return need(`gateway:listen:tcp:${req.port}`, caps.some((c) => c.kind === 'listen-tcp' && portMatches(c.port, req.port)));
+    case 'listen-tcp': return need(`gateway:listen:tcp:${req.port}`, caps.some((c) => c.kind === 'listen-tcp' && portPatternMatches(c.port, req.port)));
     case 'unix': return need(`unix:${req.path}`, caps.some((c) => c.kind === 'unix' && pathMatches(c, req.path)));
     case 'listen-unix': return need(`unix:listen:${req.path}`, caps.some((c) => c.kind === 'listen-unix' && pathMatches(c, req.path)));
     case 'endpoint': return need(`endpoint:${req.name}`, caps.some((c) => c.kind === 'endpoint' && nameMatches(c, req.name))) ?? target();
