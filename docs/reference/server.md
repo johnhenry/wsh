@@ -67,7 +67,8 @@ limit and sends `ttl: 0`. Before 0.36 it sent an unenforced 3600. The Rust
 `wsh-server` still sends its `session_ttl` setting unenforced.
 
 **What a peer can make the host hold.** Before the login is complete a connection may send 256 kB and 256 messages or streams, all told, and one `Hello`; past that it is closed
-(`bad-request` for `onRefused`). A login is a few messages and a few kB. This holds for `listen()`, `accept()` and WebTransport. The host has no limit on the number of connections: put one in front of a
+(`bad-request` for `onRefused`). A login is a few messages and a few kB. This holds for `listen()`, `accept()` and WebTransport. With `accept()` a WebSocket library may keep an unfinished message before the host sees any of it: set its
+limit yourself (`maxPayload` in `ws`). The host has no limit on the number of connections: put one in front of a
 host that strangers can reach. After the login these have no limit of their own, so give an account only to those you trust with the memory of the process, and give the process a memory limit:
 
 - output for a client that granted a large flow-control window and does not read (`ws` holds it);

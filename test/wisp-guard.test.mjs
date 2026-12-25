@@ -124,7 +124,7 @@ describe('guard: the order of the checks (spec/wisp-core.md 6.1)', () => {
     const { conn } = setup(doc({ caps: { streamsPerConnection: 3 } }), { options: { authorizeDestination: () => new Promise((r) => waiting.push(r)) } });
     const open = () => conn.openStream({ type: 'tcp', host: 'public.test', port: 443 }).then(() => 'open', (e) => e.reason);
     const first = [open(), open(), open()];
-    assert.deepEqual([await Promise.race([open(), tick()]), await Promise.race([open(), tick()]), waiting.length], ['cap-per-connection', 'cap-per-connection', 3]);
+    assert.deepEqual([await Promise.race([open(), new Promise((r) => setTimeout(r, 20))]), await Promise.race([open(), new Promise((r) => setTimeout(r, 20))]), waiting.length], ['cap-per-connection', 'cap-per-connection', 3]);
     waiting.splice(0).forEach((r) => r(false));
     assert.deepEqual(await Promise.all(first), ['not-authorized', 'not-authorized', 'not-authorized']);
     const next = open(); // answered: there is room again
