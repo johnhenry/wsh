@@ -559,6 +559,8 @@ session (`createWispServer`) and three transports: a WebSocket (`websocketTransp
 (`dataChannelTransport`, paced by `bufferedAmount`) and a length-prefixed byte stream (`framedStreamTransport`, web streams
 or a Node socket). A relay over any of them applies the same policy the same way; `@johnhenry/wsh/testing` exports the
 conformance kit (`runRelayGuardConformance`) that checks it. Design: [spec/wisp-core.md](../../spec/wisp-core.md).
+With `perMessageDeflate` on in your own `ws` server (it is off by default), a client that pings without stopping can be cut although it reads, when the output
+compresses extremely well (seen from 16,384 pings).
 
 ```js
 import { createRelayGuard, createWispServer, dataChannelTransport, refuseAllPolicy } from '@johnhenry/wsh/wisp';

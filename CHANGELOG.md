@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.70.0 / Rust `rust-v0.35.0` (2026-12-25)
 
 ### Added
 
@@ -16,6 +16,7 @@
 
 ### Upgrading
 
+- npm: a range such as `^0.69.0` does not accept 0.70.0 (below 1.0.0 the caret stays within one minor version). Change it to `^0.70.0`.
 - **Rust: `::/0` and other IPv6 blocks no longer cover IPv4-mapped addresses.** In Rust and Node they no longer cover a private IPv4 address behind NAT64 or 6to4 either. Add the IPv4 block, or a block
   inside the prefix of the translator.
 - Rust: `10.0.0.0/8` and `127.0.0.1` in a rule also match the `::ffff:` spelling of those addresses.
