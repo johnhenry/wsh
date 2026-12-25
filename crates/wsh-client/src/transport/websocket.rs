@@ -36,7 +36,7 @@ use wsh_core::codec::FrameDecoder;
 use wsh_core::error::{WshError, WshResult};
 use wsh_core::qmux::ErrorCode;
 use wsh_core::qmux_connection::{QMuxConnection, QMuxConnectionConfig, QMuxEvent};
-use wsh_core::transport::{ByteStream, IdentifiedStream, TransportSession};
+use wsh_core::transport::{ByteReader, ByteStream, ByteWriter, IdentifiedStream, TransportSession};
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -58,7 +58,40 @@ type StreamSinks = Arc<std::sync::Mutex<HashMap<u64, mpsc::UnboundedSender<Strea
 /// Received bytes are bounded by QMux's own flow-control windows, so the queue behind `rx` cannot
 /// grow past what the connection granted.
 struct QMuxDataStream {
+    reader: QMuxReader,
+    writer: QMuxWriter,
+}
+
+impl ByteStream for QMuxDataStream {
+    fn read<'a>(
+        &'a mut self,
+        buf: &'a mut [u8],
+    ) -> Pin<Box<dyn Future<Output = WshResult<usize>> + Send + 'a>> {
+        self.reader.read(buf)
+    }
+
+    fn write_all<'a>(
+        &'a mut self,
+        data: &'a [u8],
+    ) -> Pin<Box<dyn Future<Output = WshResult<()>> + Send + 'a>> {
+        self.writer.write_all(data)
+    }
+
+    fn close(&mut self) -> Pin<Box<dyn Future<Output = WshResult<()>> + Send + '_>> {
+        self.writer.close()
+    }
+
+    fn split(self: Box<Self>) -> (Box<dyn ByteReader>, Box<dyn ByteWriter>) {
+        (Box::new(self.reader), Box::new(self.writer))
+    }
+}
+
+struct QMuxWriter {
     qmux: Arc<QMuxConnection>,
+    id: u64,
+}
+
+struct QMuxReader {
     id: u64,
     rx: mpsc::UnboundedReceiver<StreamItem>,
     leftover: Vec<u8>,
@@ -66,7 +99,7 @@ struct QMuxDataStream {
     sinks: StreamSinks,
 }
 
-impl ByteStream for QMuxDataStream {
+impl ByteReader for QMuxReader {
     fn read<'a>(
         &'a mut self,
         buf: &'a mut [u8],
@@ -102,7 +135,9 @@ impl ByteStream for QMuxDataStream {
             }
         })
     }
+}
 
+impl ByteWriter for QMuxWriter {
     fn write_all<'a>(
         &'a mut self,
         data: &'a [u8],
@@ -123,7 +158,7 @@ impl ByteStream for QMuxDataStream {
     }
 }
 
-impl Drop for QMuxDataStream {
+impl Drop for QMuxReader {
     fn drop(&mut self) {
         if let Ok(mut sinks) = self.sinks.lock() {
             sinks.remove(&self.id);
@@ -388,12 +423,17 @@ async fn open_qmux_stream(
         .map_err(|_| WshError::Transport("stream table poisoned".into()))?
         .insert(id, tx);
     let stream = QMuxDataStream {
-        qmux: qmux.clone(),
-        id,
-        rx,
-        leftover: Vec::new(),
-        ended: false,
-        sinks: streams,
+        reader: QMuxReader {
+            id,
+            rx,
+            leftover: Vec::new(),
+            ended: false,
+            sinks: streams,
+        },
+        writer: QMuxWriter {
+            qmux: qmux.clone(),
+            id,
+        },
     };
     // Dropping `stream` on failure removes the sink again.
     qmux.announce_stream(id).map_err(WshError::from)?;
