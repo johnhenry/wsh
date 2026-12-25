@@ -75,7 +75,7 @@ host that strangers can reach. After the login these have no limit of their own,
 - messages that wait behind one that is still being handled, for example while the client withholds the credit an answer needs;
 - one WebSocket message, up to the 100 MiB `ws` allows.
 
-An `rpc` channel does have limits ([rpc.md](rpc.md)).
+An `rpc` channel has limits once its handler has started; until then its messages wait without one ([rpc.md](rpc.md)).
 
 **Login deadline (`loginTimeoutMs`, #248).** A connection that is accepted and never completes its login (Hello and Auth) -- one that
 says nothing, or stops half way -- used to hold its connection (and, on a relay, its pipe) for as long as it liked. Every JS host

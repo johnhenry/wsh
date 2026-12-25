@@ -20,6 +20,8 @@
   inside the prefix of the translator.
 - Rust: `10.0.0.0/8` and `127.0.0.1` in a rule also match the `::ffff:` spelling of those addresses.
 - Node: an entry such as `::ffff:10.0.0.0/8` did nothing before, in `deny` too, and now throws at start. `wsh-server` logs such a block and ignores it: look at its log after the upgrade.
+- Node and page hosts: a second `Hello` is refused, and a connection that sends more than 256 KiB, or 256 messages or streams, before its login is complete is closed. The clients of this package
+  send a few messages and a few KiB; a client of your own must keep to it.
 - A client that does not read what it is sent is disconnected, and an `rpc` request can be answered with `-32002` while earlier answers have not been read.
 - Plan about 9 MiB of memory for a Wisp connection.
 

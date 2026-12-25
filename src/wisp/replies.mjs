@@ -25,8 +25,13 @@ export class WaitingReplies {
     return this.waitingAt(this.#sent, this.#sent - bufferedAmount);
   }
 
-  /** The same for a carrier that counts for itself: a reply ends at `end` of all it was given, and it has handed on `out` of that. */
+  /**
+   * The same for a carrier that counts for itself: a reply ends at `end` of all it was given, and it has handed on `out` of that.
+   * `end` may be too high while the carrier has yet to compress what it was given: an earlier reply never ends after a later one, so it
+   * is corrected by the next.
+   */
   waitingAt(end, out) {
+    for (let i = this.#ends.length - 1; i >= this.#from && this.#ends[i] > end; i--) this.#ends[i] = end;
     this.#ends.push(end);
     while (this.#from < this.#ends.length && this.#ends[this.#from] <= out) this.#from++;
     if (this.#from > 1024 && this.#from * 2 > this.#ends.length) { this.#ends = this.#ends.slice(this.#from); this.#from = 0; }
@@ -47,6 +52,7 @@ export function limitPongs(ws, cut) {
   ws.on('ping', () => {
     const sock = ws._socket; // `ws` has written the pong; it has no public name for its socket
     if (done || typeof sock?.bytesWritten !== 'number') return;
-    if (pongs.waitingAt(sock.bytesWritten, sock.bytesWritten - sock.writableLength) > MAX_WAITING_REPLIES) { done = true; cut(); }
+    // What `ws` still holds itself (it compresses a message, and keeps what comes after it) follows what the socket has.
+    if (pongs.waitingAt(sock.bytesWritten + ws.bufferedAmount - sock.writableLength, sock.bytesWritten - sock.writableLength) > MAX_WAITING_REPLIES) { done = true; cut(); }
   });
 }

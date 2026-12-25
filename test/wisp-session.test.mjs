@@ -485,10 +485,18 @@ describe('transports', () => {
       const ws = { bufferedAmount: 0, readyState: 1, _socket: { bytesWritten: 0, writableLength: 0 }, on(t, f) { (on[t] ??= []).push(f); }, send() {}, close(code, reason) { closed ??= [code, reason]; }, terminate() {} };
       websocketTransport(ws, { client: { kind: 'key', fingerprint: KEY } });
       let n = 0; // the last pong is always still on its way, as over TLS
-      for (; n < 40_000 && !closed; n++) { ws._socket.bytesWritten += 2; ws._socket.writableLength = reads ? 2 : ws._socket.writableLength + 2; for (const f of on.ping ?? []) f(); }
+      for (; n < 40_000 && !closed; n++) { ws._socket.bytesWritten += 2; ws._socket.writableLength = reads ? 2 : ws._socket.writableLength + 2; ws.bufferedAmount = ws._socket.writableLength; for (const f of on.ping ?? []) f(); }
       if (reads) assert.deepEqual([n, closed], [40_000, null]);
       else { assert.deepEqual(closed, [1008, 'replies-not-read']); assert.ok(n < 17_000, String(n)); }
     }
+  });
+
+  it('pongs that `ws` holds itself while it compresses count as waiting', () => {
+    const on = {}; let closed = null; let n = 0;
+    const ws = { bufferedAmount: 0, readyState: 1, _socket: { bytesWritten: 1000, writableLength: 0 }, on(t, f) { (on[t] ??= []).push(f); }, send() {}, close(code, reason) { closed ??= [code, reason]; }, terminate() {} };
+    websocketTransport(ws, { client: { kind: 'key', fingerprint: KEY } });
+    for (; n < 40_000 && !closed; n++) { ws.bufferedAmount += 125; for (const f of on.ping) f(); }
+    assert.deepEqual([closed, n], [[1008, 'replies-not-read'], 16_385]);
   });
 
   it('what arrives before a session listens is bounded: past it the carrier is closed', () => {

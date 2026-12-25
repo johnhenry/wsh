@@ -4,6 +4,7 @@ import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import https from 'node:https';
 import http from 'node:http';
+import { randomBytes } from 'node:crypto';
 import { WebSocketServer, WebSocket } from 'ws';
 import { createWshServer } from '@johnhenry/wsh/server';
 import { createPipeRelay } from '@johnhenry/wsh/pipe-relay';
@@ -25,6 +26,22 @@ const servers = {
     const relay = createPipeRelay({ rendezvousTimeoutMs: 120_000 });
     const { port } = await relay.listen({ tls });
     return { url: `127.0.0.1:${port}/r/${'a'.repeat(32)}?role=host`, close: () => relay.close() };
+  },
+  // `ws` keeps pongs in a queue of its own while it compresses a message, where the socket does not know of them.
+  async 'a Wisp carrier that compresses'(tls) {
+    const srv = tls ? https.createServer(tls) : http.createServer();
+    const wss = new WebSocketServer({ server: srv, perMessageDeflate: { threshold: 0 } });
+    wss.on('connection', (ws, request) => {
+      ws.on('error', () => {});
+      websocketTransport(ws, { request, client: { kind: 'key', fingerprint: KEY } });
+      // 20 MB that become 20 kB: a pong behind them ends far earlier than the queue made it look.
+      ws.send(Buffer.alloc(20e6));
+      const data = randomBytes(30_000);
+      const more = () => { while (ws.readyState === 1 && ws.bufferedAmount < 1 << 18) ws.send(data); if (ws.readyState === 1) setTimeout(more, 1); };
+      more();
+    });
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    return { url: `127.0.0.1:${srv.address().port}/`, async close() { for (const c of wss.clients) c.terminate(); srv.closeAllConnections(); await new Promise((r) => srv.close(r)); } };
   },
   async 'a Wisp session'(tls) {
     const guard = createRelayGuard(parseRelayPolicy({ version: 1, allowedKeys: [KEY] }).policy);
