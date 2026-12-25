@@ -22,6 +22,10 @@ struct ControlFrames {
     ready_bytes: usize,
 }
 
+/// How often a quiet connection says that it is still there. QUIC gives a connection up after 30 s without a packet, and
+/// the client's own ping is neither sooner nor sent at all while the reader of a session's output pauses.
+const KEEP_ALIVE: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// The most that is read ahead of the caller while a control message waits to go out (see `send_control`). Past it nothing
 /// more is read until the message has gone, so a host that only sends cannot fill the memory.
 const READ_AHEAD_MAX: usize = 16 * 1024 * 1024;
@@ -185,29 +189,28 @@ impl WebTransportSession {
         install_rustls_crypto_provider();
         let normalized_url = normalize_webtransport_url(url)?;
         let builder = ClientConfig::builder().with_bind_default();
-        let client_config = match policy {
-            CertPolicy::SystemRoots => builder.with_native_certs().build(),
+        let builder = match policy {
+            CertPolicy::SystemRoots => builder.with_native_certs(),
             CertPolicy::Pinned(hashes) => {
                 if hashes.is_empty() {
                     return Err(WshError::Transport(
                         "no certificate hash given to pin the WebTransport server to".into(),
                     ));
                 }
-                builder
-                    .with_server_certificate_hashes(
-                        hashes
-                            .iter()
-                            .copied()
-                            .map(wtransport::tls::Sha256Digest::new),
-                    )
-                    .build()
+                builder.with_server_certificate_hashes(
+                    hashes
+                        .iter()
+                        .copied()
+                        .map(wtransport::tls::Sha256Digest::new),
+                )
             }
             CertPolicy::InsecureSkipVerification => {
                 INSECURE_WARNINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 eprintln!("{}", insecure_warning(&normalized_url));
-                builder.with_no_cert_validation().build()
+                builder.with_no_cert_validation()
             }
         };
+        let client_config = builder.keep_alive_interval(Some(KEEP_ALIVE)).build();
         let endpoint = Endpoint::client(client_config)
             .map_err(|e| WshError::Transport(format!("endpoint error: {e}")))?;
         let connection = endpoint.connect(&normalized_url).await.map_err(|e| {
