@@ -7,6 +7,7 @@
 - Rust: `wsh` running a command on a listening npm host (`createWshServer().listen()`) over `ws://` usually printed nothing and exited with 0, after 3 s; when the output did arrive, the exit code was
   lost (255). It waited for a lock before it opened the stream for the output, and did not wait for the exit status, which comes after the output's end (#405). A command that reads its stdin works
   there too (`echo hello | wsh host cat`): `WshSession` reads and writes a data stream independently, and `close_stdin()` ends its input. `dataStreams: false` is no longer needed for commands of the Rust client.
+  For code that implements `wsh_core::transport::ByteStream` itself: the trait has a new required method, `split`, which gives the reading and the writing half (`ByteReader`, `ByteWriter`).
 - Rust: `wsh host command` exits with 255, not 1, when the connection fails while it reads the output, and with 255, not 0, when the output of a successful command was cut short.
 - Rust: `wsh` and `wsh-client` can log in over WebTransport (`-t wt`, `https://`). Every control message went out with its length prefix twice, so a host could read none of them and the
   login ended in a timeout or an error, in every release up to now. Without `-t`, `wsh` tried WebTransport first and fell back to WebSocket, which hid it (#407). While a control message waits to go out, what the host sends is read, so that
@@ -26,7 +27,6 @@
 
 ### Changed
 
-- Rust, for code that implements `wsh_core::transport::ByteStream` itself: the trait has a new required method, `split`, which gives the reading and the writing half (`ByteReader`, `ByteWriter`) (#405).
 - Rust: `wsh-core` no longer depends on `ssh-key`, which nothing used. That removes 23 crates from the lockfile, `rsa` among them.
 - The JavaScript readers of `host:port` patterns, capabilities (`gateway:tcp:HOST:PORT`) and the relay policy's `destinations` and
   `registryProxy.allow`, share one parser and one matcher (#358). What each accepts and matches is unchanged. `spec/hostport.vectors.json`
