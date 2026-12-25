@@ -18,22 +18,39 @@ use wsh_core::transport::{ByteStream, IdentifiedStream, TransportSession};
 struct ControlFrames {
     decoder: FrameDecoder,
     ready: std::collections::VecDeque<Vec<u8>>,
+    /// The bytes of the frames in `ready`.
+    ready_bytes: usize,
 }
+
+/// The most that is read ahead of the caller while a control message waits to go out (see `send_control`). Past it nothing
+/// more is read until the message has gone, so a host that only sends cannot fill the memory.
+const READ_AHEAD_MAX: usize = 16 * 1024 * 1024;
 
 impl ControlFrames {
     fn new() -> Self {
         Self {
             decoder: FrameDecoder::new(),
             ready: std::collections::VecDeque::new(),
+            ready_bytes: 0,
         }
     }
 
     fn push(&mut self, bytes: &[u8]) {
-        self.ready.extend(self.decoder.feed_raw(bytes));
+        for frame in self.decoder.feed_raw(bytes) {
+            self.ready_bytes += frame.len();
+            self.ready.push_back(frame);
+        }
     }
 
     fn pop(&mut self) -> Option<Vec<u8>> {
-        self.ready.pop_front()
+        let frame = self.ready.pop_front()?;
+        self.ready_bytes -= frame.len();
+        Some(frame)
+    }
+
+    /// Bytes read and not yet handed on, a frame that is not complete included.
+    fn held(&self) -> usize {
+        self.ready_bytes + self.decoder.pending()
     }
 }
 
@@ -263,11 +280,27 @@ fn install_rustls_crypto_provider() {
 impl TransportSession for WebTransportSession {
     async fn send_control(&mut self, data: &[u8]) -> WshResult<()> {
         // `data` is a whole frame: the callers build it with `frame_encode`, which writes the length prefix.
-        self.control_send
-            .write_all(data)
-            .await
-            .map_err(|e| WshError::Transport(format!("control send error: {e}")))?;
-        Ok(())
+        //
+        // The host may be waiting for us to read before it reads again (`wsh-server` handles one control message at a
+        // time, and its answer waits while we do not read). So what arrives while the write waits is read and kept, in
+        // order, for `recv_control`.
+        let write = self.control_send.write_all(data);
+        tokio::pin!(write);
+        let mut buf = vec![0u8; 8192];
+        let mut open = true;
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut write => {
+                    return result.map_err(|e| WshError::Transport(format!("control send error: {e}")));
+                }
+                // An end or an error is met again by the next `recv_control`; the write says itself whether it can go on.
+                read = self.control_recv.read(&mut buf), if open && self.decoder.held() < READ_AHEAD_MAX => match read {
+                    Ok(Some(n)) => self.decoder.push(&buf[..n]),
+                    Ok(None) | Err(_) => open = false,
+                }
+            }
+        }
     }
 
     async fn recv_control(&mut self) -> WshResult<Vec<u8>> {
@@ -337,6 +370,13 @@ impl TransportSession for WebTransportSession {
     }
 }
 
+impl WebTransportSession {
+    /// Bytes of control messages that have been read ahead and wait for `recv_control`.
+    pub fn read_ahead(&self) -> usize {
+        self.decoder.held()
+    }
+}
+
 /// Normalize a WebTransport URL so the Rust client accepts both `https://`
 /// and the legacy `wt://` alias.
 pub fn normalize_webtransport_url(url: &str) -> WshResult<String> {
@@ -384,6 +424,87 @@ mod tests {
             }
         });
         (format!("https://127.0.0.1:{port}/wsh"), hash, task)
+    }
+
+    /// A host that sends `count` numbered frames of `size` bytes on the control stream and reads nothing until all of them
+    /// are taken; then it reads one frame and answers with its length.
+    async fn host_that_sends_before_it_reads(
+        count: u32,
+        size: usize,
+    ) -> (WebTransportSession, tokio::task::JoinHandle<()>) {
+        let identity = Identity::self_signed(["localhost", "127.0.0.1"]).unwrap();
+        let config = ServerConfig::builder()
+            .with_bind_address("127.0.0.1:0".parse().unwrap())
+            .with_identity(identity)
+            .build();
+        let endpoint = wtransport::Endpoint::server(config).unwrap();
+        let port = endpoint.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            let request = endpoint.accept().await.await.unwrap();
+            let connection = request.accept().await.unwrap();
+            let (mut send, mut recv) = connection.accept_bi().await.unwrap();
+            for n in 0..count {
+                let mut payload = vec![0u8; size];
+                payload[..4].copy_from_slice(&n.to_be_bytes());
+                if send.write_all(&framed(&payload)).await.is_err() {
+                    return;
+                }
+            }
+            let mut len = [0u8; 4];
+            recv.read_exact(&mut len).await.unwrap();
+            let mut body = vec![0u8; u32::from_be_bytes(len) as usize];
+            recv.read_exact(&mut body).await.unwrap();
+            send.write_all(&framed(&(body.len() as u32).to_be_bytes()))
+                .await
+                .unwrap();
+            connection.closed().await;
+        });
+        let url = format!("https://127.0.0.1:{port}/wsh");
+        let session = try_connect(&url, &CertPolicy::InsecureSkipVerification)
+            .await
+            .unwrap();
+        (session, task)
+    }
+
+    /// Two sides that each write more than fits on the way: the message goes out because what arrives is read meanwhile,
+    /// and every frame read that way is handed on, whole and in order.
+    #[tokio::test]
+    async fn a_control_message_goes_out_while_the_host_waits_for_its_own_to_be_read() {
+        let (mut session, host) = host_that_sends_before_it_reads(100, 60_000).await;
+        let message = framed(&vec![7u8; 4_000_000]);
+        tokio::time::timeout(Duration::from_secs(30), session.send_control(&message))
+            .await
+            .expect("both sides wait for each other")
+            .unwrap();
+        assert!(session.read_ahead() > 0);
+        for n in 0..100u32 {
+            let frame = session.recv_control().await.unwrap();
+            assert_eq!((frame.len(), &frame[..4]), (60_000, &n.to_be_bytes()[..]));
+        }
+        let answer = session.recv_control().await.unwrap();
+        assert_eq!(answer, 4_000_000u32.to_be_bytes());
+        assert_eq!(session.read_ahead(), 0);
+        host.abort();
+    }
+
+    /// What is read ahead is bounded, and a send that is given up loses none of it.
+    #[tokio::test]
+    async fn reading_ahead_stops_at_its_limit_and_a_send_that_is_dropped_loses_no_frame() {
+        let (mut session, host) = host_that_sends_before_it_reads(400, 60_000).await; // 24 MB
+        let message = framed(&vec![7u8; 4_000_000]);
+        let sent =
+            tokio::time::timeout(Duration::from_secs(5), session.send_control(&message)).await;
+        assert!(sent.is_err(), "the host has not read it");
+        let held = session.read_ahead();
+        assert!(
+            (READ_AHEAD_MAX..READ_AHEAD_MAX + 8192).contains(&held),
+            "{held} bytes held"
+        );
+        for n in 0..400u32 {
+            let frame = session.recv_control().await.unwrap();
+            assert_eq!((frame.len(), &frame[..4]), (60_000, &n.to_be_bytes()[..]));
+        }
+        host.abort();
     }
 
     async fn try_connect(url: &str, policy: &CertPolicy) -> WshResult<WebTransportSession> {
