@@ -35,21 +35,12 @@ async function copyingRelay() {
     const u = new URL(req.url, 'ws://x');
     const id = u.pathname.split('/').pop();
     const other = waiting.get(id);
-    if (!other) {
-      // Whoever comes first may speak at once: kept until the other side is here.
-      const early = [];
-      const hold = (data, isBinary) => early.push([data, isBinary]);
-      ws.on('message', hold);
-      waiting.set(id, { ws, early, hold });
-      return;
-    }
+    if (!other) { waiting.set(id, ws); return; }
     waiting.delete(id);
-    other.ws.off('message', other.hold);
-    for (const [from, to] of [[ws, other.ws], [other.ws, ws]]) {
+    for (const [from, to] of [[ws, other], [other, ws]]) {
       from.on('message', (data, isBinary) => { seen.push(Buffer.from(data)); if (to.readyState === 1) to.send(data, { binary: isBinary }); });
       from.on('close', () => { if (to.readyState === 1) to.close(); });
     }
-    for (const [data, isBinary] of other.early) other.ws.emit('message', data, isBinary);
   });
   closers.push(async () => { for (const c of wss.clients) c.terminate(); wss.close(); });
   return { url: `ws://127.0.0.1:${wss.address().port}`, text: () => Buffer.concat(seen).toString('latin1') };
