@@ -29,15 +29,13 @@ export async function listenPipeRelay(relay, { host = '127.0.0.1', port = 0, pat
     const notifyPaired = role === 'host' && url.searchParams.get('paired') === '1';
     wss.handleUpgrade(req, sock, head, (ws) => {
       // `ws` answers every ping: a client that sends them and reads no pong is cut (a copy of `limitPongs`: this module imports none of this package).
-      let pongs = []; // where each pong ends in what the socket was given, oldest first, from `gone` on
-      let gone = 0;
-      ws.on('ping', () => {
-        const s = req.socket;
-        pongs.push(s.bytesWritten);
-        while (gone < pongs.length && pongs[gone] <= s.bytesWritten - s.writableLength) gone++;
-        if (gone > 1024 && gone * 2 > pongs.length) { pongs = pongs.slice(gone); gone = 0; }
-        if (pongs.length - gone > 16384) ws.terminate();
-      });
+      const { pong } = ws;
+      let pongs = 0; // that wait: a pong's callback comes when the socket has handed it on
+      ws.pong = (data, mask, cb) => {
+        pongs++;
+        pong.call(ws, data, mask, (err) => { pongs--; if (typeof cb === 'function') cb(err); });
+        if (pongs > 16384) ws.terminate();
+      };
       relay.accept(ws, { id: m, role, notifyPaired, remote: { address: req.socket.remoteAddress, headers: req.headers } })
         .catch(() => { try { ws.close(1011, 'error'); } catch { /* gone */ } });
     });

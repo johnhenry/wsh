@@ -22,17 +22,8 @@ export class WaitingReplies {
    * this at most a little too high.
    */
   waiting(bufferedAmount) {
-    return this.waitingAt(this.#sent, this.#sent - bufferedAmount);
-  }
-
-  /**
-   * The same for a carrier that counts for itself: a reply ends at `end` of all it was given, and it has handed on `out` of that.
-   * `end` may be too high while the carrier has yet to compress what it was given: an earlier reply never ends after a later one, so it
-   * is corrected by the next.
-   */
-  waitingAt(end, out) {
-    for (let i = this.#ends.length - 1; i >= this.#from && this.#ends[i] > end; i--) this.#ends[i] = end;
-    this.#ends.push(end);
+    const out = this.#sent - bufferedAmount;
+    this.#ends.push(this.#sent);
     while (this.#from < this.#ends.length && this.#ends[this.#from] <= out) this.#from++;
     if (this.#from > 1024 && this.#from * 2 > this.#ends.length) { this.#ends = this.#ends.slice(this.#from); this.#from = 0; }
     return this.#ends.length - this.#from;
@@ -40,19 +31,22 @@ export class WaitingReplies {
 }
 
 /**
- * The `ws` library answers every ping by itself. End a WebSocket whose client sends pings and reads no pong: `cut` is called once
- * more than `MAX_WAITING_REPLIES` pongs wait. A pong waits until the socket has handed on the bytes up to its end; that the socket
- * once has nothing to send is no measure (over TLS, and on a busy connection, that need never happen).
+ * The `ws` library answers every ping by itself, through `ws.pong()`. End a WebSocket whose client sends pings and reads no pong: `cut`
+ * is called once more than `MAX_WAITING_REPLIES` pongs wait. A pong waits until its callback, when the socket has handed it on. (The byte
+ * counts of the socket are no measure: `bytesWritten` walks over all that waits in it, and messages that `ws` has yet to compress are not in them.)
  * @param {import('ws').WebSocket} ws
  * @param {() => void} cut
  */
 export function limitPongs(ws, cut) {
-  const pongs = new WaitingReplies();
+  const pong = ws.pong;
+  if (typeof pong !== 'function') return; // not of `ws`: nothing here answers a ping
+  let waiting = 0;
   let done = false;
-  ws.on('ping', () => {
-    const sock = ws._socket; // `ws` has written the pong; it has no public name for its socket
-    if (done || typeof sock?.bytesWritten !== 'number') return;
-    // What `ws` still holds itself (it compresses a message, and keeps what comes after it) follows what the socket has.
-    if (pongs.waitingAt(sock.bytesWritten + ws.bufferedAmount - sock.writableLength, sock.bytesWritten - sock.writableLength) > MAX_WAITING_REPLIES) { done = true; cut(); }
-  });
+  ws.pong = (...args) => { // as `ws` takes them: (data, mask, cb), and the callback may come earlier
+    const at = args.findIndex((a) => typeof a === 'function');
+    const [cb] = at < 0 ? [] : args.splice(at);
+    waiting++;
+    pong.call(ws, args[0], args[1], (err) => { waiting--; cb?.(err); });
+    if (waiting > MAX_WAITING_REPLIES && !done) { done = true; cut(); }
+  };
 }
