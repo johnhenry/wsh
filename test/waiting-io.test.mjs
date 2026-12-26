@@ -12,7 +12,7 @@ import { createConnectionFactory } from '../src/server/connection.mjs';
 import { SessionRegistry } from '../src/session-registry.mjs';
 import { close as closeMsg, open as openMsg, ping, sessionData, signal as signalMsg, MSG } from '../src/messages.gen.mjs';
 import { ptyInput, ptyOutput } from '../src/server/pty-io.mjs';
-import { INPUT_WINDOW, MAX_UNPAUSED_OUTPUT, MAX_WAITING_BESIDE_OTHERS, MAX_WAITING_INPUT, MAX_WAITING_OUTPUT, OutputQueue, TOO_MUCH_INPUT, waitForRoom, waitingLimit } from '../src/server/flow.mjs';
+import { INPUT_WINDOW, MAX_UNPAUSED_OUTPUT, MAX_LAGGING, MAX_LAGGING_TOTAL, MAX_WAITING_INPUT, MAX_WAITING_OUTPUT, OutputQueue, TOO_MUCH_INPUT, paceSetter } from '../src/server/flow.mjs';
 
 const MIB = 1024 * 1024;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -62,85 +62,181 @@ describe('output waits for the client, over WebSocket', () => {
     assert.deepEqual({ got, code }, { got: 100 * MIB, code: 9 });
   });
 
-  it('one that stands still is ended after 5 s for the sake of another, which goes on', async () => {
+  it('nobody waits for a viewer that stands still; it is cut off, hears why, and can attach again', async () => {
     const a = await client(); const b = await client();
     const s = await a.c.openSession({ type: 'exec', command: 'cat /dev/zero' });
-    let got = 0;
-    s.onData = (d) => { got += d.length; };
-    const { session: view } = await b.c.attachSession(s.sessionId);
-    let ended = false;
+    let got = 0; let last = 0; let longest = 0;
+    s.onData = (d) => { const now = Date.now(); if (last) longest = Math.max(longest, now - last); last = now; got += d.length; };
+    const { session: view } = await b.c.attachSession(s.sessionId, { readOnly: true });
+    const errors = []; let ended = false; let code;
+    b.c.onError = (e) => errors.push(e.message);
+    view.onExit = (c) => { code = c; };
     view.onClose = () => { ended = true; };
     b.stop();
-    const from = Date.now();
-    await sleep(1500);
-    const stood = got;
-    await sleep(500);
-    assert.ok(got - stood < 4 * MIB, 'the other waits first');
-    await until('the output goes on', () => got > stood + 50 * MIB, 25_000);
-    assert.ok(Date.now() - from > 4000, 'not at once');
+    const from = got;
+    await until('the output goes on', () => got > from + 200 * MIB, 60_000);
+    assert.ok(longest < 4000, `the owner stood for ${longest} ms`);
     b.go();
-    await until('the slow one hears that it was ended', () => ended);
+    await until('the viewer hears that it was cut off', () => ended);
+    assert.match(errors.join(), /detached from session .*: 32 MiB of its output waited for this client, which did not keep up/);
+    assert.equal(code, undefined, 'an exit status would look as if it had everything');
+    const { session: again } = await b.c.attachSession(s.sessionId, { readOnly: true });
+    let more = 0;
+    again.onData = (d) => { more += d.length; };
+    await until('it gets output again', () => more > MIB);
     await s.close();
   });
 });
 
-describe('who has not kept up', () => {
-  /** Attachments that take `rates` bytes per second of what a program writes without a pause, for `ms`. Returns who is left. */
-  async function left(t, rates, ms) {
-    t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
-    let now = 0;
-    t.mock.method(performance, 'now', () => now);
-    const atts = new Set(rates.map((rate, id) => ({ id, rate, queue: new OutputQueue(), debt: 0, chunks: [] })));
-    let gate = null;
-    for (; now < ms; now += 10) {
-      for (let i = 0; i < 64 && !gate; i++) {
-        for (const a of atts) a.queue.add(16384, new Promise((r) => { a.chunks.push(r); }));
-        if ([...atts].some((a) => a.queue.isBehind(waitingLimit(atts)))) gate = waitForRoom(atts, (a) => atts.delete(a)).then(() => { gate = null; });
+describe('the output on its way to one attachment', () => {
+  it('keeps the order and counts exactly, whatever becomes of a write', async () => {
+    for (let round = 0; round < 300; round++) {
+      const q = new OutputQueue(); const ran = []; const open = []; let n = 0;
+      const settle = () => { const [i] = open.splice(Math.floor(Math.random() * open.length), 1); i?.(); };
+      const cutAt = round % 3 === 0 ? 60 : -1;
+      for (let i = 0; i < 100; i++) {
+        const id = n++;
+        const kind = Math.floor(Math.random() * 4);
+        q.add(Math.floor(Math.random() * 60_000), () => {
+          ran.push(id);
+          if (kind === 0) throw new Error('the connection is gone');
+          if (kind === 1) return undefined;
+          return new Promise((done, fail) => { open.push(kind === 2 ? done : () => fail(new Error('gone'))); });
+        });
+        if (Math.random() < 0.4) { settle(); await null; await null; }
+        if (i === cutAt) { const before = ran.length; q.clear(); assert.equal(ran.length, before, 'nothing that was dropped is sent'); }
+        assert.ok(q.waiting >= 0);
       }
-      for (const a of atts) { a.debt = Math.min(a.debt + a.rate / 100, 1e7); while (a.chunks.length && a.debt >= 16384) { a.debt -= 16384; a.chunks.shift()(); } }
-      t.mock.timers.tick(10);
-      for (let i = 0; i < 20; i++) await null;
+      while (open.length) { settle(); await null; await null; }
+      assert.equal(q.waiting, 0);
+      assert.deepEqual(ran, [...ran].sort((a, b) => a - b));
+      if (cutAt < 0) assert.equal(ran.length, n);
+      q.add(5, () => ran.push('later')); // given back once: there is as much room as at first
+      assert.equal(ran.at(-1), 'later');
+      assert.equal(q.waiting, 0);
     }
-    return [...atts].map((a) => a.id);
-  }
-  it('one that takes little by little is ended when another waits for it', async (t) => assert.deepEqual(await left(t, [6000, 1e9], 20_000), [1]));
-  it('two that are slow do not hold a third up either', async (t) => assert.deepEqual(await left(t, [6000, 0, 1e9], 20_000), [2]));
-  it('one alone is never ended', async (t) => assert.deepEqual(await left(t, [0], 60_000), [0]));
-  it('one that others are attached beside may be 4 MiB behind before anybody waits', () => {
-    const [slow, fast] = [{ queue: new OutputQueue() }, { queue: new OutputQueue() }];
-    slow.queue.add(MAX_WAITING_BESIDE_OTHERS - 1000, new Promise(() => {}));
-    assert.equal(slow.queue.isBehind(waitingLimit(new Set([slow, fast]))), false);
-    assert.equal(slow.queue.isBehind(waitingLimit(new Set([slow]))), true, 'alone it holds the program up sooner');
-    slow.queue.add(1000, new Promise(() => {}));
-    assert.equal(slow.queue.isBehind(waitingLimit(new Set([slow, fast]))), true);
   });
-  it('one that comes back goes on with the time for which it held others up', (t) => {
-    let now = 1000;
-    t.mock.method(performance, 'now', () => now);
+});
+
+describe('who sets the pace', () => {
+  /** A registry, a session of `owner`, and attachments that take nothing until told. */
+  function setup() {
     const reg = new SessionRegistry();
-    const s = reg.create({ owner: { username: 't', principal: 't', fingerprint: null }, kind: 'exec' });
-    const attach = (principal) => { const att = { principal, write() {}, notify() {}, exit() {} }; s.attach(att); return att; };
-    const total = (att, ms = 0) => { const since = now; now += ms; return att.queue.held.count(since); };
-    attach('a');
-    const b = attach('b');
-    assert.equal(total(b, 4000), 4000);
-    const second = attach('b');
-    assert.equal(total(second), 0, 'one beside it has its own');
-    s.detach(b); s.detach(second);
-    now += 1000;
-    const back = attach('b');
-    assert.equal(total(back, 500), 3500);
-    assert.equal(total(attach('c')), 0);
-    back.fenced = true; // its writer comes back on another connection
-    const resumed = attach('b');
-    s.detach(back);
-    assert.equal(total(resumed), 3500);
-    s.detach(resumed);
-    now += 4000;
-    assert.equal(total(attach('b')), 0, 'it goes down again');
+    const create = () => reg.create({ owner: { username: 't', principal: 'owner', fingerprint: null }, kind: 'exec' });
+    const attach = (s, principal, mode, reads = false) => {
+      const att = { principal, mode, got: 0, open: [], why: null, exits: 0, reads,
+        write(b) { this.got += b.byteLength; return this.reads ? undefined : new Promise((r) => { this.open.push(r); }); },
+        notify() {}, exit() { this.exits++; }, tooSlow(why) { this.why = why; } };
+      s.attach(att);
+      return att;
+    };
+    return { reg, create, attach };
+  }
+  const chunk = new Uint8Array(MIB / 4);
+  const push = (s, mib) => { let p; for (let i = 0; i < mib * 4; i++) p = s.push(chunk); return p; };
+  const waiting = (...atts) => atts.reduce((n, a) => n + a.queue.waiting, 0);
+
+  it('the owner, before another one that may type, and never a viewer', () => {
+    const { reg, create, attach } = setup(); const s = create(); const first = () => paceSetter(s.attachments, 'owner');
+    const viewer = attach(s, 'owner', 'readonly');
+    assert.equal(first(), undefined);
+    const guest = attach(s, 'guest', 'control');
+    assert.equal(first(), guest);
+    const owner = attach(s, 'owner', 'control');
+    assert.equal(first(), owner);
+    attach(s, 'owner', 'control');
+    assert.equal(first(), owner, 'who came first');
+    assert.ok(viewer);
     reg.closeAll();
   });
-  it('links of about the same speed stay', async (t) => assert.deepEqual(await left(t, [20_000, 18_000], 60_000), [0, 1]));
+
+  for (const [what, principal, mode] of [['a viewer', 'owner', 'readonly'], ['another user who may type', 'guest', 'control']]) {
+    it(`${what} is not waited for, and cut off at 32 MiB`, () => {
+      const { reg, create, attach } = setup(); const s = create();
+      const slow = attach(s, principal, mode); const owner = attach(s, 'owner', 'control', true);
+      assert.equal(push(s, 31), undefined);
+      assert.equal(slow.why, null);
+      assert.equal(push(s, 2), undefined);
+      assert.match(slow.why, /32 MiB/);
+      assert.deepEqual([...s.attachments], [owner]);
+      assert.ok(slow.queue.waiting <= 2 * MAX_WAITING_OUTPUT, 'only what the connection was given is left');
+      assert.equal(owner.got, 33 * MIB);
+      reg.closeAll();
+    });
+  }
+
+  it('a slow owner is waited for and stays, however fast a viewer is; so it does when its machine sleeps', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    let now = 0; t.mock.method(performance, 'now', () => now);
+    const { reg, create, attach } = setup(); const s = create();
+    const owner = attach(s, 'owner', 'control'); attach(s, 'guest', 'control', true); attach(s, 'owner', 'readonly', true);
+    const gate = push(s, 5); let open = false;
+    gate.then(() => { open = true; });
+    for (; now < 60_000; now += 200) { t.mock.timers.tick(200); for (let i = 0; i < 9; i++) await null; }
+    assert.equal(open, false);
+    assert.equal(owner.why, null);
+    owner.reads = true;
+    while (owner.open.length) { owner.open.shift()(); for (let i = 0; i < 9; i++) await null; }
+    t.mock.timers.tick(200);
+    await gate;
+    assert.equal(waiting(owner), 0);
+    reg.closeAll();
+  });
+
+  it('one that takes nothing for 5 s is passed over for a second one of the owner, until it has caught up', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    let now = 0; t.mock.method(performance, 'now', () => now);
+    const { reg, create, attach } = setup(); const s = create();
+    const asleep = attach(s, 'owner', 'control'); const here = attach(s, 'owner', 'control', true);
+    const gate = push(s, 5); let at = 0;
+    gate.then(() => { at = now; });
+    for (; now < 10_000; now += 200) { t.mock.timers.tick(200); for (let i = 0; i < 9; i++) await null; }
+    assert.ok(at >= 5000 && at < 6000, `${at} ms`);
+    assert.equal(paceSetter(s.attachments, 'owner'), here);
+    assert.equal(push(s, 5), undefined);
+    asleep.reads = true;
+    while (asleep.open.length) { asleep.open.shift()(); for (let i = 0; i < 9; i++) await null; }
+    assert.equal(paceSetter(s.attachments, 'owner'), asleep);
+    reg.closeAll();
+  });
+
+  it('there is a limit for all viewers of all sessions, also of those that are over', () => {
+    const { reg, create, attach } = setup(); const all = []; let most = 0;
+    for (let n = 0; n < 4; n++) {
+      const s = create();
+      const viewers = Array.from({ length: 10 }, () => attach(s, 'owner', 'readonly'));
+      all.push(...viewers);
+      for (let i = 0; i < 20; i++) { push(s, 1); most = Math.max(most, waiting(...all)); }
+      if (n % 2) s.finish(0);
+    }
+    assert.ok(most <= MAX_LAGGING_TOTAL + 16 * MIB, `${most}`);
+    assert.ok(all.some((a) => /a session that is over/.test(a.why)), 'who reads the rest of an ended session counts too');
+    assert.ok(all.every((a) => a.why === null || a.exits === 0));
+    assert.ok(MAX_LAGGING < MAX_LAGGING_TOTAL);
+    reg.closeAll();
+    assert.ok(waiting(...all) <= all.length * 2 * MAX_WAITING_OUTPUT);
+  });
+
+  it('nothing waits any more once a viewer, a session or the host is closed', async () => {
+    const { reg, create, attach } = setup();
+    const settle = async (a) => { while (a.open.length) { a.open.shift()(); await null; await null; } };
+    const leaves = async (end) => {
+      const s = create(); const owner = attach(s, 'owner', 'control'); const viewer = attach(s, 'guest', 'readonly');
+      const gate = push(s, 6);
+      assert.ok(gate);
+      end(s, owner, viewer);
+      await Promise.race([gate, sleep(3000).then(() => assert.fail('the program still waits'))]);
+      const given = [owner.got, viewer.got];
+      await settle(owner); await settle(viewer);
+      return { given, now: [owner.got, viewer.got], left: waiting(owner, viewer) };
+    };
+    for (const end of [(s, o, v) => { s.detach(v); s.detach(o); }, (s) => s.dispose(), () => reg.closeAll(), (s, o, v) => { s.finish(0); s.detach(v); s.detach(o); }]) {
+      const { given, now, left } = await leaves(end);
+      assert.equal(left, 0);
+      assert.deepEqual(now, given, 'nothing is sent later');
+    }
+    reg.closeAll();
+  });
 });
 
 /** A connection in message form, logged in, with what the host sends. */

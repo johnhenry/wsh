@@ -19,7 +19,7 @@ export const DEFAULT_MAX_DETACHED = 16;
 export const MAX_WRITERS = 64;
 const MAX_WRITER_ID = 64;
 import { MAX_ATTACHMENTS } from './server/constants.mjs';
-import { HeldUpOfLate, InputGate, MAX_WAITING_INPUT, OutputQueue, waitForRoom, waitingLimit } from './server/flow.mjs';
+import { InputGate, MAX_LAGGING, MAX_LAGGING_TOTAL, MAX_WAITING_BESIDE_OTHERS, MAX_WAITING_INPUT, OutputQueue, paceSetter, waitForRoom, waitingLimit, whyCutOff } from './server/flow.mjs';
 export { MAX_ATTACHMENTS };
 
 const NO_EXPIRY = new Uint8Array(8).fill(0xff);
@@ -86,7 +86,7 @@ export class ByteRing {
  * @property {string} principal - who this connection authenticated as (see `principalKey`)
  * @property {(bytes: Uint8Array) => unknown} write - live output; a promise it returns settles when the client has room for more
  * @property {OutputQueue} [queue] - what waits for it (set by `attach()` if it is not there)
- * @property {() => unknown} [tooSlow] - it has not kept up: leave, and tell the client (Close) after what is queued
+ * @property {(why: string) => unknown} [tooSlow] - it has not kept up: leave, and tell the client (Error with `why`, then Close)
  * @property {(msg: object) => unknown} notify - an ordered control message (e.g. Presence)
  * @property {(code: number) => unknown} exit - the session ended
  * @property {() => unknown} [replaced] - its writer came back on another connection: leave, and tell the client (Close)
@@ -113,7 +113,6 @@ export class HostedSession {
   detachedAt = 0;
   name;
   #timer = null;
-  #heldUp = new HeldUpOfLate();
   /** Pending while the output waits for an attachment. @type {Promise<void> | null} */
   #gate = null;
   /** Input that the process has not taken yet, whoever sent it. */
@@ -135,28 +134,39 @@ export class HostedSession {
 
   /**
    * Output from the process: retained in the ring, delivered to every attachment.
-   * @returns {Promise<void> | undefined} while an attachment is behind: settles when the process may go on
+   * @returns {Promise<void> | undefined} while the one who sets the pace is behind: settles when the process may go on
    */
   push(bytes) {
     this.lastActivity = Date.now();
     this.ring.push(bytes);
-    const limit = waitingLimit(this.attachments);
-    let behind = false;
-    for (const a of this.attachments) { a.queue.add(bytes.byteLength, a.write(bytes)); behind ||= a.queue.isBehind(limit); }
-    if (behind) this.#gate ??= waitForRoom(this.attachments, (a) => this.#endSlow(a)).finally(() => { this.#gate = null; });
+    for (const a of this.attachments) a.queue.add(bytes.byteLength, () => a.write(bytes));
+    this.registry._cutOffLagging(this);
+    const first = paceSetter(this.attachments, this.owner.principal);
+    if (first?.queue.isBehind(waitingLimit(this.attachments))) {
+      this.#gate ??= waitForRoom(this.attachments, this.owner.principal).finally(() => { this.#gate = null; });
+    }
     return this.#gate ?? undefined;
   }
 
-  #endSlow(a) {
-    this.registry.log(`session ${this.id}: ending the attachment of connection ${a.connId}, which has not kept up`);
-    try { a.tooSlow?.(); } catch { /* its connection is gone */ }
+  /** Those that nobody waits for. */
+  lagging() {
+    const first = paceSetter(this.attachments, this.owner.principal);
+    return [...this.attachments].filter((a) => a !== first);
+  }
+
+  /** End an attachment that is too far behind. What waits for it is dropped. */
+  cutOff(a) {
+    const what = this.attachments.has(a) ? `session ${this.id}` : 'a session that is over';
+    const why = whyCutOff(what, a.queue.waiting);
+    this.registry.log(`connection ${a.connId} ${why}`);
+    a.queue.clear();
+    try { a.tooSlow?.(why); } catch { /* its connection is gone */ }
     this.detach(a);
   }
 
-  /** End every attachment that is behind: the process cannot be made to wait. */
+  /** Cut off whoever the process would have to wait for: it cannot be made to. */
   endBehind() {
-    const limit = waitingLimit(this.attachments);
-    for (const a of [...this.attachments]) if (a.queue.isBehind(limit)) this.#endSlow(a);
+    for (let a; (a = paceSetter(this.attachments, this.owner.principal))?.queue.isBehind(waitingLimit(this.attachments));) this.cutOff(a);
   }
 
   /**
@@ -217,7 +227,6 @@ export class HostedSession {
 
   attach(att) {
     att.queue ??= new OutputQueue();
-    if (!this.attachments.has(att)) this.#heldUp.keep([...this.attachments].filter((a) => !a.fenced), att.principal, att.queue);
     this.attachments.add(att);
     this.state = 'attached';
     this.#clearTimer();
@@ -225,6 +234,8 @@ export class HostedSession {
   }
 
   detach(att) {
+    att.queue?.clear();
+    this.registry._dropRest(att);
     if (!this.attachments.delete(att)) return;
     this.broadcastPresence();
     if (this.attachments.size === 0) this.#markDetached();
@@ -238,7 +249,7 @@ export class HostedSession {
   broadcastPresence(except) {
     if (this.attachments.size === 0) return;
     const msg = { attachments: this.roster() };
-    for (const a of this.attachments) if (a !== except) a.notify(msg);
+    for (const a of this.attachments) if (a !== except) a.queue.add(0, () => a.notify(msg));
   }
 
   /** The process ended. Everyone attached hears Exit + Close; the record lingers for late resumes. */
@@ -247,8 +258,9 @@ export class HostedSession {
     this.exitCode = code;
     this.state = 'exited';
     const att = [...this.attachments];
+    this.registry._keepRests(this);
     this.attachments.clear();
-    for (const a of att) a.exit(code);
+    for (const a of att) a.queue.add(0, () => a.exit(code));
     this.#markDetached();
   }
 
@@ -260,6 +272,8 @@ export class HostedSession {
   dispose() {
     this.disposed = true;
     this.#clearTimer();
+    for (const a of this.attachments) a.queue.clear();
+    this.attachments.clear();
     this.registry._forget(this);
     if (this.state !== 'exited') {
       this.kill();
@@ -291,6 +305,8 @@ export class HostedSession {
 export class SessionRegistry {
   /** @type {Map<string, HostedSession>} */
   #sessions = new Map();
+  /** Who still reads the output of a session that is over. @type {Map<Attachment, HostedSession>} */
+  #rests = new Map();
 
   constructor({ detachTtlMs = DEFAULT_DETACH_TTL_MS, maxDetached = DEFAULT_MAX_DETACHED, ringBytes = DEFAULT_RING_BYTES, log = () => {} } = {}) {
     this.detachTtlMs = detachTtlMs;
@@ -337,10 +353,36 @@ export class SessionRegistry {
   /** Kill everything (server shutdown). */
   closeAll() {
     for (const s of [...this.#sessions.values()]) s.dispose();
+    for (const a of this.#rests.keys()) a.queue.clear();
+    this.#rests.clear();
   }
 
   _forget(session) {
     this.#sessions.delete(session.id);
+  }
+
+  /** `session` is over: what waits for its viewers stays in the total. */
+  _keepRests(session) {
+    for (const a of this.#rests.keys()) if (a.queue.waiting === 0) this.#rests.delete(a);
+    for (const a of session.lagging()) if (a.queue.waiting > 0) this.#rests.set(a, session);
+  }
+
+  _dropRest(att) { this.#rests.delete(att); }
+
+  /** Cut off those of `session` that are too far behind; and while too much waits for all on the host, whoever is furthest behind. */
+  _cutOffLagging(session) {
+    const waiting = (all) => all.reduce((n, a) => n + a.queue.waiting, 0);
+    const mine = session.lagging();
+    if (waiting(mine) <= MAX_WAITING_BESIDE_OTHERS) return;
+    for (const a of mine) if (a.queue.isBehind(MAX_LAGGING)) session.cutOff(a);
+    const all = new Map(this.#rests);
+    for (const s of this.#sessions.values()) for (const a of s.lagging()) all.set(a, s);
+    const furthest = [...all.keys()].sort((a, b) => a.queue.waiting - b.queue.waiting);
+    for (let total = waiting(furthest); total > MAX_LAGGING_TOTAL;) {
+      const a = furthest.pop();
+      total -= a.queue.waiting;
+      all.get(a).cutOff(a);
+    }
   }
 
   /** Keep at most `maxDetached` unattended sessions: the longest-detached are killed first. */

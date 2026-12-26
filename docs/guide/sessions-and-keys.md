@@ -61,13 +61,15 @@ handler gets that first part only, nothing that came later (it would look like a
 terminal (`kind: 'pty'`) goes on after the gap with what comes once the handler is set, so that it stays usable. The reason is
 `'output-incomplete'` also when `onData` is never set, unless the session is read with `read()`. For a missing `onStderr` it is only said once the handler is set.
 
-On both hosts (the Rust `wsh-server` and `createWshServer`) a command waits when its output is not read, as over `ssh`: a client that is attached and does not read holds it up. When
-several clients are attached and one of them has not kept up, that one is detached (its session closes without an exit status) and the others go
-on. It may be 4 MiB behind without anybody waiting. Past that, the time in which the others have read everything and wait for it is added up, goes
-down again while they do not, and may not pass 5 s. So a client on a slow link can fall behind for a while, but one that is always less than half as
-fast as another is detached in the end, when there is that much output. A user that leaves and comes back goes on with the time it had. A client that is attached alone is waited for however long it takes. With nobody attached, the command runs on.
+On both hosts (the Rust `wsh-server` and `createWshServer`) a command waits when its output is not read, as over `ssh`. When several clients are attached to a session, one of them sets the
+pace: a client that may type, one of the user who owns the session if there is any. Among several it is the one that attached first. If it reads slowly, the command is slow. It is never detached for that.
 
-A client whose machine sleeps or has lost its network is still attached, and holds a command with much output up, until TCP gives up: about 15
+Nobody waits for the others: read-only clients, and further ones that may type. One that is more than 32 MiB behind is detached. It gets a server error that says
+why (`client.onError`), and its session closes without an exit status. It can attach again and begins with the output that the session retains. When more than
+256 MiB wait for such clients on the whole server, the one that is furthest behind is detached. With only read-only clients attached, or nobody, the command runs on.
+
+A client whose machine sleeps or has lost its network is still attached. If it sets the pace, it holds a command with much output up. When it has taken nothing for
+5 s and the same user has another client attached that may type, that one sets the pace until the first has caught up. Otherwise the command waits until TCP gives up: about 15
 minutes on Linux when data was on its way, and about 2 hours when none was (keepalive, the system's settings). Closing the client, or detaching, lets
 the command go on at once.
 

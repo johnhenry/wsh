@@ -45,7 +45,7 @@ import { HOST_KEY_PREFIX, HOST_KEY_SIG_PREFIX, findClientNonce, hostKeyProofMess
 import { checkKeyRequest } from '../key-options.mjs';
 import { resolveUsernamePattern, usernameAllowed } from './username.mjs';
 import { SHARES_FEATURE, createShareSession } from '../shares.mjs';
-import { allTaken, Fifo, InputGate, InputShare, INPUT_WINDOW, MAX_WAITING_INPUT, QUEUED_MESSAGE_COST, STREAM_WINDOW, TOO_MUCH_INPUT } from './flow.mjs';
+import { allTaken, Fifo, InputGate, InputShare, INPUT_WINDOW, MAX_WAITING_INPUT, NOT_KEPT_UP, QUEUED_MESSAGE_COST, STREAM_WINDOW, TOO_MUCH_INPUT } from './flow.mjs';
 import { ptyInput, ptyOutput } from './pty-io.mjs';
 
 export const STREAM_ANNOUNCE = 'stream-announce';
@@ -1242,7 +1242,10 @@ export function createConnectionFactory(cfg) {
           channels.get(channelId)?.detach?.();
           void enqueue(() => send(closeMsg({ channelId })));
         },
-        tooSlow() { this.replaced(); },
+        tooSlow(why) {
+          void enqueue(() => send(errorMsg({ code: NOT_KEPT_UP, message: why })));
+          this.replaced();
+        },
       };
     }
 
@@ -1449,8 +1452,9 @@ export function createConnectionFactory(cfg) {
           exit: (code) => closeStream(code),
           flush: () => wq,
           replaced() { ch.detach(); void send(closeMsg({ channelId })); },
-          tooSlow() {
+          tooSlow(why) {
             channels.delete(channelId);
+            void send(errorMsg({ code: NOT_KEPT_UP, message: why }));
             const s = stream;
             void wq.then(() => s?.close()).catch(() => {}).then(() => send(closeMsg({ channelId })));
           },

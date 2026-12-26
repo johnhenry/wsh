@@ -9,10 +9,17 @@ export const MAX_WAITING_OUTPUT = 256 * 1024;
 export const MAX_WAITING_BESIDE_OTHERS = 4 * 1024 * 1024;
 /** Output that may wait when the program cannot be paused (an injected pty without `pause()`). */
 export const MAX_UNPAUSED_OUTPUT = 32 * 1024 * 1024;
-/** How long, all told, one attachment may hold up others that have read everything. Past it that attachment is ended. */
-export const MAX_HOLDING_UP_MS = 5000;
-/** How often a wait for an attachment looks at who else is attached. */
+/** How far an attachment that nobody waits for may be behind before it is cut off, and how much may wait for all of those on a host. */
+export const MAX_LAGGING = 32 * 1024 * 1024;
+export const MAX_LAGGING_TOTAL = 256 * 1024 * 1024;
+/** One that is waited for and has taken nothing for this long is passed over, if its user has another one attached. */
+export const MAX_WITHOUT_A_SIGN_MS = 5000;
+/** How often a wait for an attachment looks at who is attached. */
 const LOOK_AGAIN_MS = 200;
+/** `Error.code` for a client that was cut off because it was too far behind. */
+export const NOT_KEPT_UP = 6;
+/** @param {string} what @param {number} behind */
+export const whyCutOff = (what, behind) => `detached from ${what}: ${Math.floor(behind / 1048576)} MiB of its output waited for this client, which did not keep up`;
 
 /** How much a client may send on the control stream ahead of what was handled, or taken by the programs. */
 export const INPUT_WINDOW = 4 * 1024 * 1024;
@@ -38,85 +45,82 @@ const GATHERED_BYTES = 16 * 1024;
 
 const isThenable = (p) => typeof p?.then === 'function';
 
-/** For how long an attachment has held up others, in ms. It goes down again in the time in which it does not. */
-class HeldUp {
-  total = 0;
-  #until = performance.now();
-
-  /** The time from `since` to now is added. Returns the total. */
-  count(since = performance.now()) {
-    const now = performance.now();
-    this.total = Math.max(0, this.total - Math.max(0, since - this.#until));
-    this.total += now - Math.max(since, this.#until);
-    this.#until = now;
-    return this.total;
-  }
-}
-
-/**
- * That time for the attachments of one session, and those of late: a user that comes back goes on with what an earlier attachment of it
- * has. Leaving does not make it nothing.
- */
-export class HeldUpOfLate {
-  /** @type {{ user: unknown, held: HeldUp }[]} */
-  #all = [];
-  /** @param {Iterable<{ queue: OutputQueue }>} live - who is attached now @param {unknown} user @param {OutputQueue} queue - the new one */
-  keep(live, user, queue) {
-    const inUse = new Set([...live].map((a) => a.queue.held));
-    this.#all = this.#all.filter(({ held }) => inUse.has(held) || held.count() > 0);
-    const mine = this.#all.filter((h) => h.user === user && !inUse.has(h.held)).sort((a, b) => b.held.total - a.held.total);
-    if (mine.length) queue.held = mine[0].held; else this.#all.push({ user, held: queue.held });
-  }
-}
-
-/** The output on its way to one attachment: how much of it waits, and for how long it has held up others. */
+/** The output on its way to one attachment. What the connection has not been given yet can still be dropped. */
 export class OutputQueue {
   waiting = 0;
   /** Called whenever something was taken. @type {(() => void) | null} */
   onTaken = null;
-  held = new HeldUp();
+  #next = new Fifo();
+  #given = 0;
+  #lastSign = 0;
+  #passedOver = false;
 
-  /** `bytes` wait until `sent` settles. */
-  add(bytes, sent) {
-    if (!isThenable(sent)) return;
+  /** Call `run` after everything before it; `bytes` wait until the promise it returns settles. */
+  add(bytes, run) {
     const cost = bytes + MESSAGE_COST;
+    if (this.waiting === 0) this.#lastSign = performance.now();
     this.waiting += cost;
-    const done = () => { this.waiting -= cost; this.onTaken?.(); };
-    sent.then(done, done);
+    this.#next.push({ cost, run });
+    this.#give();
+  }
+
+  #give() {
+    while (!this.#next.isEmpty && this.#given < MAX_WAITING_OUTPUT) {
+      const { cost, run } = this.#next.shift();
+      const done = () => { this.waiting -= cost; this.#lastSign = performance.now(); };
+      let sent;
+      try { sent = run(); } catch { /* its connection is gone */ }
+      if (!isThenable(sent)) { done(); continue; }
+      this.#given += cost;
+      const settled = () => { done(); this.#given -= cost; this.#give(); this.onTaken?.(); };
+      sent.then(settled, settled);
+    }
+  }
+
+  /** Drop what the connection has not been given. */
+  clear() {
+    for (let piece; (piece = this.#next.shift());) this.waiting -= piece.cost;
+    this.onTaken?.();
   }
 
   isBehind(limit) { return this.waiting > limit; }
   hasRoom(limit) { return this.waiting <= limit / 2; }
-  get isIdle() { return this.waiting === 0; }
+  /** Whether it has taken nothing for so long that it is passed over. It stays so until it has room again. */
+  isPassedOver(limit) {
+    if (this.hasRoom(limit)) this.#passedOver = false;
+    else if (this.isBehind(limit) && performance.now() - this.#lastSign > MAX_WITHOUT_A_SIGN_MS) this.#passedOver = true;
+    return this.#passedOver;
+  }
 }
 
-/** How much may wait for one of `attachments` before the program waits for it: one that is alone holds it up early. */
+/** How much may wait for the one of `attachments` that sets the pace before the program waits for it: one that is alone holds it up early. */
 export const waitingLimit = (attachments) => (attachments.size > 1 ? MAX_WAITING_BESIDE_OTHERS : MAX_WAITING_OUTPUT);
 
 /**
- * Wait until the attachments that are behind have room. One that alone holds others up, and does so for more than `MAX_HOLDING_UP_MS` all
- * told, is ended; while no other has read everything, it is waited for however long it takes.
- * @param {Set<{ queue: OutputQueue }>} attachments - live: who leaves is not waited for
- * @param {(att: any) => void} end - ends one attachment (and removes it from the set)
+ * Whom the program waits for: one that controls the session, of the principal it belongs to, or, when none of these is attached, of another
+ * one. Among several it is the one that came first; but one that takes nothing at all for a while (its machine sleeps) is passed over until
+ * it has caught up. Nobody is waited for when only viewers are attached.
+ * @param {Set<{ mode: string, principal: string, queue: OutputQueue }>} attachments @param {string} owner
  */
-export async function waitForRoom(attachments, end) {
-  let waited = [...attachments].filter((a) => a.queue.isBehind(waitingLimit(attachments)));
-  for (;;) {
+export function paceSetter(attachments, owner) {
+  const controls = [...attachments].filter((a) => a.mode === 'control');
+  const owners = controls.filter((a) => a.principal === owner);
+  const ranked = owners.length ? owners : controls;
+  return ranked.find((a) => !a.queue.isPassedOver(waitingLimit(attachments))) ?? ranked[0];
+}
+
+/** Wait until the one who sets the pace is not behind. That can become another one meanwhile, or nobody. */
+export async function waitForRoom(attachments, owner) {
+  for (let waited; ;) {
+    const a = paceSetter(attachments, owner);
     const limit = waitingLimit(attachments);
-    waited = waited.filter((a) => attachments.has(a) && !a.queue.hasRoom(limit));
-    if (waited.length === 0) return;
-    const others = [...attachments].filter((a) => !waited.includes(a));
-    const holdingUp = others.some((a) => a.queue.isIdle);
-    const since = performance.now();
-    const watched = holdingUp ? waited : [...waited, ...others];
+    if (!a || (a === waited ? a.queue.hasRoom(limit) : !a.queue.isBehind(limit))) return;
+    waited = a;
     await new Promise((resolve) => {
       const timer = setTimeout(resolve, LOOK_AGAIN_MS);
-      const wake = () => { clearTimeout(timer); resolve(); };
-      for (const a of watched) a.queue.onTaken = () => { if (waited.includes(a) ? a.queue.hasRoom(limit) : a.queue.isIdle) wake(); };
+      a.queue.onTaken = () => { if (a.queue.hasRoom(limit)) { clearTimeout(timer); resolve(); } };
     });
-    for (const a of watched) a.queue.onTaken = null;
-    if (!holdingUp) continue;
-    for (const a of waited) if (a.queue.held.count(since) > MAX_HOLDING_UP_MS && !a.queue.hasRoom(limit) && attachments.has(a)) end(a);
+    a.queue.onTaken = null;
   }
 }
 
