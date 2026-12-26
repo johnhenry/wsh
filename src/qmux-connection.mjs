@@ -525,6 +525,7 @@ export class QMuxConnection {
     try {
       records = this.#decoder.feed(chunk);
     } catch (err) {
+      if (err instanceof QMuxProtocolError) this.#closeLocally(err.errorCode, err.message);
       this.#emitError(err);
       return;
     }

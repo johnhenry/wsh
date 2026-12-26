@@ -1,0 +1,97 @@
+{
+  "version": 1,
+  "description": "Which address a rule that is an address or a CIDR block opens, when the address is not public and so needs one: `allow` of checkAddress in @johnhenry/wsh/address-guard and an address or block of the gateway-rule class (spec/hostport.md) in crates/wsh-core/src/gateway/policy.rs, both asked for the address itself. `permitted` is the whole answer, so a public address is permitted by the Node guard whatever the rule: the rows with one are those where the rule covers it. `refused` are texts neither reads as a rule: an address written as IPv4-mapped with a prefix below /96, which is the IPv6 block around it and not the IPv4 block it looks like.",
+  "refused": ["::ffff:10.0.0.0/8", "::ffff:a00:0/8", "::ffff:0:0/95", "::ffff:0:0/0", "::ffff:127.0.0.1/32", "::FFFF:192.168.0.0/16", "0:0:0:0:0:ffff:10.0.0.0/24"],
+  "groups": [
+    {
+      "name": "an IPv4-mapped address is the IPv4 address it carries, for the address and for the rule",
+      "vectors": [
+        { "rule": "::/0", "address": "::ffff:127.0.0.1", "permitted": false },
+        { "rule": "::/0", "address": "::ffff:10.0.0.1", "permitted": false },
+        { "rule": "::/0", "address": "::ffff:169.254.169.254", "permitted": false },
+        { "rule": "::/0", "address": "::ffff:7f00:1", "permitted": false },
+        { "rule": "::/1", "address": "::ffff:127.0.0.1", "permitted": false },
+        { "rule": "::/64", "address": "::ffff:10.0.0.1", "permitted": false },
+        { "rule": "::/95", "address": "::ffff:10.0.0.1", "permitted": false },
+        { "rule": "::fffe:0:0/95", "address": "::ffff:10.0.0.1", "permitted": false },
+        { "rule": "::ffff:0:0/96", "address": "::ffff:127.0.0.1", "permitted": true },
+        { "rule": "::ffff:0:0/96", "address": "127.0.0.1", "permitted": true },
+        { "rule": "::ffff:0:0/96", "address": "::1", "permitted": false },
+        { "rule": "::ffff:0:0/96", "address": "fd00::1", "permitted": false },
+        { "rule": "::ffff:10.0.0.0/104", "address": "10.9.9.9", "permitted": true },
+        { "rule": "::ffff:10.0.0.0/104", "address": "::ffff:10.9.9.9", "permitted": true },
+        { "rule": "::ffff:10.0.0.0/104", "address": "127.0.0.1", "permitted": false },
+        { "rule": "10.0.0.0/8", "address": "::ffff:10.0.0.1", "permitted": true },
+        { "rule": "10.0.0.0/8", "address": "::ffff:127.0.0.1", "permitted": false },
+        { "rule": "0.0.0.0/0", "address": "::ffff:127.0.0.1", "permitted": true },
+        { "rule": "0.0.0.0/0", "address": "::1", "permitted": false },
+        { "rule": "127.0.0.1", "address": "::ffff:127.0.0.1", "permitted": true },
+        { "rule": "::ffff:127.0.0.1", "address": "127.0.0.1", "permitted": true },
+        { "rule": "::ffff:127.0.0.1", "address": "::ffff:7f00:1", "permitted": true },
+        { "rule": "::ffff:127.0.0.1", "address": "127.0.0.2", "permitted": false }
+      ]
+    },
+    {
+      "name": "a block that is wider than the NAT64 prefix does not open the IPv4 addresses behind it that are not public",
+      "vectors": [
+        { "rule": "::/0", "address": "64:ff9b::a00:1", "permitted": false },
+        { "rule": "::/0", "address": "64:ff9b::7f00:1", "permitted": false },
+        { "rule": "::/0", "address": "64:ff9b::a9fe:a9fe", "permitted": false },
+        { "rule": "64:ff9b::/95", "address": "64:ff9b::a00:1", "permitted": false },
+        { "rule": "64::/16", "address": "64:ff9b::a00:1", "permitted": false },
+        { "rule": "::/0", "address": "64:ff9b::808:808", "permitted": true },
+        { "rule": "64:ff9b::/96", "address": "64:ff9b::a00:1", "permitted": true },
+        { "rule": "64:ff9b::a00:0/104", "address": "64:ff9b::a01:203", "permitted": true },
+        { "rule": "64:ff9b::a00:0/104", "address": "64:ff9b::7f00:1", "permitted": false },
+        { "rule": "64:ff9b::a00:1", "address": "64:ff9b::a00:1", "permitted": true },
+        { "rule": "10.0.0.0/8", "address": "64:ff9b::a00:1", "permitted": false }
+      ]
+    },
+    {
+      "name": "the same for local-use NAT64, whose addresses are never public",
+      "vectors": [
+        { "rule": "::/0", "address": "64:ff9b:1::a00:1", "permitted": false },
+        { "rule": "::/0", "address": "64:ff9b:1::7f00:1", "permitted": false },
+        { "rule": "::/0", "address": "64:ff9b:1::808:808", "permitted": false },
+        { "rule": "::/0", "address": "64:ff9b:1:ffff:ffff:ffff:ffff:ffff", "permitted": false },
+        { "rule": "64:ff9b::/32", "address": "64:ff9b:1::a00:1", "permitted": false },
+        { "rule": "64:ff9b::/47", "address": "64:ff9b:1::a00:1", "permitted": false },
+        { "rule": "64:ff9b:1::/48", "address": "64:ff9b:1::a00:1", "permitted": true },
+        { "rule": "64:ff9b:1:2::/96", "address": "64:ff9b:1:2::a00:1", "permitted": true },
+        { "rule": "64:ff9b:1:2::/96", "address": "64:ff9b:1:3::a00:1", "permitted": false },
+        { "rule": "64:ff9b:1::a00:1", "address": "64:ff9b:1::a00:1", "permitted": true },
+        { "rule": "64:ff9b:1::/48", "address": "64:ff9b::a00:1", "permitted": false },
+        { "rule": "::/0", "address": "64:ff9b:2::1", "permitted": true }
+      ]
+    },
+    {
+      "name": "the same for 6to4",
+      "vectors": [
+        { "rule": "::/0", "address": "2002:a00:1::", "permitted": false },
+        { "rule": "::/0", "address": "2002:7f00:1::1", "permitted": false },
+        { "rule": "2000::/3", "address": "2002:a9fe:a9fe::1", "permitted": false },
+        { "rule": "2002::/15", "address": "2002:a00:1::1", "permitted": false },
+        { "rule": "2000::/3", "address": "2002:808:808::1", "permitted": true },
+        { "rule": "2002::/16", "address": "2002:a00:1::1", "permitted": true },
+        { "rule": "2002:a00::/24", "address": "2002:a01:203::1", "permitted": true },
+        { "rule": "2002:a00::/24", "address": "2002:7f00:1::1", "permitted": false },
+        { "rule": "2002:a00:1::1", "address": "2002:a00:1::1", "permitted": true },
+        { "rule": "10.0.0.0/8", "address": "2002:a00:1::1", "permitted": false }
+      ]
+    },
+    {
+      "name": "everything else in a block is opened, whatever its class",
+      "vectors": [
+        { "rule": "::/0", "address": "::1", "permitted": true },
+        { "rule": "::/0", "address": "fd00::1", "permitted": true },
+        { "rule": "::/0", "address": "fe80::1", "permitted": true },
+        { "rule": "::/0", "address": "2606:2800::1", "permitted": true },
+        { "rule": "fc00::/7", "address": "fd00::1", "permitted": true },
+        { "rule": "fc00::/7", "address": "::1", "permitted": false },
+        { "rule": "10.0.0.0/8", "address": "10.0.0.1", "permitted": true },
+        { "rule": "0.0.0.0/0", "address": "127.0.0.1", "permitted": true },
+        { "rule": "64:ff9b:1::/48", "address": "64:ff9b:1::7f00:1", "permitted": true }
+      ]
+    }
+  ]
+}

@@ -226,3 +226,53 @@ describe('RpcChannel semantics', () => {
     assert.deepEqual(notes, [['whatever', [1]]]);
   });
 });
+
+describe('RpcChannel: a peer that sends and does not read', () => {
+  /** A channel whose writes complete only once `go()` was called. */
+  function unread(opts = {}) {
+    let open; const gate = new Promise((r) => { open = r; });
+    let written = 0; let closed = false; let why = null;
+    const ch = new RpcChannel({ write: async () => { await gate; written++; }, close: async () => { closed = true; }, ...opts });
+    ch.onClose = (r) => { why = r; };
+    return { ch, go: () => open(), inject: (m) => ch.feed(cborEncode(m)), get written() { return written; }, get closed() { return closed; }, get why() { return why; } };
+  }
+  const kinds = {
+    'an unknown method': (i) => ({ jsonrpc: '2.0', id: i, method: 'nope' }),
+    'an invalid message': () => ({ hello: 1 }),
+    'an invalid id': () => ({ jsonrpc: '2.0', id: true, method: 'quick' }),
+    'a request past maxInflight': (i) => ({ jsonrpc: '2.0', id: i, method: 'never' }),
+    'a request that is answered at once': (i) => ({ jsonrpc: '2.0', id: i, method: 'quick' }),
+  };
+  for (const [what, message] of Object.entries(kinds)) {
+    it(`${what}, without end: the channel is closed once too many replies wait`, async () => {
+      const u = unread();
+      u.ch.onRequest('never', () => new Promise(() => {}));
+      u.ch.onRequest('quick', () => 1);
+      let n = 0;
+      for (; n < 60_000 && !u.why; n++) { u.inject(message(n)); if (n % 32 === 31) await tick(); }
+      assert.equal(u.why, 'replies-not-read');
+      assert.ok(n > 10_000 && n < 17_000, String(n));
+    });
+  }
+
+  it('the same requests from a peer that reads are all answered', async () => {
+    const { ch, sent, inject } = raw();
+    for (let i = 0; i < 40_000; i++) { inject({ jsonrpc: '2.0', id: i, method: 'nope' }); if (i % 256 === 255) await tick(); }
+    await tick();
+    assert.deepEqual([ch.closed, sent.length], [false, 40_000]);
+  });
+
+  it('large answers that wait are bounded: past what maxInflight answers could be, a request is refused and not run', async () => {
+    const max = 64 * 1024; const u = unread({ maxMessageBytes: max, maxInflight: 200 });
+    let ran = 0;
+    u.ch.onRequest('big', () => { ran++; return new Uint8Array(max - 100); });
+    for (let i = 0; i < 1000; i++) { u.inject({ jsonrpc: '2.0', id: i, method: 'big' }); if (i % 50 === 49) await tick(); }
+    assert.ok(ran >= 200 && ran < 420, String(ran));
+    assert.equal(u.ch.closed, false);
+    u.go(); // the peer reads again: served as before
+    for (let i = 0; i < 100 && u.written < 1000; i++) await tick(5);
+    u.inject({ jsonrpc: '2.0', id: 5000, method: 'big' });
+    await tick(5);
+    assert.deepEqual([u.written, ran >= 201], [1001, true]);
+  });
+});

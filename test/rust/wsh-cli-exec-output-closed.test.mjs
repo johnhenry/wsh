@@ -7,7 +7,7 @@ import { describe, it, before, after } from 'node:test';
 import './helpers/guard.mjs';
 import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -80,5 +80,21 @@ describe('the Rust wsh when nobody reads its output any more', () => {
   it('returns the status of a command that had ended', async () => {
     const r = await readOnce('echo one; sleep 1; echo two; exit 3');
     assert.deepEqual([r.signal, r.code, r.stderr], [null, 3, '']);
+  });
+
+  it('output that could not be written is no success, though the command was one', { skip: !existsSync('/dev/full') && 'no /dev/full here' }, async () => {
+    const run = (command) => new Promise((resolve) => {
+      const full = openSync('/dev/full', 'w');
+      const proc = spawn(WSH_BIN, [...base, command], { env, stdio: ['ignore', full, 'pipe'] });
+      closeSync(full);
+      let stderr = '';
+      proc.stderr.on('data', (d) => { stderr += d; });
+      const timer = setTimeout(() => proc.kill('SIGKILL'), 15_000);
+      proc.once('close', (code, signal) => { clearTimeout(timer); resolve({ code, signal, stderr }); });
+    });
+    const ok = await run('echo hi');
+    assert.deepEqual([ok.code, ok.signal], [255, null]);
+    assert.match(ok.stderr, /failed (writing|flushing)/);
+    assert.equal((await run('echo hi; exit 3')).code, 3);
   });
 });

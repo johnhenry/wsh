@@ -90,10 +90,51 @@ struct Pending {
     cancelled: bool,
 }
 
+/// What a chunk of input costs beside its bytes while it waits.
+const INPUT_COST: usize = 128;
+/// Input that may wait for a channel on a stream, at the least (more with larger messages, see [`input_limit`]).
+const MIN_INPUT_LIMIT: usize = 8 * 1024 * 1024;
+
+/// Bytes of input that may wait for a channel: what every request in flight could carry.
+fn input_limit(cfg: ChannelConfig) -> usize {
+    cfg.max_inflight
+        .saturating_mul(cfg.max_message_bytes)
+        .max(MIN_INPUT_LIMIT)
+}
+
+/// The input of a channel on a stream. The channel takes no more in while its answers are not read, and a
+/// stream hands on what it gets, so what waits is counted: past `limit` the channel is closed.
+#[derive(Clone)]
+struct BoundInput {
+    tx: mpsc::UnboundedSender<Input>,
+    waiting: Arc<AtomicUsize>,
+    limit: usize,
+    /// The task that writes the answers, which may be waiting for a peer that never reads.
+    writer: tokio::task::AbortHandle,
+}
+
+impl BoundInput {
+    fn data(&self, data: Vec<u8>) {
+        let cost = data.len() + INPUT_COST;
+        let before = self.waiting.fetch_add(cost, Ordering::Relaxed);
+        if before > self.limit {
+            return; // closing
+        }
+        if before + cost > self.limit {
+            debug!("rpc channel: the peer sends and does not read; closing it");
+            // The channel waits on the writer: release it, so that it gets to the `Violation`.
+            self.writer.abort();
+            let _ = self.tx.send(Input::Violation);
+            return;
+        }
+        let _ = self.tx.send(Input::Data(data));
+    }
+}
+
 /// What the connection knows about an open channel.
 enum Channel {
     Pending,
-    Bound(mpsc::UnboundedSender<Input>),
+    Bound(BoundInput),
     /// Virtual data mode: no stream; the credit link meters the bytes in both directions.
     Virtual {
         tx: mpsc::UnboundedSender<Input>,
@@ -402,7 +443,6 @@ impl RpcSessions {
         let channel_id = p.channel_id;
         let (in_tx, in_rx) = mpsc::unbounded_channel();
         let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(32);
-        self.channels.insert(channel_id, Channel::Bound(in_tx));
         self.streams.insert(stream_id, channel_id);
 
         let writer_qmux = qmux.clone();
@@ -417,10 +457,38 @@ impl RpcSessions {
             max_message_bytes: settings.max_message_bytes,
             max_inflight: settings.max_inflight,
         };
+        let input = BoundInput {
+            tx: in_tx,
+            waiting: Arc::new(AtomicUsize::new(0)),
+            limit: input_limit(cfg),
+            writer: writer.abort_handle(),
+        };
+        self.channels
+            .insert(channel_id, Channel::Bound(input.clone()));
+        let consumed: Consumed = {
+            let waiting = input.waiting.clone();
+            Box::new(move |n| {
+                waiting.fetch_sub(n + INPUT_COST, Ordering::Relaxed);
+            })
+        };
+        let overrun = {
+            let (waiting, limit) = (input.waiting.clone(), input.limit);
+            Box::new(move || waiting.load(Ordering::Relaxed) > limit)
+                as Box<dyn Fn() -> bool + Send + Sync>
+        };
+        drop(input);
         let qmux = qmux.clone();
         let live = self.live.clone();
         tokio::spawn(async move {
-            let ended = channel::run(cfg, Arc::new(p.protocol), in_rx, out_tx).await;
+            let ended = channel::run_metered(
+                cfg,
+                Arc::new(p.protocol),
+                in_rx,
+                out_tx,
+                Some(consumed),
+                Some(overrun),
+            )
+            .await;
             // Let what was queued reach the wire (bounded: the peer may be gone).
             let _ = tokio::time::timeout(Duration::from_secs(1), writer).await;
             match &ended {
@@ -459,9 +527,9 @@ impl RpcSessions {
         true
     }
 
-    fn input(&self, stream_id: u64) -> Option<&mpsc::UnboundedSender<Input>> {
+    fn input(&self, stream_id: u64) -> Option<&BoundInput> {
         match self.channels.get(self.streams.get(&stream_id)?) {
-            Some(Channel::Bound(tx)) => Some(tx),
+            Some(Channel::Bound(input)) => Some(input),
             _ => None,
         }
     }
@@ -469,8 +537,8 @@ impl RpcSessions {
     /// Bytes arrived on a bound stream. Returns false if the stream is not an rpc stream.
     pub fn on_stream_data(&self, stream_id: u64, data: Vec<u8>) -> bool {
         match self.input(stream_id) {
-            Some(tx) => {
-                let _ = tx.send(Input::Data(data));
+            Some(input) => {
+                input.data(data);
                 true
             }
             None => false,
@@ -479,8 +547,8 @@ impl RpcSessions {
 
     pub fn on_stream_end(&self, stream_id: u64) -> bool {
         match self.input(stream_id) {
-            Some(tx) => {
-                let _ = tx.send(Input::End);
+            Some(input) => {
+                let _ = input.tx.send(Input::End);
                 true
             }
             None => false,
@@ -489,8 +557,8 @@ impl RpcSessions {
 
     pub fn on_stream_reset(&self, stream_id: u64) -> bool {
         match self.input(stream_id) {
-            Some(tx) => {
-                let _ = tx.send(Input::Reset);
+            Some(input) => {
+                let _ = input.tx.send(Input::Reset);
                 true
             }
             None => false,
@@ -502,8 +570,8 @@ impl RpcSessions {
     pub fn on_close(&mut self, channel_id: u32) -> bool {
         match self.channels.remove(&channel_id) {
             None => false,
-            Some(Channel::Bound(tx)) => {
-                let _ = tx.send(Input::Kill);
+            Some(Channel::Bound(input)) => {
+                let _ = input.tx.send(Input::Kill);
                 self.streams.retain(|_, c| *c != channel_id);
                 true
             }
@@ -922,6 +990,134 @@ mod tests {
             super::super::get(super::super::get(&r, "error").unwrap(), "code"),
             Some(&super::super::int(super::super::code::METHOD_NOT_FOUND))
         );
+    }
+
+    /// Requests this end refuses, about `n` bytes of them.
+    fn refused_requests(n: usize) -> Vec<u8> {
+        let one = request(1, "no.such.method");
+        one.repeat(n / one.len())
+    }
+
+    #[tokio::test]
+    async fn a_client_that_sends_on_its_stream_and_reads_no_answer_has_the_channel_closed() {
+        // A server whose client grants no credit beyond the first window: what it writes stops there.
+        let (event_tx, _events) = mpsc::unbounded_channel();
+        let qmux = Arc::new(QMuxConnection::new(
+            QMuxConnectionConfig {
+                is_client: false,
+                ..Default::default()
+            },
+            |_: &[u8]| {},
+            event_tx,
+        ));
+        let mut s = RpcSessions::new(Some(settings(false)), vec![]);
+        s.open("wsh-host", || 1, true);
+        let client = QMuxConnection::new(
+            QMuxConnectionConfig {
+                is_client: true,
+                ..Default::default()
+            },
+            {
+                let qmux = qmux.clone();
+                move |b: &[u8]| qmux.receive_bytes(b)
+            },
+            mpsc::unbounded_channel().0,
+        );
+        client.send_handshake().unwrap();
+        let sid = client.open_stream().await.unwrap();
+        client
+            .write_stream(sid, &request(1, "host.ping"))
+            .await
+            .unwrap(); // the server knows the stream from its first bytes
+        let (control, mut rx) = mpsc::channel(8);
+        assert!(s.on_stream_open(sid, &qmux, control));
+        let chunk = refused_requests(1 << 20);
+        let limit = match s.channels.get(&1) {
+            Some(Channel::Bound(input)) => input.limit,
+            _ => panic!("bound"),
+        };
+        // Enough for the answers to use up the window, and then time to stop there.
+        let mut sent = 0;
+        for _ in 0..2 {
+            assert!(s.on_stream_data(sid, chunk.clone()));
+            sent += chunk.len();
+        }
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert!(
+            matches!(s.channels.get(&1), Some(Channel::Bound(i)) if i.waiting.load(Ordering::Relaxed) > 0),
+            "the channel waits for the client to read"
+        );
+        while sent < limit * 2 && s.live.load(Ordering::Relaxed) > 0 {
+            assert!(s.on_stream_data(sid, chunk.clone()));
+            sent += chunk.len();
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(
+            sent + chunk.len() > limit,
+            "closed after {sent} bytes, before the limit"
+        );
+        let close = async {
+            while let Some(m) = rx.recv().await {
+                if matches!(m.payload, Payload::Close(_)) {
+                    return;
+                }
+            }
+            panic!("no Close");
+        };
+        tokio::time::timeout(Duration::from_secs(5), close)
+            .await
+            .expect("the channel is closed");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while s.live.load(Ordering::Relaxed) > 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the channel is gone");
+    }
+
+    #[tokio::test]
+    async fn a_client_that_reads_its_answers_can_send_far_more_than_the_limit() {
+        let mut w = wire();
+        let sessions = Arc::new(tokio::sync::Mutex::new(RpcSessions::new(
+            Some(settings(false)),
+            vec![],
+        )));
+        let _control = drive(&mut w, sessions.clone());
+        sessions.lock().await.open("wsh-host", || 1, true);
+        let sid = w.client.open_stream().await.unwrap();
+        let client = w.client.clone();
+        let per_chunk = 256;
+        let chunk = padded_request(1, 3000).repeat(per_chunk);
+        let rounds = 3 * MIN_INPUT_LIMIT / chunk.len();
+        let expected = rounds * per_chunk;
+        let read = Arc::new(AtomicUsize::new(0));
+        let seen = read.clone();
+        tokio::spawn(async move {
+            for round in 0..rounds {
+                // Up to 3 MiB of requests on the way.
+                while round > seen.load(Ordering::Relaxed) / per_chunk + 4 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                client.write_stream(sid, &chunk).await.unwrap();
+            }
+        });
+        let mut dec = super::super::seq::CborSequenceDecoder::new(1 << 20);
+        let mut answers = 0;
+        while answers < expected {
+            let ev = tokio::time::timeout(Duration::from_secs(20), w.client_events.recv())
+                .await
+                .expect("timed out")
+                .expect("client events closed");
+            match ev {
+                QMuxEvent::StreamData { data, .. } => {
+                    answers += dec.feed(&data).unwrap().len();
+                    read.store(answers, Ordering::Relaxed);
+                }
+                QMuxEvent::StreamEnd { .. } => panic!("closed after {answers} of {expected}"),
+                _ => {}
+            }
+        }
     }
 
     // ── virtual data mode (wsh #191) ──────────────────────────────────────

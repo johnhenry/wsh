@@ -26,7 +26,12 @@
 //!
 //! A rule that is an address range or a literal address permits whatever class that
 //! address has (a rule that names a metadata endpoint opens it); the wildcard and host
-//! name rules never do. There is no `allowPrivate`-style switch here: private space needs
+//! name rules never do. An IPv4-mapped address is the IPv4 address it carries, in a rule and
+//! in a request: `::/0` does not match `::ffff:10.0.0.1`, and `10.0.0.0/8` and
+//! `::ffff:0:0/96` do. A NAT64 or 6to4 address that carries an IPv4 address which is not public
+//! needs a rule inside `64:ff9b::/96` or `2002::/16`, and a local-use NAT64 address one inside
+//! `64:ff9b:1::/48`; a wider block does not open it. An IPv4-mapped address with a prefix below /96
+//! (`::ffff:10.0.0.0/8`) is no rule. There is no `allowPrivate`-style switch here: private space needs
 //! a rule that names it.
 //!
 //! # Rules
@@ -48,7 +53,7 @@
 //! To let a NAME reach an internal address, name the address or its range
 //! (`"10.1.2.3/32:5432"`); the name rule alone does not.
 
-use super::address_class::{classify_address, AddressClass};
+use super::address_class::{classify_address, translation_prefix, AddressClass};
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -191,6 +196,15 @@ impl Rule {
             if prefix > max {
                 return Err(format!("prefix /{prefix} is longer than {max} bits"));
             }
+            // A block inside ::ffff:0:0/96 is the IPv4 block it stands for. The same notation with a
+            // shorter prefix is the IPv6 block around it, which holds no IPv4 address: a mistake.
+            let (network, prefix) = match network.to_canonical() {
+                v4 @ IpAddr::V4(_) if network.is_ipv6() => match prefix.checked_sub(96) {
+                    Some(prefix) => (v4, prefix),
+                    None => return Err(mapped_block_mistake(v4, prefix)),
+                },
+                _ => (network, prefix),
+            };
             return Ok(Rule::Cidr {
                 network,
                 prefix,
@@ -227,10 +241,23 @@ impl Rule {
         }
         Ok(Rule::Host {
             host: host.to_ascii_lowercase(),
-            ip: host.parse().ok(),
+            ip: parse_ip(host),
             port,
         })
     }
+}
+
+/// Why an IPv4-mapped address with a prefix below /96 is no rule, and what may have been meant.
+fn mapped_block_mistake(v4: IpAddr, prefix: u8) -> String {
+    let mut why =
+        "an IPv4-mapped address with a prefix below /96 names no IPv4 address".to_string();
+    if prefix <= 32 {
+        why += &format!(
+            " (write {v4}/{prefix} or ::ffff:{v4}/{})",
+            u16::from(prefix) + 96
+        );
+    }
+    why
 }
 
 /// `443`, or a range `8000-8100` (1 to 65535, the first below the second, no leading zero).
@@ -295,6 +322,21 @@ fn in_cidr(ip: IpAddr, network: IpAddr, prefix: u8) -> bool {
         }
         _ => false,
     }
+}
+
+/// An address as this module compares it: an IPv4-mapped one (`::ffff:a.b.c.d`) is the IPv4 address it
+/// carries, because a socket sends it there.
+fn parse_ip(text: &str) -> Option<IpAddr> {
+    text.parse().ok().map(|ip: IpAddr| ip.to_canonical())
+}
+
+/// Does a rule for this block name `ip` (canonical, see [`parse_ip`])? Whatever is in the block, with
+/// one exception: a NAT64 or 6to4 address that carries an IPv4 address which is not public, and any
+/// local-use NAT64 one, is named only by a block inside that translation prefix. A wider one (`::/0`, `2000::/3`) names IPv6
+/// addresses; it says nothing of the IPv4 network behind a translator.
+fn block_names(ip: IpAddr, network: IpAddr, prefix: u8) -> bool {
+    in_cidr(ip, network, prefix)
+        && (translation_prefix(ip).is_none_or(|bits| prefix >= bits) || !is_restricted_address(ip))
 }
 
 /// Does `text` parse as a destination rule? The enforcer ignores a rule it cannot parse (which only narrows the policy); a caller that
@@ -399,7 +441,7 @@ impl GatewayPolicyEnforcer {
     /// is not known yet -- any address range.
     fn rules_for_name(&self, host: &str, port: Option<u16>) -> Vec<&Rule> {
         let host = normalize_host(host);
-        let ip: Option<IpAddr> = host.parse().ok();
+        let ip = parse_ip(&host);
         self.rules
             .iter()
             .filter(|rule| match rule {
@@ -416,7 +458,10 @@ impl GatewayPolicyEnforcer {
                     network,
                     prefix,
                     port: rp,
-                } => port_matches(*rp, port) && ip.is_none_or(|ip| in_cidr(ip, *network, *prefix)),
+                } => {
+                    port_matches(*rp, port)
+                        && ip.is_none_or(|ip| block_names(ip, *network, *prefix))
+                }
             })
             .collect()
     }
@@ -425,12 +470,14 @@ impl GatewayPolicyEnforcer {
     ///
     /// An address is allowed when a rule matches it **and**, if it is restricted
     /// ([`is_restricted_address`]), that rule names the host or the address
-    /// specifically -- the wildcard never does.
+    /// specifically -- the wildcard never does. An IPv4-mapped address is judged, and given
+    /// back, as the IPv4 address it carries.
     pub fn authorize_addrs(&self, host: &str, port: Option<u16>, addrs: &[IpAddr]) -> Vec<IpAddr> {
         let host = normalize_host(host);
+        let requested = parse_ip(&host);
         addrs
             .iter()
-            .copied()
+            .map(IpAddr::to_canonical)
             .filter(|&ip| {
                 let restricted = is_restricted_address(ip);
                 self.rules.iter().any(|rule| match rule {
@@ -443,9 +490,7 @@ impl GatewayPolicyEnforcer {
                         port_matches(*rp, port)
                             && match rip {
                                 // A literal address names that address, when it is the one requested.
-                                Some(literal) => {
-                                    host.parse::<IpAddr>().ok() == Some(*literal) && *literal == ip
-                                }
+                                Some(literal) => requested == Some(*literal) && *literal == ip,
                                 // A host name names the host, never the internal network behind it:
                                 // what the name resolves to must be a public address.
                                 None => h == &host && !restricted,
@@ -459,7 +504,7 @@ impl GatewayPolicyEnforcer {
                         network,
                         prefix,
                         port: rp,
-                    } => port_matches(*rp, port) && in_cidr(ip, *network, *prefix),
+                    } => port_matches(*rp, port) && block_names(ip, *network, *prefix),
                 })
             })
             .collect()
@@ -865,6 +910,61 @@ mod tests {
         assert!(count > 80, "{count} cases");
     }
 
+    /// Which address a rule that is an address or a block opens (`test/address-guard-export.test.mjs` runs the same file).
+    #[test]
+    fn the_address_rule_vectors_hold() {
+        let v: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../spec/address-rules.vectors.json"))
+                .expect("the vectors file is JSON");
+        assert_eq!(v["version"], 1);
+        let mut failed = Vec::new();
+        let mut count = 0;
+        for case in v["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|g| g["vectors"].as_array().unwrap())
+        {
+            let rule = case["rule"].as_str().unwrap();
+            let address = case["address"].as_str().unwrap();
+            let want = case["permitted"].as_bool().unwrap();
+            let p = policy(&[rule]);
+            if allowed(&p, address, 80, &[address]) != want {
+                failed.push(format!("{rule} asked for {address}: expected {want}"));
+            }
+            // A name that resolves there is judged by a block in the same way.
+            if rule.contains('/') && allowed(&p, "svc.example.com", 80, &[address]) != want {
+                failed.push(format!("{rule}, a name at {address}: expected {want}"));
+            }
+            count += 1;
+        }
+        assert!(count > 40, "{count} cases");
+        assert!(failed.is_empty(), "{failed:#?}");
+        for rule in v["refused"].as_array().unwrap() {
+            let rule = rule.as_str().unwrap();
+            let why = parse_rule_check(rule).expect_err(rule);
+            assert!(
+                why.contains("IPv4-mapped") && why.contains("below /96"),
+                "{rule}: {why}"
+            );
+        }
+        let why = parse_rule_check("[::ffff:10.0.0.0]/8:443").unwrap_err();
+        assert!(why.contains("10.0.0.0/8 or ::ffff:10.0.0.0/104"), "{why}");
+    }
+
+    #[test]
+    fn an_ipv4_mapped_address_is_handed_on_as_the_ipv4_address() {
+        let p = policy(&["*", "10.0.0.0/8"]);
+        assert_eq!(
+            p.authorize_addrs(
+                "x.example.com",
+                Some(80),
+                &[ip("::ffff:93.184.216.34"), ip("::ffff:10.0.0.1")]
+            ),
+            vec![ip("93.184.216.34"), ip("10.0.0.1")]
+        );
+    }
+
     #[test]
     fn a_suffix_rule_names_the_names_below_a_domain_at_public_addresses_only() {
         let p = policy(&["*.Example.com:443"]);
@@ -1007,10 +1107,10 @@ mod tests {
     }
 
     #[test]
-    fn a_rule_that_names_loopback_does_not_reach_the_forms_that_wrap_it() {
+    fn a_rule_that_names_loopback_does_not_reach_the_translated_forms_of_it() {
         let p = policy(&["127.0.0.1", "10.0.0.0/8"]);
         assert!(allowed(&p, "127.0.0.1", 80, &["127.0.0.1"]));
-        for addr in ["2002:7f00:1::", "64:ff9b::7f00:1", "::ffff:127.0.0.1"] {
+        for addr in ["2002:7f00:1::", "64:ff9b::7f00:1"] {
             assert!(!allowed(&p, addr, 80, &[addr]), "{addr}");
         }
         for addr in ["2002:a00:1::1", "64:ff9b::a00:1"] {

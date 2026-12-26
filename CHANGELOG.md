@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Fixed
+
+- Rust: `wsh host command | head` ends when nobody reads its output any more, as `ssh` does (#412). It hangs up on the command and returns its exit status, or 255 when it reports none within 2 s.
+  Output that cannot be written for another reason, such as a full disk, ends it in the same way with a message, and never with 0: a status of 0 becomes 255.
+
+## 0.70.0 / Rust `rust-v0.35.0` (2026-12-25)
+
 ### Added
 
 - `@johnhenry/wsh/http-fetch` (#356): `createHttpFetch()`, the asking side of `http-fetch`. A host, such as a page, asks an operator that opened the channel for an
@@ -14,8 +21,54 @@
 - Rust: `wsh_core::wisp_frames`, the frames of Wisp v1 and v2, read and written with no dependency (#368). No command uses it yet: there is still no
   `wsh wisp`. `spec/wisp-frames.vectors.json` holds for it and for `@johnhenry/wsh/wisp`.
 
+### Upgrading
+
+- **Rust: `wsh-server` no longer serves the WebSocket paths `/wisp/<name>` and `/wisp-connect/<name>` unless `[relay] wisp_tunnels = true` is in its configuration.** Without it both are answered with 404. If a guest of yours
+  uses them, set it, and read what the setting means in `docs/reference/wsh-server-config.md` first.
+- npm: a range such as `^0.69.0` does not accept 0.70.0 (below 1.0.0 the caret stays within one minor version). Change it to `^0.70.0`.
+- **Rust: `::/0` and other IPv6 blocks no longer cover IPv4-mapped addresses.** In Rust and Node they no longer cover a private IPv4 address behind NAT64 or 6to4 either. Add the IPv4 block, or a block
+  inside the prefix of the translator.
+- Rust: `10.0.0.0/8` and `127.0.0.1` in a rule also match the `::ffff:` spelling of those addresses.
+- Node: an entry such as `::ffff:10.0.0.0/8` did nothing before, in `deny` too, and now throws at start. `wsh-server` logs such a block and ignores it: look at its log after the upgrade.
+- Node and page hosts: a second `Hello` is refused, and a connection that sends more than 256 KiB, or 256 messages or streams, before its login is complete is closed. The clients of this package
+  send a few messages and a few KiB; a client of your own must keep to it.
+- Rust: `wsh-server` closes a WebSocket that sends more than 256 KiB before its login is complete.
+- A client that does not read what it is sent is disconnected, and an `rpc` request can be answered with `-32002` while earlier answers have not been read.
+- Plan about 9 MiB of memory for a Wisp connection.
+
 ### Changed
 
+- Rust: the WebSocket paths `/wisp/<name>` and `/wisp-connect/<name>` of `wsh-server` have a setting, `[relay] wisp_tunnels`, and are off by default. Where they are on, a name in use stays with its guest: another one with the same name
+  is closed with 1008. A guest that has not answered a ping for 90 s loses its name. No command and no JavaScript module of this package uses these paths.
+- Rust: `wsh-server` limits the QUIC handshakes in progress: 512 in all and 128 for one address (an IPv4 address or an IPv6 /64), 30 s each. With 64 in progress it asks a client to show that its address is its own (a QUIC
+  Retry), which costs one round trip.
+- Rust gateway rules (`wsh --relay-gateway-allow`, `--dynamic-allow`, `[gateway] allowed_destinations`) compare an IPv4-mapped address as the IPv4 address it
+  carries, in the rule and in the destination, as the Node host does. `10.0.0.0/8` matches `::ffff:10.0.0.1` (the same destination, which `wsh-server` refused before in that spelling); `::/0` no longer does, and `::ffff:0:0/96` means
+  every IPv4 address. **If you rely on an IPv6 block for IPv4-mapped addresses, add the IPv4 block.**
+- An address block that is wider than `64:ff9b::/96` (NAT64) or `2002::/16` (6to4) no longer opens an address in them that carries an IPv4 address which is not
+  public, and one wider than `64:ff9b:1::/48` (local-use NAT64) opens no address in that. This holds for those Rust rules and for `allow` (and an `allowPrivate` list) of the Node gateway and `@johnhenry/wsh/address-guard`. **To reach such
+  an address, name a block inside that prefix.** `spec/address-rules.vectors.json` has the cases, for both.
+- An IPv4-mapped address with a prefix below /96, such as `::ffff:10.0.0.0/8`, is refused as a rule, with a message that names what was probably meant (`10.0.0.0/8` or
+  `::ffff:10.0.0.0/104`). In Node it matched nothing; in Rust it was the IPv6 block around that notation (`::/8`), so `::1` was in it. **An `allow`, `deny`, `allowPrivate`
+  or `http-fetch` operator list with one now throws at start, `--relay-gateway-allow` and `--dynamic-allow` refuse it, and `wsh-server` logs and ignores it. Correct the
+  rule.** `parseCidr` gives null for it.
+- Wisp core (`createWispServer`, `createWispRelay`, `wsh-wisp`): more of what one client can make a relay hold has a limit. Clients that follow the protocol and read
+  what they are sent are served as before. Plan about 9 MiB for a connection whose destinations do not read (twice that where the carrier can pause).
+  - DATA that waits for a destination: beside `maxQueuedBytes` for the data (8 MiB, as before), each waiting frame costs 512 bytes, and data and frames together may be
+    `maxQueuedBytes` + 512 x `bufferFrames` (or 2048 frames if that is more): 9 MiB by default. Past it a carrier that can pause is paused, and ended at twice that (at least 3 MiB
+    more); one that cannot is ended (`max-queued-bytes`). Every setting 0.69.0 accepted is accepted. **A client can use its whole grant if `maxQueuedBytes` is at least `bufferFrames` x its
+    frame size, so `bufferFrames` x (512 + frame size) is what one stream can hold.** What a client has not used of its CONTINUEs adds up to as many frames as could wait (18432 by default).
+  - Data of a stream the client has closed still goes to its destination, for up to 2 s, and now counts until it is written. If it would end the connection, the oldest of it is dropped
+    instead. A relay that is killed, or a connection that is cut, drops it at once.
+  - Replies: a client that lets 16384 of them wait (CLOSE for refused CONNECTs, CONTINUE, pongs) is ended with 1008 `replies-not-read`. Messages that come before the
+    session listens may be 1 MiB; past it the carrier is closed.
+  - CONNECTs that wait for an answer of your `authorizeDestination` may be as many as `streamsPerConnection`; a further one is refused (`cap-per-connection`).
+- `rpc` channels: a peer that sends requests and reads no answers has its channel closed (`replies-not-read`) once 16384 answers and refusals wait, and while more than
+  `maxInflight` x `maxMessageBytes` bytes of answers wait (64 MiB by default) a further request is refused with `-32002`. In Rust, where answers were bounded already, the channel is closed once that much
+  input waits for a stream whose answers are not read. `createWshServer().listen()` and the pipe relay cut a WebSocket once 16384 pongs wait for it.
+- A Node or page host (`createWshServer`, `createMemoryHost`) takes in at most 256 kB and 256 messages or streams before the login is complete, and refuses a second `Hello`, as `wsh-server`
+  does; past that the connection is closed (`bad-request` for `onRefused`). A login is a few messages and a few kB. The login deadline (`loginTimeoutMs`) is as before.
+  What a peer that has logged in can make a host hold is described in `docs/reference/server.md`.
 - Rust: `wsh-core` no longer depends on `ssh-key`, which nothing used. That removes 23 crates from the lockfile, `rsa` among them.
 - The JavaScript readers of `host:port` patterns, capabilities (`gateway:tcp:HOST:PORT`) and the relay policy's `destinations` and
   `registryProxy.allow`, share one parser and one matcher (#358). What each accepts and matches is unchanged. `spec/hostport.vectors.json`
@@ -24,7 +77,13 @@
 
 ### Fixed
 
-- Rust: `wsh host command | head` ends when nobody reads its output any more, as `ssh` does (#412). It hangs up on the command and returns its exit status, or 255 when it reports none within 2 s.
+- Rust: `wsh` and `wsh-client` over `ws://` hung for good when the host went away while a large input waited for room (#411). The write now fails, and `wsh` ends with 255.
+- Rust: a frame of more than 16 MiB is refused when it is announced, by `wsh-server` and the client, as in the JavaScript implementation; so is a QMux record larger than a stream's window (1 MiB).
+- Many small messages that arrive in one piece are read in one pass, in Rust and JavaScript: 1 MiB of them took a minute or more. More than about 100,000 of them no longer fail with
+  "Maximum call stack size exceeded" in JavaScript. A QMux record of more than 16 MiB is refused in JavaScript.
+- Rust: `wsh-server` holds at most 1 MiB that it has not read of a WebTransport connection before the login is complete.
+- Rust: `wsh-server` takes in at most 256 KiB on a WebSocket before the login is complete, as the Node host does. It refuses a WebSocket message of more than 1 MiB when it passes that size; before, when
+  all of it was there.
 
 ## 0.69.0 / Rust `rust-v0.34.0` (2026-12-24)
 

@@ -62,6 +62,7 @@ import {
 import { DEFAULT_HALF_CLOSE_PROBE_MS, GATEWAY_LISTEN_END_FEATURE } from '../gateway-channel.mjs';
 import { watchHalfClosed, answeringKeepAliveMs } from '../half-close-watch.mjs';
 import { parseCidr, parseIp } from './address-guard.mjs';
+import { cidrMistake } from '../address-class.mjs';
 import { checkAddress, resolveChecked, dialChecked, dialUdpChecked, AddressGuardError } from '../address-guard.mjs';
 import { normalizeReverse, reversePortAllowed, reversePortRefusal, reverseBindAddress } from './reverse-policy.mjs';
 import { normalizeUdp, newGatewayStats } from './udp-policy.mjs';
@@ -283,7 +284,7 @@ export function normalizeGateway(opts) {
   if (!Array.isArray(privateRules)) throw new TypeError('gateway.allowPrivate must be an array of CIDR blocks or addresses');
   const allowPrivate = privateRules.map((r) => {
     const c = parseCidr(r);
-    if (!c) throw new TypeError(`gateway.allowPrivate: ${JSON.stringify(r)} is not an address or CIDR block`);
+    if (!c) throw new TypeError(`gateway.allowPrivate: ${JSON.stringify(r)} is not an address or CIDR block${cidrMistake(r) ? `: ${cidrMistake(r)}` : ''}`);
     return c;
   });
   const { maxConnections, maxBufferedBytes, maxClientBufferedBytes, halfCloseIdleMs, halfCloseProbeMs, losslessClose, halfCloseProbeAnswers, halfCloseProbeRemoteMs } = normalizeGatewayLimits(opts);

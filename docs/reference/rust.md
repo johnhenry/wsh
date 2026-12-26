@@ -32,7 +32,7 @@ releases on the same page are the npm package and carry no binaries, and one of 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/johnhenry/wsh/main/scripts/install.sh | sh                       # wsh, into ~/.local/bin
 curl -fsSL https://raw.githubusercontent.com/johnhenry/wsh/main/scripts/install.sh | WSH_SERVER=1 sh          # wsh and wsh-server
-curl -fsSL https://raw.githubusercontent.com/johnhenry/wsh/main/scripts/install.sh | WSH_VERSION=rust-v0.34.0 sh  # a given release
+curl -fsSL https://raw.githubusercontent.com/johnhenry/wsh/main/scripts/install.sh | WSH_VERSION=rust-v0.35.0 sh  # a given release
 ```
 
 It finds the newest `rust-v*` release, picks the archive for the system, checks it against `SHA256SUMS` and installs it
@@ -41,7 +41,7 @@ It finds the newest `rust-v*` release, picks the archive for the system, checks 
 (static: any distribution; the second is Linux on arm64, such as a 64-bit Raspberry Pi). No Windows build. By hand, on Linux x86_64:
 
 ```sh
-TAG=rust-v0.34.0   # pick the latest rust-v* release
+TAG=rust-v0.35.0   # pick the latest rust-v* release
 TARGET=x86_64-unknown-linux-gnu
 BASE=https://github.com/johnhenry/wsh/releases/download/$TAG
 

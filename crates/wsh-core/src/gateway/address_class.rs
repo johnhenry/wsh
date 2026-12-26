@@ -158,6 +158,20 @@ fn embedded_v4(b: &[u8; 16]) -> Option<[u8; 4]> {
     None
 }
 
+/// The length of the prefix that makes `ip` a translated IPv4 address: 96 for NAT64
+/// (`64:ff9b::/96`), 48 for local-use NAT64 (`64:ff9b:1::/48`), 16 for 6to4 (`2002::/16`),
+/// `None` for any other (an IPv4-mapped address too).
+pub(super) fn translation_prefix(ip: IpAddr) -> Option<u8> {
+    let IpAddr::V6(a) = ip.to_canonical() else {
+        return None;
+    };
+    let b = a.octets();
+    if b[..6] == [0, 0x64, 0xff, 0x9b, 0, 1] {
+        return Some(48);
+    }
+    embedded_v4(&b).map(|_| if b[0] == 0x20 { 16 } else { 96 })
+}
+
 /// What a cap on streams to one destination counts `ip` by: an IPv6 address that carries an IPv4 one
 /// (IPv4-mapped, NAT64, 6to4) is that IPv4 address, because that is where the packets go, as
 /// [`classify_address`] judges it. The counterpart of `destinationKey` in the Node host.

@@ -36,9 +36,9 @@ export function classifyAddress(ip: string): AddressClass;
 export interface AddressPolicy {
   /** Let the private-network classes through (`private`, `loopback`, `link-local`, `unique-local`, `carrier-nat`). Never `metadata`, `unspecified`, `multicast`, `reserved`, `documentation`, `benchmarking` or `teredo`. Default false. */
   allowPrivate?: boolean;
-  /** CIDR blocks or single addresses (`"10.0.0.0/8"`, `"127.0.0.1"`, `"fd00::/8"`) that are permitted whatever their class. */
+  /** CIDR blocks or single addresses (`"10.0.0.0/8"`, `"127.0.0.1"`, `"fd00::/8"`) that are permitted whatever their class. A NAT64, 6to4 or local-use NAT64 address needs a block inside its own prefix. */
   allow?: readonly string[];
-  /** CIDR blocks or addresses that are always refused, public ones included. Wins over `allow` and `allowPrivate`; also refuses the mapped, NAT64 and 6to4 forms of an IPv4 block. */
+  /** CIDR blocks or addresses that are always refused, public ones included. Wins over `allow` and `allowPrivate`; also refuses the mapped, NAT64 and 6to4 forms of an IPv4 block (not local-use NAT64, `64:ff9b:1::/48`, out of which no IPv4 address is read). */
   deny?: readonly string[];
   /**
    * Refuse every IPv6 address that carries an IPv4 one, whatever that one is: IPv4-mapped (`::ffff:0:0/96`), NAT64 (`64:ff9b::/96`) and 6to4 (`2002::/16`). For a host that

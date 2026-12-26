@@ -95,10 +95,13 @@ pub async fn run(
             };
             // As with ssh, a reader that has gone (`| head`; a reset, if stdout is a socket) is no error to talk about.
             use std::io::ErrorKind::{BrokenPipe, ConnectionReset};
-            if !matches!(io.kind(), BrokenPipe | ConnectionReset) {
+            let nobody_reads = matches!(io.kind(), BrokenPipe | ConnectionReset);
+            if !nobody_reads {
                 let _ = writeln!(std::io::stderr(), "wsh: {e:#}");
             }
-            std::process::exit(end_unread(&session, &client).await);
+            let code = end_unread(&session, &client).await;
+            // Somebody wanted this output and it is lost (a full disk): that is not a success, whatever the command says.
+            std::process::exit(if code == 0 && !nobody_reads { 255 } else { code });
         }
     }
 

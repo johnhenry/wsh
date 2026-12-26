@@ -27,7 +27,7 @@ tokio-rustls = "0.26"
 portable-pty = "0.9"
 rcgen = "0.13"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
-wtransport = { version = "0.7", features = ["dangerous-configuration"] }
+wtransport = { version = "0.7", features = ["dangerous-configuration", "quinn"] }
 clap = { version = "4", features = ["derive"] }
 toml = "0.8"
 dirs = "6"

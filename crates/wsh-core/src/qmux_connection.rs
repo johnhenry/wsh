@@ -305,6 +305,9 @@ impl QMuxConnection {
                 }
             };
             if let Some(limit) = blocked_limit {
+                if self.is_closed() {
+                    return Err(closed_while_waiting());
+                }
                 let frame = encode_streams_blocked(false, limit)?;
                 (self.send)(&encode_record(&frame)?);
                 notified.await;
@@ -459,6 +462,9 @@ impl QMuxConnection {
             match outcome {
                 (Some(available), _) => return Ok(available),
                 (None, blocked_frames) => {
+                    if self.is_closed() {
+                        return Err(closed_while_waiting());
+                    }
                     for frame in blocked_frames {
                         (self.send)(&encode_record(&frame)?);
                     }
@@ -625,8 +631,7 @@ impl QMuxConnection {
             inner.streams.clear();
             ids
         };
-        self.send_notify.notify_waiters();
-        self.stream_open_notify.notify_waiters();
+        self.wake_waiting();
         for stream_id in stream_ids {
             let _ = self.events.send(QMuxEvent::StreamDestroyed { stream_id });
         }
@@ -638,10 +643,14 @@ impl QMuxConnection {
     pub fn receive_bytes(&self, chunk: &[u8]) {
         let records = {
             let mut inner = self.inner.lock().unwrap();
+            if inner.closed {
+                return;
+            }
             match inner.decoder.feed(chunk) {
                 Ok(r) => r,
                 Err(err) => {
                     drop(inner);
+                    self.close_locally(err.error_code, &err.message);
                     self.emit_error(err.to_string());
                     return;
                 }
@@ -772,6 +781,7 @@ impl QMuxConnection {
                     let mut inner = self.inner.lock().unwrap();
                     inner.closed = true;
                 }
+                self.wake_waiting();
                 let _ = self.events.send(QMuxEvent::ConnectionClosed {
                     error_code: ErrorCode::from_code(error_code),
                     reason,
@@ -1070,6 +1080,7 @@ impl QMuxConnection {
         if already {
             return;
         }
+        self.wake_waiting();
         if let Ok(frame) = encode_connection_close(false, error_code.code(), None, reason) {
             if let Ok(record) = encode_record(&frame) {
                 (self.send)(&record);
@@ -1077,9 +1088,24 @@ impl QMuxConnection {
         }
     }
 
+    fn is_closed(&self) -> bool {
+        self.inner.lock().unwrap().closed
+    }
+
+    /// Wake whoever waits for the peer to grant room, to find the connection closed.
+    fn wake_waiting(&self) {
+        self.send_notify.notify_waiters();
+        self.stream_open_notify.notify_waiters();
+    }
+
     fn emit_error(&self, message: String) {
         let _ = self.events.send(QMuxEvent::Error { message });
     }
+}
+
+/// What a caller gets that waited for room the peer can no longer grant.
+fn closed_while_waiting() -> QMuxError {
+    QMuxError::new(ErrorCode::NoError, "the connection closed".to_string())
 }
 
 #[cfg(test)]
@@ -1087,6 +1113,75 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use tokio::sync::mpsc;
+
+    /// A record that is refused ends the connection, and nothing is taken in after it.
+    #[test]
+    fn a_refused_record_closes_the_connection() {
+        let (events, mut seen) = mpsc::unbounded_channel();
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let out = sent.clone();
+        let q = QMuxConnection::new(
+            QMuxConnectionConfig::default(),
+            move |b: &[u8]| out.lock().unwrap().push(b.to_vec()),
+            events,
+        );
+        let announced = (0xc000_0000_0000_0000u64 | 1 << 40).to_be_bytes();
+        for _ in 0..100 {
+            q.receive_bytes(&announced);
+        }
+        assert!(q.is_closed());
+        assert_eq!(sent.lock().unwrap().len(), 1, "one CONNECTION_CLOSE");
+        let mut errors = 0;
+        while let Ok(event) = seen.try_recv() {
+            errors += matches!(event, QMuxEvent::Error { .. }) as usize;
+        }
+        assert_eq!(errors, 1);
+    }
+
+    /// Nobody answers: a write past the window, or a stream past the limit, waits for the peer.
+    #[tokio::test]
+    async fn whoever_waits_for_the_peer_is_told_that_the_connection_closed() {
+        type End = fn(&QMuxConnection);
+        let ends: [(&str, End); 3] = [
+            ("destroy", |q| q.destroy()),
+            ("CONNECTION_CLOSE", |q| {
+                let frame = encode_connection_close(true, 0, None, "bye").unwrap();
+                q.receive_bytes(&encode_record(&frame).unwrap());
+            }),
+            ("a protocol error", |q| {
+                q.receive_bytes(&encode_record(&[0x3f; 8]).unwrap());
+            }),
+        ];
+        for (what, end) in ends {
+            let (events, _keep) = mpsc::unbounded_channel();
+            let q = Arc::new(QMuxConnection::new(
+                QMuxConnectionConfig::default(),
+                |_| {},
+                events,
+            ));
+            let params = TransportParameters {
+                initial_max_streams_bidi: Some(1),
+                ..Default::default()
+            };
+            let params = encode_transport_parameters(&params).unwrap();
+            q.receive_bytes(&encode_record(&params).unwrap());
+            let id = q.open_stream().await.unwrap();
+            let (writer, opener) = (q.clone(), q.clone());
+            let write = tokio::spawn(async move {
+                let data = vec![0u8; DEFAULT_INITIAL_MAX_STREAM_DATA as usize + 1];
+                writer.write_stream(id, &data).await
+            });
+            let open = tokio::spawn(async move { opener.open_stream().await });
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            assert!(!write.is_finished() && !open.is_finished(), "{what}");
+            end(&q);
+            let both = async { (write.await.unwrap(), open.await.unwrap()) };
+            let (write, open) = tokio::time::timeout(std::time::Duration::from_secs(5), both)
+                .await
+                .unwrap_or_else(|_| panic!("{what}: still waiting"));
+            assert!(write.is_err() && open.is_err(), "{what}");
+        }
+    }
 
     /// Wire two connections together via unbounded channels, pumped by
     /// background tasks that `yield_now()` before delivering -- a
