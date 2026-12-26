@@ -57,8 +57,9 @@ Two reasons have a `code`:
 
 `onData`, `onStderr`, `onExit` and `onClose` can be set after `openSession()` has returned: what came earlier is kept and given to the first
 handler. Small pieces of output are put together. Up to 1 MiB each of stdout and stderr is kept. If more comes before `onData` is set, the
-handler gets that first part only, nothing that came later (it would look like a continuation), and the reason is `'output-incomplete'`. It is
-that also when `onData` is never set, unless the session is read with `read()`. For a missing `onStderr` it is only said once the handler is set.
+handler gets that first part only, nothing that came later (it would look like a continuation), and the reason is `'output-incomplete'`. A
+terminal (`kind: 'pty'`) goes on after the gap with what comes once the handler is set, so that it stays usable. The reason is
+`'output-incomplete'` also when `onData` is never set, unless the session is read with `read()`. For a missing `onStderr` it is only said once the handler is set.
 
 ### Why the connection closed
 

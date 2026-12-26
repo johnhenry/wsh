@@ -1,6 +1,6 @@
 {
   "name": "@johnhenry/wsh",
-  "version": "0.70.0",
+  "version": "0.70.1",
   "description": "Web Shell \u2014 browser-native remote command execution, file transfer, TCP gateway and MCP tools over WebTransport and WebSocket with Ed25519 authentication",
   "type": "module",
   "main": "./src/index.mjs",

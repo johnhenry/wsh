@@ -1274,9 +1274,9 @@ describe('WshSession data-stream EOF vs EXIT/CLOSE control-message race (wsh #24
   }
   const turn = () => new Promise((resolve) => setTimeout(resolve, 5));
 
-  async function virtualSession(options = {}) {
+  async function virtualSession({ kind = 'exec', ...options } = {}) {
     const { WshSession } = await import('../src/session.mjs');
-    const session = new WshSession({ sendControl: async () => {} }, 1, {}, 'exec', { dataMode: 'virtual', ...options });
+    const session = new WshSession({ sendControl: async () => {} }, 1, {}, kind, { dataMode: 'virtual', ...options });
     session._activateVirtual(async () => {});
     const data = (n, channel = 1) => session._handleControlMessage({ type: MSG.SESSION_DATA, channel_id: channel, data: new Uint8Array(n) });
     return { session, data };
@@ -1331,6 +1331,21 @@ describe('WshSession data-stream EOF vs EXIT/CLOSE control-message race (wsh #24
     assert.equal(calls[10][0], 'close');
     assert.equal(calls[10][1].code, 'output-incomplete');
     assert.equal(calls.length, 11);
+  });
+
+  it('a terminal goes on with live output after the hole, and still says so', async () => {
+    const { session, data } = await virtualSession({ kind: 'pty' });
+    for (let i = 0; i < 20; i++) data(100_000);
+    const calls = listen(session);
+    await turn();
+    data(7);
+    assert.equal(session.closeReason?.code, 'output-incomplete');
+    session._handleControlMessage({ type: MSG.CLOSE });
+    assert.deepEqual(calls.slice(0, 10), Array(10).fill(['data', 100_000]));
+    assert.deepEqual(calls[10], ['data', 7]);
+    assert.equal(calls[11][0], 'close');
+    assert.equal(calls[11][1].code, 'output-incomplete');
+    assert.equal(calls.length, 12);
   });
 
   it('says so to an onClose alone too', async () => {
