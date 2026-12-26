@@ -98,6 +98,20 @@ describe('input for a program on wsh-server that does not read', { timeout: 120_
     await answers(client);
   });
 
+  it('there is room for as much whatever was sent before', async () => {
+    const piece = new Uint8Array(64 * 1024);
+    for (let round = 0; round < 4; round++) {
+      const before = await run(client, 'cat > /dev/null', 'pipes');
+      for (let n = 0; n < 11; n++) await before.session.write(piece);
+      const { session, exit } = await run(client, 'exec sleep 60', 'pipes');
+      const input = async () => { for (let n = 0; n < 3 * MIB; n += piece.length) await session.write(piece); };
+      await within(input(), 5000, `the input, round ${round}`);
+      await session.signal('KILL');
+      await within(exit, 5000, 'the exit after the signal');
+      await before.session.signal('KILL');
+    }
+  });
+
   it('a signal gets through behind input that waits', async () => {
     const { session, exit } = await run(client, 'trap "exit 9" TERM; while :; do sleep 0.1; done', 'pipes');
     await sleep(300);

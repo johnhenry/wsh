@@ -696,6 +696,13 @@ impl QMuxConnection {
             if !inner.is_metered(stream_id) || inner.closed {
                 return;
             }
+            // Where one stream carries input that may wait for long, nearly the whole window has to be there when it begins to wait:
+            // the room is topped up as soon as an eighth of it is used. Elsewhere half is enough.
+            let parts = if inner.grant_consumed_on.is_some() {
+                8
+            } else {
+                2
+            };
             let Some(stream) = inner.streams.get_mut(&stream_id) else {
                 return;
             };
@@ -703,7 +710,7 @@ impl QMuxConnection {
             let remaining = stream
                 .recv_window_granted
                 .saturating_sub(stream.recv_consumed);
-            if remaining.saturating_mul(2) > stream.recv_window {
+            if stream.recv_window.saturating_sub(remaining) < stream.recv_window / parts {
                 return;
             }
             stream.recv_window_granted = stream.recv_consumed + stream.recv_window;
@@ -1256,10 +1263,13 @@ mod tests {
         assert_eq!(granted(), [], "nothing was taken yet");
         q.consumed(0, 100);
         assert_eq!(granted(), [(0, 4100)]);
-        q.consumed(0, 500);
-        send(0, 600, 3500);
+        q.consumed(0, 499);
+        assert_eq!(granted(), [], "less than an eighth of the window");
+        q.consumed(0, 1);
+        assert_eq!(granted(), [(0, 4600)]);
+        send(0, 600, 4000);
         assert!(!q.is_closed() && granted().is_empty());
-        send(0, 4100, 1);
+        send(0, 4600, 1);
         assert!(q.is_closed(), "past what it was given");
         let mut why = None;
         while let Ok(event) = seen.try_recv() {
