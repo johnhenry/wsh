@@ -33,6 +33,32 @@ use crate::terminal as term;
 /// Size of the read buffers for output and stdin.
 const OUTPUT_BUFFER: usize = 64 * 1024;
 
+/// How long a command whose output nobody takes has to end.
+const HANG_UP_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How the output ended, when all of it that can be written is.
+enum Copied {
+    All,
+    /// stderr could not be written; stdout is complete.
+    StderrLost(std::io::Error),
+}
+
+/// Somebody wanted this output and could not have it, as with a full disk. A reader that has gone (`| head`; a reset, if it is a socket)
+/// wants no more, and with ssh too that is no error.
+fn is_loss(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionReset};
+    !matches!(e.kind(), BrokenPipe | ConnectionReset)
+}
+
+/// Lost output is not a success, whatever the command says.
+fn status_after_loss(code: i32) -> i32 {
+    if code == 0 {
+        255
+    } else {
+        code
+    }
+}
+
 /// Execute a remote command and print its output.
 pub async fn run(
     target: &str,
@@ -49,7 +75,7 @@ pub async fn run(
     let stdin_is_tty = std::io::stdin().is_terminal();
     let want_tty = tty && stdin_is_tty;
     if tty && !stdin_is_tty {
-        eprintln!("wsh: --tty ignored: standard input is not a terminal");
+        say!("wsh: --tty ignored: standard input is not a terminal");
     }
 
     let client = connect_client(&resolved, identity).await?;
@@ -77,6 +103,7 @@ pub async fn run(
 
     forward_signals(session.clone());
 
+    let mut stderr_lost = false;
     if want_tty {
         // A terminal for the command: raw keys out, output and resizes handled by the
         // same loop `wsh connect` runs, without its banners.
@@ -85,7 +112,22 @@ pub async fn run(
         if !stdin_is_tty {
             forward_stdin(session.clone());
         }
-        copy_output(&session).await?;
+        match copy_output(&session).await {
+            Ok(Copied::All) => {}
+            Ok(Copied::StderrLost(e)) => stderr_lost = is_loss(&e),
+            Err(e) => {
+                // Only writing our own stdout fails with an `io::Error`; the rest is the connection's.
+                let Some(io) = e.chain().find_map(|c| c.downcast_ref::<std::io::Error>()) else {
+                    return Err(e);
+                };
+                let loss = is_loss(io);
+                if loss {
+                    say!("wsh: {e:#}");
+                }
+                let code = end_unread(&session, &client).await;
+                std::process::exit(if loss { status_after_loss(code) } else { code });
+            }
+        }
     }
 
     let exit_code = session.exit_code().await;
@@ -98,20 +140,25 @@ pub async fn run(
         // keeps 255 and is told apart by what is said.
         None => match client.shutdown_reason() {
             Some(reason) => {
-                eprintln!(
+                say!(
                     "{} (before the command reported an exit status)",
                     crate::commands::forward::host_ended_message(&reason)
                 );
                 255
             }
             None => {
-                eprintln!("wsh: the connection closed before the command reported an exit status");
+                say!("wsh: the connection closed before the command reported an exit status");
                 255
             }
         },
     };
+    let code = if stderr_lost {
+        status_after_loss(code)
+    } else {
+        code
+    };
     if code != 0 {
-        eprintln!("wsh: remote command exited with code {code}");
+        say!("wsh: remote command exited with code {code}");
     }
     // Exit here rather than return: the stdin reader is blocked in a read nothing can
     // cancel, and returning would wait for it.
@@ -120,13 +167,39 @@ pub async fn run(
     std::process::exit(code);
 }
 
-/// Copy the command's stdout and stderr to ours until both end.
+/// Nobody takes the output any more: hang up on the command, and return its exit status, or 255 without one.
+///
+/// What still arrives is read and dropped meanwhile, or the connection would stop at it and carry neither the signal nor
+/// the status. A command that ignores the signal is left to the host after [`HANG_UP_WAIT`].
+async fn end_unread(session: &WshSession, client: &wsh_client::WshClient) -> i32 {
+    let out = async {
+        let mut buf = vec![0u8; OUTPUT_BUFFER];
+        while matches!(session.read(&mut buf).await, Ok(n) if n > 0) {}
+    };
+    let err = async {
+        let mut buf = vec![0u8; OUTPUT_BUFFER];
+        while matches!(session.read_stderr(&mut buf).await, Ok(n) if n > 0) {}
+    };
+    let ending = async {
+        let _ = session.signal("HUP").await;
+        session.wait_closed(HANG_UP_WAIT).await;
+    };
+    let _ = tokio::time::timeout(HANG_UP_WAIT, async { tokio::join!(out, err, ending) }).await;
+    let code = session.exit_code().await.unwrap_or(255);
+    let _ = tokio::time::timeout(HANG_UP_WAIT, client.disconnect()).await;
+    crate::commands::forward::cleanup();
+    code
+}
+
+/// Copy the command's stdout and stderr to ours until both end, or until stdout cannot be written.
+///
+/// stderr that cannot be written is read and dropped, so that `2>&1 >file | head` gets the whole file.
 ///
 /// The handles are not `.lock()`ed: a lock held across an `await` blocks every other
 /// thread that prints (the client's own `eprintln!` for an exit, the tracing output),
 /// and the client's dispatch loop is one of them -- it would wait for a lock that this
 /// task releases only after the dispatch loop delivers the data.
-async fn copy_output(session: &Arc<WshSession>) -> Result<()> {
+async fn copy_output(session: &Arc<WshSession>) -> Result<Copied> {
     let stdout_side = async {
         let mut stdout = std::io::stdout();
         let mut buf = vec![0u8; OUTPUT_BUFFER];
@@ -150,6 +223,7 @@ async fn copy_output(session: &Arc<WshSession>) -> Result<()> {
     let stderr_side = async {
         let mut stderr = std::io::stderr();
         let mut buf = vec![0u8; OUTPUT_BUFFER];
+        let mut lost = None;
         loop {
             let n = session
                 .read_stderr(&mut buf)
@@ -157,16 +231,17 @@ async fn copy_output(session: &Arc<WshSession>) -> Result<()> {
                 .map_err(|e| anyhow::anyhow!("{e}"))
                 .context("failed reading exec stderr")?;
             if n == 0 {
-                return Ok::<(), anyhow::Error>(());
+                return Ok::<_, anyhow::Error>(lost.map_or(Copied::All, Copied::StderrLost));
             }
-            stderr
-                .write_all(&buf[..n])
-                .context("failed writing exec stderr")?;
-            stderr.flush().context("failed flushing stderr")?;
+            if lost.is_none() {
+                lost = stderr
+                    .write_all(&buf[..n])
+                    .and_then(|()| stderr.flush())
+                    .err();
+            }
         }
     };
-    let (out, err) = tokio::join!(stdout_side, stderr_side);
-    out.and(err)
+    tokio::try_join!(stdout_side, stderr_side).map(|((), copied)| copied)
 }
 
 /// Send local stdin to the command, and its end as EOF where the host can take it.
@@ -214,7 +289,7 @@ fn forward_signals(session: Arc<WshSession>) {
             while stream.recv().await.is_some() {
                 seen += 1;
                 if seen > 1 {
-                    eprintln!("\nwsh: {name} again: disconnecting");
+                    say!("\nwsh: {name} again: disconnecting");
                     let _ = session.close().await;
                     crate::commands::forward::cleanup();
                     std::process::exit(128 + number);
@@ -222,7 +297,7 @@ fn forward_signals(session: Arc<WshSession>) {
                 if let Err(e) = session.signal(name).await {
                     debug!("forwarding {name} failed: {e}");
                 } else {
-                    eprintln!("wsh: {name} sent to the remote command (again to disconnect)");
+                    say!("wsh: {name} sent to the remote command (again to disconnect)");
                 }
             }
         });

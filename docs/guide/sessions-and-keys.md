@@ -49,6 +49,17 @@ first-class, resumable object, not just a pipe.
 a clean close, an `Error` when the session ended abnormally, so a client can
 distinguish "you closed it" from "it died" without guessing from side effects.
 For a command, it comes after the last of the output. `session.onExit` can come before that: wait for `onClose` to have all of it.
+Two reasons have a `code`:
+
+- `'output-incomplete'`: the command is over, but part of its output is missing (the connection was lost before all of it was here, the host
+  never ended the stream, or more came than is kept, see below).
+- `'connection-lost'`: the connection ended while the session was open. A command was perhaps still running, and `onExit` is not called.
+
+`onData`, `onStderr`, `onExit` and `onClose` can be set after `openSession()` has returned: what came earlier is kept and given to the first
+handler. Small pieces of output are put together. Up to 1 MiB each of stdout and stderr is kept. If more comes before `onData` is set, the
+handler gets that first part only, nothing that came later (it would look like a continuation), and the reason is `'output-incomplete'`. A
+terminal (`kind: 'pty'`) goes on after the gap with what comes once the handler is set, so that it stays usable. The reason is
+`'output-incomplete'` also when `onData` is never set, unless the session is read with `read()`. For a missing `onStderr` it is only said once the handler is set.
 
 ### Why the connection closed
 
