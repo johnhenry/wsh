@@ -548,7 +548,10 @@ impl WebSocketSession {
                         }
                         Some(Ok(_)) => continue,
                         Some(Err(e)) => {
-                            tracing::error!("WebSocket read error: {}", e);
+                            // After our own `close()` the host may just drop the connection.
+                            if *alive.lock().await {
+                                tracing::error!("WebSocket read error: {}", e);
+                            }
                             break;
                         }
                         None => break,
