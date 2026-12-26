@@ -347,6 +347,23 @@ describe('who sets the pace', () => {
     reg.closeAll();
   });
 
+  it('an owner whose session goes on stays, however much waits for sessions that are over', () => {
+    const { reg, create, attach } = setup(); reg.maxDetached = 1000;
+    const mine = create(); const owner = attach(mine, 'owner', 'control'); attach(mine, 'owner', 'readonly', true);
+    while (!mine.push(new Uint8Array(65536)));
+    const idle = attach(create(), 'owner', 'control', true);
+    const last = [];
+    for (let n = 0; n < 80; n++) {
+      const s = create(); last.push(attach(s, 'owner', 'control')); attach(s, 'owner', 'readonly', true);
+      while (!s.push(new Uint8Array(65536)));
+      s.finish(0);
+    }
+    assert.deepEqual([owner.why, idle.why], [null, null]);
+    assert.ok(waiting(...last.filter((a) => a.why === null)) <= MAX_LAGGING_TOTAL);
+    assert.ok(last.some((a) => a.why !== null));
+    reg.closeAll();
+  });
+
   it('attaching and leaving again over a connection that takes nothing at all does not pile up output', async () => {
     v8.setFlagsFromString('--expose-gc');
     const gc = vm.runInNewContext('gc');

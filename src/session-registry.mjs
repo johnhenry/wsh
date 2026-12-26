@@ -163,7 +163,7 @@ export class HostedSession {
    */
   behind() {
     const first = paceSetter(this.attachments, this.owner.principal);
-    return [...this.attachments].map((a) => [Math.max(0, a.queue.waiting - (a === first ? MAX_WAITING_BESIDE_OTHERS : 0)), a]);
+    return [...this.attachments].map((a) => [Math.max(0, a.queue.waiting - (a === first ? MAX_LAST_OF_THE_FIRST : 0)), a]);
   }
 
   /** End an attachment that is too far behind. What waits for it is dropped. */
@@ -405,7 +405,7 @@ export class SessionRegistry {
   _keepToTheTotal() {
     this.#sinceCounted = 0;
     const all = [...this.#rests].map(([a, { session, first }]) => [a.queue.waiting, a, session, first && a.queue.waiting <= MAX_LAST_OF_THE_FIRST]);
-    for (const s of this.#sessions.values()) for (const [n, a] of s.behind()) all.push([n, a, s, false]);
+    for (const s of this.#sessions.values()) for (const [n, a] of s.behind()) if (n > 0) all.push([n, a, s, false]);
     let total = all.reduce((sum, [n]) => sum + n, 0);
     if (total <= MAX_LAGGING_TOTAL) return;
     all.sort((x, y) => y[3] - x[3] || x[0] - y[0]);
