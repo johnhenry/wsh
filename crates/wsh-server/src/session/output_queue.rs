@@ -13,6 +13,9 @@ pub const MAX_WAITING_BYTES: usize = 256 * 1024;
 /// The same for one that others are attached beside: they need not wait for a link that is slow for a moment.
 pub const MAX_WAITING_BESIDE_OTHERS: usize = 4 * 1024 * 1024;
 
+/// What may wait for the one who sets the pace when its session ends: its limit, one more piece, and what messages cost.
+const MAX_LAST_OF_THE_FIRST: usize = MAX_WAITING_BESIDE_OTHERS + 1024 * 1024;
+
 /// How far one that nobody waits for may be behind before it is cut off.
 pub const MAX_LAGGING: usize = 32 * 1024 * 1024;
 
@@ -79,6 +82,8 @@ const NOT_KEPT_UP: u32 = 6;
 /// What still waits for an attachment whose session is over.
 #[derive(Debug)]
 pub struct Rest {
+    /// It set the pace, and was waited for until the end.
+    set_the_pace: bool,
     waiting: Arc<watch::Sender<usize>>,
     cut: Arc<watch::Sender<Option<Cut>>>,
 }
@@ -86,6 +91,16 @@ pub struct Rest {
 impl Rest {
     pub fn waiting(&self) -> usize {
         *self.waiting.borrow()
+    }
+
+    /// Which of them goes first, the last one: whoever is furthest behind; but those who set the pace only after all others. What they have
+    /// not read yet is no more than they were allowed, unless the turn came to them while they were behind.
+    pub fn rank(&self) -> (bool, usize) {
+        let waiting = self.waiting();
+        (
+            !self.set_the_pace || waiting > MAX_LAST_OF_THE_FIRST,
+            waiting,
+        )
     }
 
     pub fn cut(&self, why: String) {
@@ -184,8 +199,9 @@ impl AttachmentQueue {
         self.cut.send_replace(Some(Cut { why }));
     }
 
-    pub fn rest(&self) -> Rest {
+    pub fn rest(&self, set_the_pace: bool) -> Rest {
         Rest {
+            set_the_pace,
             waiting: self.waiting.clone(),
             cut: self.cut.clone(),
         }

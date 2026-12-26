@@ -374,7 +374,7 @@ impl SessionManager {
             // exit they missed, after which the record has served its purpose.
             let _ = att.tx.send(exit_envelope(att.channel_id, code));
             let _ = att.tx.send(close_envelope(att.channel_id));
-            self.count_rests([&att]);
+            self.count_rests([&att], (att.mode == "control").then_some(&att));
             sessions.remove(session_id);
             self.keep_to_the_total(&mut sessions);
             return Ok(from);
@@ -583,11 +583,17 @@ impl SessionManager {
         }
     }
 
-    /// The session of these is over: what they still have to read stays in the total.
-    fn count_rests<'a>(&self, attachments: impl IntoIterator<Item = &'a Attachment>) {
+    /// The session of these is over: what they still have to read stays in the total. `first` was waited for until now.
+    fn count_rests<'a>(
+        &self,
+        attachments: impl IntoIterator<Item = &'a Attachment>,
+        first: Option<&Attachment>,
+    ) {
         let mut rests = self.rests.lock().unwrap_or_else(PoisonError::into_inner);
         rests.retain(|r| r.waiting() > 0);
-        let new = attachments.into_iter().map(|a| a.tx.rest());
+        let new = attachments
+            .into_iter()
+            .map(|a| a.tx.rest(first.is_some_and(|f| f.tx.is_same(&a.tx))));
         rests.extend(new.filter(|r| r.waiting() > 0));
     }
 
@@ -612,12 +618,12 @@ impl SessionManager {
             .flat_map(|(id, s)| behind(s).map(move |(n, a)| (n, id.clone(), a.tx.clone())))
             .collect();
         live.sort_by_key(|(n, ..)| *n);
-        rests.sort_by_cached_key(Rest::waiting); // it goes down meanwhile
+        rests.sort_by_cached_key(Rest::rank); // it changes meanwhile
         let mut left = HashSet::new();
         while total > MAX_LAGGING_TOTAL {
             let of_live = live.last().map_or(0, |(n, ..)| *n);
-            let of_rests = rests.last().map_or(0, Rest::waiting);
-            if of_rests >= of_live {
+            let (goes_first, of_rests) = rests.last().map_or((false, 0), Rest::rank);
+            if of_live == 0 || (goes_first && of_rests >= of_live) {
                 let Some(rest) = rests.pop() else { break };
                 total = total.saturating_sub(of_rests);
                 rest.cut(why_cut_off("a session that is over", of_rests));
@@ -671,7 +677,8 @@ impl SessionManager {
             heard |= a.tx.send(exit_envelope(a.channel_id, code)).is_ok();
             let _ = a.tx.send(close_envelope(a.channel_id));
         }
-        self.count_rests(session.attachments.drain(..).as_slice());
+        let first = pace_setter(session).cloned();
+        self.count_rests(session.attachments.drain(..).as_slice(), first.as_ref());
         if heard {
             sessions.remove(session_id);
         } else {
@@ -702,7 +709,7 @@ impl SessionManager {
     pub async fn remove(&self, session_id: &str) -> WshResult<()> {
         let mut sessions = self.sessions.write().await;
         if let Some(session) = sessions.remove(session_id) {
-            self.count_rests(&session.attachments);
+            self.count_rests(&session.attachments, pace_setter(&session));
             self.keep_to_the_total(&mut sessions);
             info!(session_id, "session removed");
             Ok(())
@@ -749,7 +756,7 @@ impl SessionManager {
             // TTL exceeded
             if age > session.ttl_secs {
                 warn!(session_id = %id, age_secs = age, "session expired (TTL)");
-                self.count_rests(&session.attachments);
+                self.count_rests(&session.attachments, pace_setter(session));
                 removed.push(id.clone());
                 return false;
             }
@@ -1801,5 +1808,56 @@ mod tests {
         assert!(tx.send_roster(presence()).is_err());
         assert!(tx.send_roster(presence()).is_err());
         assert_eq!(tx.waiting(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_owner_gets_the_end_and_the_exit_however_much_waits_for_others() {
+        for with_viewer in [true, false] {
+            let (mgr, ids) = sessions(if with_viewer { 4 } else { 40 }, b"").await;
+            let mine = session_with_output(&mgr, b"").await;
+            let owner = client(&mgr, &mine, 9000, "control", "alice", 1e6).await;
+            if with_viewer {
+                let _ = client(&mgr, &mine, 9001, "readonly", "alice", FAST).await;
+            }
+            for (n, id) in ids.iter().enumerate() {
+                for c in 0..60 {
+                    let _ = client(&mgr, id, n as u32 * 100 + c, "readonly", "bob", 0.0).await;
+                }
+                let each = if with_viewer { 3 * MIB / 2 } else { MIB / 8 };
+                pump(&mgr, id, each).await;
+            }
+            assert!(waiting(&mgr).await > 240 * MIB);
+            let total = if with_viewer {
+                3 * MIB
+            } else {
+                MIB / 4 - 16384
+            };
+            pump(&mgr, &mine, total).await;
+            mgr.finish(&mine, 7).await;
+            assert!(waiting(&mgr).await <= 257 * MIB);
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            let got = owner.lock().unwrap();
+            assert_eq!(got.0, total);
+            let exit = got.1.iter().rev().nth(1).map(|e| &e.payload);
+            assert!(
+                matches!(exit, Some(Payload::Exit(e)) if e.code == 7),
+                "{exit:?}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn even_those_who_set_the_pace_are_limited_when_their_sessions_are_over() {
+        let mgr = SessionManager::new(100, 3600, 3600);
+        for n in 0..70 {
+            let id = session_with_output(&mgr, b"").await;
+            let _ = client(&mgr, &id, n, "control", "alice", 0.0).await;
+            let _ = client(&mgr, &id, 100 + n, "readonly", "alice", FAST).await;
+            pump(&mgr, &id, 15 * MIB / 4).await;
+            mgr.finish(&id, 0).await;
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            assert!(waiting(&mgr).await <= 256 * MIB);
+        }
+        assert!(waiting(&mgr).await > 240 * MIB);
     }
 }

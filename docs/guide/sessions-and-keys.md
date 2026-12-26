@@ -62,12 +62,16 @@ terminal (`kind: 'pty'`) goes on after the gap with what comes once the handler 
 `'output-incomplete'` also when `onData` is never set, unless the session is read with `read()`. For a missing `onStderr` it is only said once the handler is set.
 
 On the Rust `wsh-server` a command waits when its output is not read, as over `ssh`. When several clients are attached, one of them sets the pace: a client
-that may type, one of the user who owns the session if there is any. Among several it is the one that attached first. If it reads slowly, the command is slow. It is not detached for that, except in the case of two clients below.
+that may type, one of the user who owns the session if there is any. Among several it is the one that attached first. If it reads slowly, the command is slow. It is not detached for that, except in the two
+cases below.
 
 Nobody waits for the others: read-only clients, and further ones that may type. One that is more than 32 MiB behind is detached. It gets a server error that says
-why (`client.onError`), and its session closes without an exit status. It can attach again and begins with the output that the session retains. When more than
-256 MiB of output wait for such clients and for clients of sessions that are over, on the whole server, the one that is furthest behind is detached. (That counts what waits in the server itself. What a connection
-has already taken over comes on top: up to about 10 MiB for each connection that does not read.) With only read-only clients attached, or nobody, the command runs on.
+why (`client.onError`), and its session closes without an exit status. It can attach again and begins with the output that the session retains.
+
+When more than 256 MiB of output wait on the whole server, for such clients and for clients of sessions that are over, the one that is furthest behind is detached.
+A client that may type counts there too if it was far behind when it began to set the pace. One that set the pace when its session ended is detached only after all
+others. That is what waits in the server itself. What a connection has already taken over comes on top: about 10 MiB, as measured with one that does not read.
+With only read-only clients attached, or nobody, the command runs on.
 
 A client whose machine sleeps or has lost its network is still attached. If it sets the pace, it holds a command with much output up. When it has taken nothing for
 30 s and the same user has another client attached that may type, that one sets the pace until the first has caught up; the first is then one of those that nobody waits
