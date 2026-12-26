@@ -19,7 +19,7 @@ export const DEFAULT_MAX_DETACHED = 16;
 export const MAX_WRITERS = 64;
 const MAX_WRITER_ID = 64;
 import { MAX_ATTACHMENTS } from './server/constants.mjs';
-import { MAX_WAITING_INPUT, OutputQueue, waitForRoom, waitingLimit } from './server/flow.mjs';
+import { HeldUpOfLate, InputGate, MAX_WAITING_INPUT, OutputQueue, waitForRoom, waitingLimit } from './server/flow.mjs';
 export { MAX_ATTACHMENTS };
 
 const NO_EXPIRY = new Uint8Array(8).fill(0xff);
@@ -113,10 +113,11 @@ export class HostedSession {
   detachedAt = 0;
   name;
   #timer = null;
+  #heldUp = new HeldUpOfLate();
   /** Pending while the output waits for an attachment. @type {Promise<void> | null} */
   #gate = null;
   /** Input that the process has not taken yet, whoever sent it. */
-  #inputWaiting = 0;
+  #stdin = new InputGate((bytes) => this.handlers.input?.(bytes));
   /** `principal, writer id` -> Writer, the longest unused first. @type {Map<string, Writer>} */
   #writers = new Map();
 
@@ -161,20 +162,19 @@ export class HostedSession {
   /**
    * Input from an attachment, on its way to the process. Every byte is counted for the attachment's writer, whether or not the
    * process still takes it: the count is a position in what the client sent.
-   * @returns {Promise<unknown> | undefined | false} settles when the process has taken it; false when too much waits (it is then neither
-   *   counted nor passed on, and the caller ends the connection)
+   * @param {import('./server/flow.mjs').InputShare} [share] - told when the process has taken it
+   * @returns {boolean} false when too much waits: it is then neither counted nor passed on, and the caller ends the connection
    */
-  input(att, bytes) {
+  input(att, bytes, share) {
     const n = bytes?.byteLength ?? 0;
-    if (!att.fenced && this.#inputWaiting > 0 && this.#inputWaiting + n > MAX_WAITING_INPUT) return false;
-    if (!this.countInput(att, n)) return undefined;
-    const taken = this.handlers.input?.(bytes);
-    if (typeof taken?.then !== 'function') return undefined;
-    this.#inputWaiting += n;
-    const done = () => { this.#inputWaiting -= n; };
-    taken.then(done, done);
-    return taken;
+    const { waiting } = this.#stdin;
+    if (!att.fenced && waiting > 0 && waiting + n > MAX_WAITING_INPUT) return false;
+    if (this.countInput(att, n) && n > 0) this.#stdin.write(bytes, share);
+    return true;
   }
+
+  /** The attachment's input is over: tell the process, after all input before it. */
+  endInput(att) { if (!att.fenced) this.#stdin.end(() => this.handlers.inputEnd?.()); }
 
   /** Count input that is consumed but not passed on (a primer). False if the attachment's writer has moved on. */
   countInput(att, n) {
@@ -217,6 +217,7 @@ export class HostedSession {
 
   attach(att) {
     att.queue ??= new OutputQueue();
+    if (!this.attachments.has(att)) this.#heldUp.keep([...this.attachments].filter((a) => !a.fenced), att.principal, att.queue);
     this.attachments.add(att);
     this.state = 'attached';
     this.#clearTimer();

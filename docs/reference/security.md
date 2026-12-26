@@ -127,10 +127,9 @@ out explicitly below rather than left to be discovered.
   operator you accepted using what you allowed (a rule for `*` is every public host; a rule that names a private range is that range),
   a host whose policy names a destination it should not, a destination that answers with something hostile, or a relay that decides
   to stop carrying it. **What the relay holds is bounded and never has a hole in it.** Credit keeps a connection to 256 KiB in flight
-  a direction; the relay delivers each recipient's forwards in order, one at a time (the JS relay queues at most 32 MiB for one
-  recipient, the Rust relay 32 MiB for each connection that sends to it), and if a recipient does not keep up past that, the relay ENDS
-  a connection (the JS relay the one that does not read, the Rust relay the operator) instead of skipping a frame: no frame is
-  dropped, and nothing later is delivered after a gap. **A sealed bridge detects a relay that alters,
+  a direction; the relay delivers each recipient's forwards in order, one at a time (it queues at most 32 MiB for
+  each connection that sends to one), and if a recipient does not keep up past that, the relay ENDS the operator's connection
+  instead of skipping a frame: no frame is dropped, and nothing later is delivered after a gap. **A sealed bridge detects a relay that alters,
   replays or reorders a frame**: the host does not act on it, says `seal-failed` (`onRefused`) and ends the bridge, and nothing more is
   served over it; the operator's pending requests fail by timeout. **Who is asking:** the host chooses at start whether it takes an
   operator's identity from proof (`requireOperatorProof`, `--require-operator-proof`) or from the relay's word

@@ -10,7 +10,7 @@ import { WshClient, generateKeyPair, exportPublicKeySSH } from '../src/index.mjs
 import { createWshServer } from '../src/server/index.mjs';
 import { createConnectionFactory } from '../src/server/connection.mjs';
 import { SessionRegistry } from '../src/session-registry.mjs';
-import { close as closeMsg, open as openMsg, sessionData, signal as signalMsg, MSG } from '../src/messages.gen.mjs';
+import { close as closeMsg, open as openMsg, ping, sessionData, signal as signalMsg, MSG } from '../src/messages.gen.mjs';
 import { ptyInput, ptyOutput } from '../src/server/pty-io.mjs';
 import { INPUT_WINDOW, MAX_UNPAUSED_OUTPUT, MAX_WAITING_BESIDE_OTHERS, MAX_WAITING_INPUT, MAX_WAITING_OUTPUT, OutputQueue, TOO_MUCH_INPUT, waitForRoom, waitingLimit } from '../src/server/flow.mjs';
 
@@ -114,6 +114,32 @@ describe('who has not kept up', () => {
     slow.queue.add(1000, new Promise(() => {}));
     assert.equal(slow.queue.isBehind(waitingLimit(new Set([slow, fast]))), true);
   });
+  it('one that comes back goes on with the time for which it held others up', (t) => {
+    let now = 1000;
+    t.mock.method(performance, 'now', () => now);
+    const reg = new SessionRegistry();
+    const s = reg.create({ owner: { username: 't', principal: 't', fingerprint: null }, kind: 'exec' });
+    const attach = (principal) => { const att = { principal, write() {}, notify() {}, exit() {} }; s.attach(att); return att; };
+    const total = (att, ms = 0) => { const since = now; now += ms; return att.queue.held.count(since); };
+    attach('a');
+    const b = attach('b');
+    assert.equal(total(b, 4000), 4000);
+    const second = attach('b');
+    assert.equal(total(second), 0, 'one beside it has its own');
+    s.detach(b); s.detach(second);
+    now += 1000;
+    const back = attach('b');
+    assert.equal(total(back, 500), 3500);
+    assert.equal(total(attach('c')), 0);
+    back.fenced = true; // its writer comes back on another connection
+    const resumed = attach('b');
+    s.detach(back);
+    assert.equal(total(resumed), 3500);
+    s.detach(resumed);
+    now += 4000;
+    assert.equal(total(attach('b')), 0, 'it goes down again');
+    reg.closeAll();
+  });
   it('links of about the same speed stay', async (t) => assert.deepEqual(await left(t, [20_000, 18_000], 60_000), [0, 1]));
 });
 
@@ -142,12 +168,12 @@ describe('input waits for the program', () => {
       void conn.room().then(() => { room = true; });
       await sleep(20);
       assert.equal(room, false, 'a transport is told not to read on');
-      for (let i = 5; i < 32; i++) conn.receiveMessage(sessionData({ channelId: 1, data }));
+      for (let i = 5; i < 31; i++) conn.receiveMessage(sessionData({ channelId: 1, data }));
       await sleep(20);
-      assert.deepEqual([closed, taken], [[], MAX_WAITING_INPUT]);
+      assert.deepEqual([closed, taken], [[], 31 * MIB]); // and a message costs a little more than its data
       conn.receiveMessage(sessionData({ channelId: 1, data }));
       await until('ended', () => closed.length > 0);
-      assert.deepEqual([closed, taken, room], [[TOO_MUCH_INPUT], MAX_WAITING_INPUT, true]);
+      assert.deepEqual([closed, taken, room], [[TOO_MUCH_INPUT], 31 * MIB, true]);
       sessions?.closeAll();
     });
   }
@@ -195,6 +221,67 @@ describe('input waits for the program', () => {
     assert.equal(s.input(att, new Uint8Array(1)), false);
     assert.equal(att.writer.count, 0, 'and what was refused is not counted');
     reg.closeAll();
+  });
+
+  /** An exec with a data stream, as a client that keeps to its window sees it. */
+  async function execStream({ conn, sent }) {
+    conn.receiveMessage(openMsg({ kind: 'exec', command: 'x' }));
+    const n = sent.length;
+    await until('open', () => sent.length > n);
+    const s = { held: 0, write: async () => {}, close: async () => {}, hold(k) { this.held += k; }, release(k) { this.held -= k; } };
+    conn.bindStream(s);
+    s.onData(new Uint8Array(1)); // the primer
+    return s;
+  }
+
+  for (const sessions of [null, new SessionRegistry()]) {
+    it(`many small writes are put together while the program takes nothing${sessions ? ' (hosted session)' : ''}`, async () => {
+      const pieces = []; let ended = false; const release = [];
+      const execRunner = (_c, io) => { io.onInput((d) => { pieces.push(Uint8Array.from(d)); return new Promise((r) => release.push(r)); }); io.onInputEnd(() => { ended = true; }); return new Promise(() => {}); };
+      const m = await messages({ execRunner, sessions, dataStreams: true });
+      const s = await execStream(m);
+      const N = 200_000;
+      for (let i = 0; i < N; i++) s.onData(Uint8Array.of(i % 251));
+      s.onData(new Uint8Array(5000).fill(9));
+      s.onEnd();
+      await sleep(20);
+      assert.ok(pieces.length <= 64, `${pieces.length} pieces were given to it`);
+      assert.deepEqual([s.held, ended], [N + 5000, false]);
+      for (let i = 0; i < 1000 && !ended; i++) { for (const r of release.splice(0)) r(); await sleep(0); }
+      for (const r of release.splice(0)) r();
+      await until('taken', () => s.held === 0);
+      const all = Buffer.concat(pieces);
+      assert.equal(all.length, N + 5000);
+      assert.ok(all.every((b, i) => b === (i < N ? i % 251 : 9)), 'in order');
+      assert.ok(pieces.length < 100, `${pieces.length} pieces`);
+      assert.deepEqual([ended, m.closed], [true, []]);
+      m.conn.close();
+      sessions?.closeAll();
+    });
+  }
+
+  it('small messages that wait count for more than their bytes', async () => {
+    const { conn, closed } = await messages({ send: () => new Promise(() => {}) });
+    let n = 0;
+    for (; n < 1_000_000 && !closed.length; n++) conn.receiveMessage(ping({ id: n }), 16);
+    assert.deepEqual(closed, [TOO_MUCH_INPUT]);
+    assert.ok(n < 200_000, `${n} were let in`);
+  });
+
+  it('a client that keeps to the window of each of its 64 streams stays', async () => {
+    const execRunner = (_c, io) => { io.onInput(() => new Promise(() => {})); return new Promise(() => {}); };
+    const m = await messages({ execRunner, dataStreams: true });
+    const streams = [];
+    for (let i = 0; i < 64; i++) {
+      const s = await execStream(m);
+      for (let k = 0; k < 16; k++) s.onData(new Uint8Array(65536));
+      streams.push(s);
+    }
+    m.conn.receiveMessage(sessionData({ channelId: 99, data: new Uint8Array(4 * MIB) }));
+    await sleep(20);
+    assert.deepEqual(m.closed, []);
+    for (let k = 0; k < 40 && !m.closed.length; k++) streams[0].onData(new Uint8Array(MIB));
+    assert.deepEqual(m.closed, [TOO_MUCH_INPUT], 'but not one that does not');
   });
 
   it('a client that opens no data stream does not hold its command up for good', async () => {

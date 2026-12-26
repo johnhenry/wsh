@@ -301,18 +301,15 @@ class QMuxStream {
   // ── Flow control (receive side) ─────────────────────────────────
 
   /**
-   * The application has `bytes` of what it received still to use: the peer is given room for them only when the returned function is called.
+   * The application has `bytes` of what it received still to use: the peer is given room for them only when they are let go with `release()`.
    * Without it, bytes count as used when `onData` returns.
    */
-  hold(bytes) {
-    this.#held += bytes;
-    let open = true;
-    return () => {
-      if (!open) return;
-      open = false;
-      this.#held -= bytes;
-      this.#maybeGrantMoreWindow();
-    };
+  hold(bytes) { this.#held += bytes; }
+
+  /** `bytes` that were held are used. */
+  release(bytes) {
+    this.#held -= bytes;
+    this.#maybeGrantMoreWindow();
   }
 
   /** How far the peer may be ahead of what was used. A larger one is told to the peer with the next data. With more `parts` it is topped up sooner. */
