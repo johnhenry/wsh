@@ -689,7 +689,7 @@ pub async fn connect_checked(
     }
     if let Ok(client) = &result {
         match client.host_key() {
-            Some(k) if client.host_key_newly_pinned() => eprintln!(
+            Some(k) if client.host_key_newly_pinned() => say!(
                 "Warning: Permanently added '{host}' (host key {}) to the list of known hosts.",
                 k.fingerprint
             ),
