@@ -101,7 +101,11 @@ pub async fn run(
             }
             let code = end_unread(&session, &client).await;
             // Somebody wanted this output and it is lost (a full disk): that is not a success, whatever the command says.
-            std::process::exit(if code == 0 && !nobody_reads { 255 } else { code });
+            std::process::exit(if code == 0 && !nobody_reads {
+                255
+            } else {
+                code
+            });
         }
     }
 
