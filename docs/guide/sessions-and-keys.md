@@ -49,6 +49,10 @@ first-class, resumable object, not just a pipe.
 a clean close, an `Error` when the session ended abnormally, so a client can
 distinguish "you closed it" from "it died" without guessing from side effects.
 
+On the Rust `wsh-server` a command waits when its output is not read, as over `ssh`: a client that is attached and does not read holds it up. When
+several clients are attached and one of them has not read for 5 s while another has, that one is detached (its session closes without an exit
+status) and the others go on. With nobody attached, the command runs on.
+
 ### Why the connection closed
 
 When the host, a relay or the network ends the connection, `client.onClose`
