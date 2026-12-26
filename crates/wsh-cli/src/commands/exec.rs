@@ -36,13 +36,6 @@ const OUTPUT_BUFFER: usize = 64 * 1024;
 /// How long a command whose output nobody takes has to end.
 const HANG_UP_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// `eprintln!` for a stderr that may not take anything (closed, or on a full disk): `eprintln!` would abort then.
-macro_rules! say {
-    ($($arg:tt)*) => {{
-        let _ = writeln!(std::io::stderr(), $($arg)*);
-    }};
-}
-
 /// How the output ended, when all of it that can be written is.
 enum Copied {
     All,

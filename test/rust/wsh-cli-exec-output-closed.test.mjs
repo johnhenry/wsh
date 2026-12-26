@@ -3,7 +3,7 @@
 //
 // Prerequisite: `cargo build --release -p wsh-cli -p wsh-server` (or WSH_BIN and WSH_SERVER_BIN). HOME is a scratch directory.
 
-import { describe, it, before, after } from 'node:test';
+import { describe, it, before, after, beforeEach, afterEach } from 'node:test';
 import './helpers/guard.mjs';
 import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
@@ -29,6 +29,10 @@ describe('the Rust wsh when nobody reads its output any more', () => {
     execFileSync(WSH_BIN, ['keygen', 'default'], { env, stdio: 'ignore' });
     mkdirSync(path.join(home, '.wsh'), { recursive: true });
     writeFileSync(path.join(home, '.wsh', 'authorized_keys'), readFileSync(path.join(home, '.wsh', 'keys', 'default.pub')), { mode: 0o600 });
+  });
+
+  // The server limits the logins of one address per minute, so each test gets its own.
+  beforeEach(async () => {
     server = spawn(SERVER_BIN, ['--port', '0', '--generate-cert'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
     let log = '';
     const port = await new Promise((resolve, reject) => {
@@ -42,10 +46,11 @@ describe('the Rust wsh when nobody reads its output any more', () => {
     base = ['--accept-new-host-key', '-t', 'ws', '-p', String(port), `${user}@localhost`];
   });
 
-  after(async () => {
+  afterEach(async () => {
     if (server && server.exitCode === null) { const gone = new Promise((r) => server.once('exit', r)); server.kill(); await gone; }
-    rmSync(home, { recursive: true, force: true });
   });
+
+  after(() => rmSync(home, { recursive: true, force: true }));
 
   /** Run `wsh ... command`, read its first output and close the pipe. */
   const readOnce = (command) => new Promise((resolve) => {

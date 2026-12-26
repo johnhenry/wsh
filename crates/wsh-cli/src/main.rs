@@ -4,6 +4,14 @@
 //! Provides interactive PTY sessions, one-off command execution,
 //! key management, file transfer, and MCP tool discovery.
 
+/// `eprintln!` for a stderr that may not take anything (closed, or on a full disk): `eprintln!` would abort then.
+macro_rules! say {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
 mod commands;
 mod config;
 #[allow(dead_code)]
@@ -1123,8 +1131,7 @@ async fn main() {
     if let Err(e) = result {
         commands::forward::cleanup();
         error!("{:#}", e);
-        use std::io::Write;
-        let _ = writeln!(std::io::stderr(), "wsh: {e:#}"); // `eprintln!` would abort when stderr cannot be written
+        say!("wsh: {e:#}");
         std::process::exit(1);
     }
 
