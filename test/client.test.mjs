@@ -1222,6 +1222,16 @@ describe('WshSession data-stream EOF vs EXIT/CLOSE control-message race (wsh #24
     assert.ok(Date.now() - start >= 1900, 'it was waited for');
   });
 
+  it('close() does not wait for a data stream that goes on (#426)', async () => {
+    const { session, sendData } = await makeControllableStreamSession();
+    let closes = 0;
+    session.onClose = () => { closes++; };
+    sendData(10);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const settled = await Promise.race([session.close().then(() => true), new Promise((resolve) => setTimeout(resolve, 2000, false))]);
+    assert.deepEqual([settled, closes, session.state], [true, 1, 'closed']);
+  });
+
   it('after CLOSE, close() and a lost connection end the session at once', async () => {
     const one = await overtaken();
     let closes = 0;
@@ -1272,6 +1282,18 @@ describe('WshSession E2E guards, at the level that chooses the arguments', () =>
   }
 
   const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+
+  it('sends the frames of writes that are not awaited in the order of the calls, and CLOSE after them (#425)', async () => {
+    for (let round = 0; round < 10; round++) {
+      const { a, wire } = await linkedPair();
+      const writes = Array.from({ length: 20 }, (_, i) => a.write(new Uint8Array(i % 2 ? 100 : 200_000)));
+      await a.close();
+      assert.equal(wire.length, 20, 'all of them are out when close() has returned');
+      await Promise.all(writes);
+      const counters = wire.map(({ nonce }) => Number(new DataView(nonce.buffer, nonce.byteOffset, 8).getBigUint64(0, false)));
+      assert.deepEqual(counters, Array.from({ length: 20 }, (_, i) => i));
+    }
+  });
 
   it('never seals two frames under the same nonce (#39)', async () => {
     /*
