@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- The JavaScript client no longer loses the end of a command's output over WebTransport (#418). The host's `Close` can overtake the last data there, most often when several commands run at once, and the session ended on it. It now ends
+  when all output has arrived. If the host never ends the data stream, it ends 2 s after the last data. `onExit` can still come before the last output; `onClose` comes after it.
 - Rust: `wsh host command | head` ends when nobody reads its output any more, as `ssh` does (#412). It hangs up on the command and returns its exit status, or 255 when it reports none within 2 s.
   Output that cannot be written for another reason, such as a full disk, ends it in the same way with a message, and never with 0: a status of 0 becomes 255.
 

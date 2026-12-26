@@ -3817,7 +3817,7 @@ export class WshClient {
 
     // Close all sessions.
     for (const session of this.#sessions.values()) {
-      session._handleControlMessage({ type: MSG.CLOSE });
+      session._handleControlMessage({ type: MSG.CLOSE }, { connectionLost: true });
     }
     this.#sessions.clear(); this.#rpcLinks.clear();
 
