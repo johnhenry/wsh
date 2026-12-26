@@ -1082,7 +1082,7 @@ async function makeControllableStreamSession() {
   const session = new WshSession(dummyTransport, 1, {}, 'exec', { dataMode: 'stream' });
   session._bind(readable, new WritableStream());
 
-  return { session, sendData: (n) => controller.enqueue(new Uint8Array(n)), closeDataStream: () => controller.close() };
+  return { session, sendData: (n) => controller.enqueue(new Uint8Array(n)), closeDataStream: () => controller.close(), loseDataStream: () => controller.error(new Error('lost')) };
 }
 
 describe('WshSession data-stream EOF vs EXIT/CLOSE control-message race (wsh #24)', () => {
@@ -1220,6 +1220,7 @@ describe('WshSession data-stream EOF vs EXIT/CLOSE control-message race (wsh #24
     assert.deepEqual(seen, { bytes: 30, closedAt: 30 });
     assert.equal(session.state, 'closed');
     assert.ok(Date.now() - start >= 1900, 'it was waited for');
+    assert.equal(session.closeReason?.code, 'output-incomplete');
   });
 
   it('after CLOSE, close() and a lost connection end the session at once', async () => {
@@ -1233,8 +1234,114 @@ describe('WshSession data-stream EOF vs EXIT/CLOSE control-message race (wsh #24
     await one.session.close();
     assert.equal(closes, 1);
     const two = await overtaken();
+    assert.equal(one.session.closeReason, null);
     two.session._handleControlMessage({ type: MSG.CLOSE }, { connectionLost: true });
+    assert.equal(two.session.closeReason?.code, 'output-incomplete');
     assert.deepEqual([two.session.state, two.seen.closedAt], ['closed', 10]);
+  });
+
+  it('a data stream that is lost after the exit is told apart from one that ended (#421)', async () => {
+    const lost = await overtaken();
+    lost.loseDataStream();
+    await lost.closed;
+    assert.equal(lost.session.closeReason?.code, 'output-incomplete');
+    const whole = await overtaken();
+    whole.closeDataStream();
+    await whole.closed;
+    assert.equal(whole.session.closeReason, null);
+  });
+
+  // ── What comes before a handler is set (#420) ──
+
+  /** Set the handlers one by one in an order of no meaning; everything they are called with. */
+  function listen(session) {
+    const calls = [];
+    session.onClose = (reason) => calls.push(['close', reason]);
+    session.onExit = (code) => calls.push(['exit', code]);
+    session.onStderr = (d) => calls.push(['stderr', d.byteLength]);
+    session.onData = (d) => calls.push(['data', d.byteLength]);
+    return calls;
+  }
+  const turn = () => new Promise((resolve) => setTimeout(resolve, 5));
+
+  async function virtualSession(options = {}) {
+    const { WshSession } = await import('../src/session.mjs');
+    const session = new WshSession({ sendControl: async () => {} }, 1, {}, 'exec', { dataMode: 'virtual', ...options });
+    session._activateVirtual(async () => {});
+    const data = (n, channel = 1) => session._handleControlMessage({ type: MSG.SESSION_DATA, channel_id: channel, data: new Uint8Array(n) });
+    return { session, data };
+  }
+
+  it('a session that is over before a handler is set still says all of it, once and in order (stream)', async () => {
+    const { session, sendData, closeDataStream } = await makeControllableStreamSession();
+    sendData(1); await turn();
+    sendData(2); await turn();
+    session._handleControlMessage({ type: MSG.EXIT, code: 3 });
+    session._handleControlMessage({ type: MSG.CLOSE });
+    closeDataStream();
+    await turn();
+    assert.equal(session.state, 'closed');
+    const calls = listen(session);
+    assert.deepEqual(calls, [], 'not while the caller is still setting handlers');
+    await turn();
+    assert.deepEqual(calls, [['data', 1], ['data', 2], ['exit', 3], ['close', null]]);
+    const again = listen(session);
+    await turn();
+    assert.deepEqual(again, []);
+  });
+
+  it('the same in virtual mode, with stderr, and what comes live goes after what was kept', async () => {
+    const { session, data } = await virtualSession({ stderrChannelId: 2 });
+    data(1); data(2, 2); data(3);
+    const calls = listen(session);
+    data(4);
+    session._handleControlMessage({ type: MSG.EXIT, code: 0 });
+    session._handleControlMessage({ type: MSG.CLOSE });
+    await turn();
+    assert.deepEqual(calls, [['data', 1], ['stderr', 2], ['data', 3], ['data', 4], ['exit', 0], ['close', null]]);
+  });
+
+  it('a handler that is there is called at once, whatever waits for another one', async () => {
+    const { session, data } = await virtualSession();
+    session._handleControlMessage({ type: MSG.EXIT, code: 0 });
+    const got = [];
+    session.onData = (d) => got.push(d.byteLength);
+    data(5);
+    assert.deepEqual(got, [5]);
+  });
+
+  it('keeps 1 MiB, and says so when a handler comes after more than that', async () => {
+    const { session, data } = await virtualSession();
+    for (let i = 0; i < 20; i++) data(100_000);
+    const calls = listen(session);
+    await turn();
+    data(7);
+    session._handleControlMessage({ type: MSG.CLOSE });
+    assert.deepEqual(calls.slice(0, 11), [...Array(10).fill(['data', 100_000]), ['data', 7]]);
+    assert.equal(calls[11][0], 'close');
+    assert.equal(calls[11][1].code, 'output-incomplete');
+    assert.equal(calls.length, 12);
+  });
+
+  it('nobody who sets no data handler is told of missing output, and read() is not doubled', async () => {
+    const { session, data } = await virtualSession();
+    for (let i = 0; i < 20; i++) data(100_000);
+    let total = 0;
+    for (let i = 0; i < 20; i++) total += (await session.read()).byteLength;
+    assert.equal(total, 2_000_000);
+    session._handleControlMessage({ type: MSG.CLOSE });
+    assert.equal(session.closeReason, null);
+  });
+
+  it('CLOSE before the data stream is bound: its output is still read', async () => {
+    const { WshSession } = await import('../src/session.mjs');
+    const session = new WshSession({ sendControl: async () => {} }, 1, {}, 'exec', { dataMode: 'stream' });
+    session._handleControlMessage({ type: MSG.EXIT, code: 0 });
+    session._handleControlMessage({ type: MSG.CLOSE });
+    session._bind(new ReadableStream({ start(c) { c.enqueue(new Uint8Array(9)); c.close(); } }), new WritableStream());
+    const calls = listen(session);
+    await turn();
+    assert.deepEqual(calls, [['exit', 0], ['data', 9], ['close', null]]);
   });
 });
 
@@ -1272,6 +1379,22 @@ describe('WshSession E2E guards, at the level that chooses the arguments', () =>
   }
 
   const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+
+  it('delivers frames in order whatever their size, and all of them before onExit and onClose', async () => {
+    for (let round = 0; round < 10; round++) {
+      const { a, b, wire } = await linkedPair();
+      for (let i = 0; i < 20; i++) await a.write(new Uint8Array(i % 2 ? 100 : 200_000).fill(i));
+      const got = [];
+      b.onData = (d) => got.push(d[0]);
+      b.onExit = () => got.push('exit');
+      const closed = new Promise((resolve) => { b.onClose = () => { got.push('close'); resolve(); }; });
+      for (const m of wire) b._handleControlMessage(m);
+      b._handleControlMessage({ type: MSG.EXIT, code: 0 });
+      b._handleControlMessage({ type: MSG.CLOSE });
+      await closed;
+      assert.deepEqual(got, [...Array.from({ length: 20 }, (_, i) => i), 'exit', 'close']);
+    }
+  });
 
   it('never seals two frames under the same nonce (#39)', async () => {
     /*

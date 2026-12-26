@@ -48,7 +48,11 @@ first-class, resumable object, not just a pipe.
 `session.onClose` receives a `closeReason` (`Error | null`) — `null` for
 a clean close, an `Error` when the session ended abnormally, so a client can
 distinguish "you closed it" from "it died" without guessing from side effects.
-For a command, it comes after the last of the output. `session.onExit` can come before that: wait for `onClose` to have all of it.
+For a command, it comes after the last of the output. `session.onExit` can come before that: wait for `onClose` to have all of it. If part of
+the output is missing (the connection was lost, or the host never ended the stream), `closeReason.code` is `'output-incomplete'`.
+
+`onData`, `onStderr`, `onExit` and `onClose` can be set after `openSession()` has returned: what came earlier is kept, up to 1 MiB of output,
+and given to the first handler.
 
 ### Why the connection closed
 

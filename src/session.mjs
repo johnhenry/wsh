@@ -38,6 +38,14 @@ const DATA_EOF_CLOSE_GRACE_MS = 300;
  */
 const CLOSE_DATA_IDLE_MS = 2000;
 
+/** How much output is kept, of stdout and of stderr each, while no handler is set for it: a stream's flow-control window. */
+const MAX_HELD_BYTES = 1024 * 1024;
+
+/** The `closeReason` of a session whose output is not all there, although the command has ended. */
+function outputIncomplete(why) {
+  return Object.assign(new Error(`wsh: the output of the command is incomplete: ${why}`), { name: 'OutputIncompleteError', code: 'output-incomplete' });
+}
+
 /** Input sent again after a resume goes in messages of at most this many bytes. */
 const INPUT_RESEND_CHUNK_BYTES = 16 * 1024;
 
@@ -161,6 +169,12 @@ export class WshSession {
   /** Whether the data stream is being read, and whether the host's CLOSE came while it was. */
   #pumping = false;
   #closeReceived = false;
+  #closeEmitted = false;
+  /** Encrypted frames that are being opened: how many, and when the last of them is done. */
+  #framesOpening = 0;
+  #frameOpening = Promise.resolve();
+  /** `read()` is in use: it has a queue of its own, and nothing is kept for `onData`. */
+  #readDirectly = false;
   /** @type {ReadableStreamDefaultReader<Uint8Array>|null} */
   #stdoutReader = null;
 
@@ -186,12 +200,23 @@ export class WshSession {
   #closeReason = null;
 
   // ── Callbacks ───────────────────────────────────────────────────────
+  //
+  // `onData`, `onStderr`, `onExit` and `onClose` can come before the caller had a chance to set a handler: the session is resolved by a
+  // promise, and a short command can be over by then. What comes without a handler is kept and given to the first one that is set (#420).
+
+  #handlers = { onData: null, onStderr: null, onExit: null, onClose: null };
+  /** @type {Array<{type: string, args: () => any[]}>} What came without a handler, in order. */
+  #held = [];
+  /** Bytes in `#held`; `Infinity` once some were left out, so that nothing after a hole is kept. */
+  #heldBytes = { onData: 0, onStderr: 0 };
+  #deliveryDue = false;
 
   /**
    * Called when stdout/stderr data arrives.
    * @type {function(Uint8Array): void|null}
    */
-  onData = null;
+  get onData() { return this.#handlers.onData; }
+  set onData(fn) { this.#setHandler('onData', fn); }
 
   /**
    * Called when stderr data arrives, for a session opened with `stdio: 'pipes'`
@@ -199,19 +224,22 @@ export class WshSession {
    * null-safe to leave unset: it only ever fires for such sessions.
    * @type {function(Uint8Array): void|null}
    */
-  onStderr = null;
+  get onStderr() { return this.#handlers.onStderr; }
+  set onStderr(fn) { this.#setHandler('onStderr', fn); }
 
   /**
    * Called when the remote process exits.
    * @type {function(number): void|null}
    */
-  onExit = null;
+  get onExit() { return this.#handlers.onExit; }
+  set onExit(fn) { this.#setHandler('onExit', fn); }
 
   /**
    * Called when the session is fully closed.
    * @type {function(): void|null}
    */
-  onClose = null;
+  get onClose() { return this.#handlers.onClose; }
+  set onClose(fn) { this.#setHandler('onClose', fn); }
 
   /**
    * Called when speculative local echo is acknowledged by the remote peer.
@@ -734,6 +762,11 @@ export class WshSession {
         }
         throw new Error('Session not yet activated — virtual backend unavailable');
       }
+      if (!this.#readDirectly && !this.#handlers.onData) {
+        this.#readDirectly = true;
+        this.#held = this.#held.filter((e) => e.type !== 'onData');
+        this.#heldBytes.onData = 0;
+      }
       const { done, value } = await this.#virtualBackend.read();
       return done ? null : value || new Uint8Array();
     }
@@ -834,6 +867,54 @@ export class WshSession {
     this.#emitClose();
   }
 
+  // ── Handlers ────────────────────────────────────────────────────────
+
+  #setHandler(type, fn) {
+    this.#handlers[type] = fn ?? null;
+    if (typeof fn !== 'function') return;
+    if (this.#heldBytes[type] === Infinity) {
+      this.#heldBytes[type] = 0;
+      this.#closeReason ??= outputIncomplete(`more than ${MAX_HELD_BYTES} bytes came before ${type} was set`);
+    }
+    if (this.#deliveryDue || !this.#held.some((e) => e.type === type)) return;
+    // Not at once: the caller sets the other handlers in the same turn, and they are to be called in the order things came.
+    this.#deliveryDue = true;
+    queueMicrotask(() => this.#deliverHeld());
+  }
+
+  #deliverHeld() {
+    const kept = [];
+    for (let i = 0; i < this.#held.length; i++) { // it can grow meanwhile
+      const e = this.#held[i];
+      if (!this.#handlers[e.type]) { kept.push(e); continue; }
+      if (e.size) this.#heldBytes[e.type] -= e.size;
+      this.#call(e.type, e.args());
+    }
+    this.#held = kept;
+    this.#deliveryDue = false;
+  }
+
+  /** Call a handler, or keep the call for the one that will be set. */
+  #emit(type, args, size = 0) {
+    if (this.#handlers[type] && !this.#deliveryDue) { this.#call(type, args()); return; }
+    if (size > 0 && !this.#handlers[type]) {
+      if (type === 'onData' && this.#readDirectly) return;
+      if (this.#heldBytes[type] + size > MAX_HELD_BYTES) { this.#heldBytes[type] = Infinity; return; }
+      this.#heldBytes[type] += size;
+      this.#held.push({ type, args, size });
+      return;
+    }
+    this.#held.push({ type, args, size: 0 });
+  }
+
+  #call(type, args) {
+    try {
+      this.#handlers[type]?.apply(this, args);
+    } catch (err) {
+      console.error(`[wsh:session] ${type} handler error:`, err);
+    }
+  }
+
   // ── Control message dispatch ────────────────────────────────────────
 
   /**
@@ -842,27 +923,23 @@ export class WshSession {
    * @internal
    */
   _handleControlMessage(msg, { connectionLost = false } = {}) {
+    if (this.#framesOpening > 0 && (msg.type === MSG.EXIT || msg.type === MSG.CLOSE)) {
+      void this.#frameOpening.then(() => this._handleControlMessage(msg, { connectionLost }));
+      return;
+    }
     switch (msg.type) {
       case MSG.SESSION_DATA: {
         if (this.stderrChannelId !== undefined && msg.channel_id === this.stderrChannelId) {
           if (msg.data && msg.data.byteLength > 0) {
-            try {
-              this.onStderr?.(msg.data);
-            } catch (err) {
-              console.error('[wsh:session] onStderr handler error:', err);
-            }
+            this.#emit('onStderr', () => [msg.data], msg.data.byteLength);
           }
           break;
         }
         if (msg.data && msg.data.byteLength > 0) {
           // An rpc channel is read through `onData` only (its credit window bounds what is in flight): nothing is queued for read().
           if (this.kind !== 'rpc') this.#virtualBackend?.pushData(msg.data);
-          try {
-            this.#seq += msg.data.byteLength;
-            this.onData?.(msg.data);
-          } catch (err) {
-            console.error('[wsh:session] onData handler error:', err);
-          }
+          this.#seq += msg.data.byteLength;
+          this.#emit('onData', () => [msg.data], msg.data.byteLength);
         }
         break;
       }
@@ -882,23 +959,22 @@ export class WshSession {
         // background task rather than awaiting it here. Per-channel
         // control messages are already dispatched serially by the
         // caller (see transport.mjs's dispatchSerially/SerialQueue), so
-        // frames still arrive at openFrame() in wire order; only the
-        // delivery of *this* frame's plaintext to onData is deferred by
-        // one microtask/macrotask relative to synchronous cases.
+        // frames still arrive at openFrame() in wire order. A small one
+        // can be opened before a large one that came first, so each waits
+        // for those before it; EXIT and CLOSE do too.
         const counter = this.#e2eRecvCounter++;
-        openFrame(this.#e2eKey, this.#sessionId, counter, { nonce: msg.nonce, ciphertext: msg.ciphertext, expectedRoleTag: this.#e2eRecvRoleTag })
-          .then((plaintext) => {
-            this.#virtualBackend?.pushData(plaintext);
-            try {
-              this.#seq += plaintext.byteLength;
-              this.onData?.(plaintext);
-            } catch (err) {
-              console.error('[wsh:session] onData handler error:', err);
-            }
-          })
-          .catch((err) => {
-            console.error('[wsh:session] failed to open EncryptedFrame:', err);
-          });
+        const opened = openFrame(this.#e2eKey, this.#sessionId, counter, { nonce: msg.nonce, ciphertext: msg.ciphertext, expectedRoleTag: this.#e2eRecvRoleTag });
+        this.#frameOpening = Promise.allSettled([this.#frameOpening, opened]).then(([, { value: plaintext, reason }]) => {
+          this.#framesOpening--;
+          if (reason) {
+            console.error('[wsh:session] failed to open EncryptedFrame:', reason);
+            return;
+          }
+          this.#virtualBackend?.pushData(plaintext);
+          this.#seq += plaintext.byteLength;
+          this.#emit('onData', () => [plaintext], plaintext.byteLength);
+        });
+        this.#framesOpening++;
         break;
       }
 
@@ -915,11 +991,7 @@ export class WshSession {
 
       case MSG.EXIT: {
         this.#exitCode = msg.code ?? -1;
-        try {
-          this.onExit?.(this.#exitCode);
-        } catch (err) {
-          console.error('[wsh:session] onExit handler error:', err);
-        }
+        this.#emit('onExit', () => [this.#exitCode]);
         break;
       }
 
@@ -930,8 +1002,13 @@ export class WshSession {
         // first. Data that it overtook is delivered before the session
         // closes (wsh #418), unless the connection itself is gone.
         this.#clearCloseGraceTimer();
-        if (this.#pumping && !connectionLost) this.#closeAfterData();
-        else this.#closeNow();
+        // The same if it overtook even the binding of the data stream.
+        if ((this.#pumping || this.#unbound()) && !connectionLost) {
+          this.#closeAfterData();
+          break;
+        }
+        if (connectionLost && this.#pumping && this.#hasEnded()) this.#closeReason ??= outputIncomplete('the connection was lost');
+        this.#closeNow();
         break;
       }
 
@@ -1105,20 +1182,12 @@ export class WshSession {
               return;
             }
             for (const plaintext of deliverable) {
-              try {
-                this.#seq += plaintext.byteLength;
-                this.onData?.(plaintext);
-              } catch (err) {
-                console.error('[wsh:session] onData handler error:', err);
-              }
+              this.#seq += plaintext.byteLength;
+              this.#emit('onData', () => [plaintext], plaintext.byteLength);
             }
           } else {
-            try {
-              this.#seq += value.byteLength;
-              this.onData?.(value);
-            } catch (err) {
-              console.error('[wsh:session] onData handler error:', err);
-            }
+            this.#seq += value.byteLength;
+            this.#emit('onData', () => [value], value.byteLength);
           }
         }
       }
@@ -1126,6 +1195,7 @@ export class WshSession {
       // Only report errors if we haven't been intentionally aborted.
       if (!this.#abort.signal.aborted) {
         console.error('[wsh:session] data stream read error:', err);
+        if (this.#hasEnded()) this.#closeReason ??= outputIncomplete('its stream was lost');
       }
     } finally {
       this.#pumping = false;
@@ -1198,6 +1268,16 @@ export class WshSession {
     this.#emitClose();
   }
 
+  /** The host has said that the command is over. */
+  #hasEnded() {
+    return this.#closeReceived || this.#exitCode !== null;
+  }
+
+  /** A stream-mode session whose data stream is still being opened. */
+  #unbound() {
+    return this.#dataMode === 'stream' && this.#stdoutReadable === null && this.#state !== STATE_CLOSED;
+  }
+
   /** The host said CLOSE and the data stream has not ended: close when it does, or when nothing more comes. */
   #closeAfterData() {
     if (this.#state === STATE_CLOSED) return;
@@ -1205,6 +1285,7 @@ export class WshSession {
     this.#clearCloseGraceTimer();
     this.#closeGraceTimer = setTimeout(() => {
       this.#closeGraceTimer = null;
+      this.#closeReason ??= outputIncomplete(`it did not end, and nothing came for ${CLOSE_DATA_IDLE_MS} ms`);
       this.#closeNow();
     }, CLOSE_DATA_IDLE_MS);
     this.#closeGraceTimer?.unref?.();
@@ -1248,13 +1329,9 @@ export class WshSession {
   }
 
   #emitClose() {
-    try {
-      this.onClose?.(this.#closeReason);
-    } catch (err) {
-      console.error('[wsh:session] onClose handler error:', err);
-    }
-    // Clear callbacks to prevent repeat invocations.
-    this.onClose = null;
+    if (this.#closeEmitted) return;
+    this.#closeEmitted = true;
+    this.#emit('onClose', () => [this.#closeReason]);
   }
 
   /**
