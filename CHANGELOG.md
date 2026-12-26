@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Rust: `wsh-server` limits the QUIC handshakes in progress: 512 in all and 128 for one address (an IPv4 address or an IPv6 /64), 30 s each. With 64 in progress it asks a client to show that its address is its own (a QUIC
+  Retry), which costs one round trip.
+
 ## 0.70.0 / Rust `rust-v0.35.0` (2026-12-25)
 
 ### Added

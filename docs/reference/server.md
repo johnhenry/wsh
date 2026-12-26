@@ -75,7 +75,7 @@ host that strangers can reach. After the login these have no limit of their own,
 - messages that wait behind one that is still being handled, for example while the client withholds the credit an answer needs;
 - one WebSocket message, up to the 100 MiB `ws` allows.
 
-The Rust `wsh-server` closes a WebSocket that sends more than 256 KiB before its login, and at any time one that sends a message, or announces a QMux record, of more than 1 MiB. It has no limit on the number of connections either.
+The Rust `wsh-server` closes a WebSocket that sends more than 256 KiB before its login, and at any time one that sends a message, or announces a QMux record, of more than 1 MiB. It has no limit on the number of connections either. For WebTransport it has one on those whose handshake is not complete: 512 in all, 128 for one IPv4 address or IPv6 /64, 30 s each; with 64 in progress a client first has to answer a QUIC Retry. A client that is refused can use `wss://`.
 
 An `rpc` channel has limits once its handler has started; until then its messages wait without one ([rpc.md](rpc.md)).
 
