@@ -5,8 +5,8 @@
 
 use super::input::{Input, InputChannel};
 use super::output_queue::{
-    AttachmentQueue, Rest, MAX_LAGGING, MAX_LAGGING_TOTAL, MAX_WAITING_BESIDE_OTHERS,
-    MAX_WAITING_BYTES,
+    AttachmentQueue, Rest, MAX_LAGGING, MAX_LAGGING_TOTAL, MAX_LAST_OF_THE_FIRST,
+    MAX_WAITING_BESIDE_OTHERS, MAX_WAITING_BYTES,
 };
 use super::pipes::{PipeHandle, SessionIo, TOO_MUCH_INPUT};
 use super::pty::PtyHandle;
@@ -849,7 +849,7 @@ fn behind(session: &Session) -> impl Iterator<Item = (usize, &Attachment)> {
     let all = session.attachments.iter().map(move |a| {
         let sets_the_pace = first.as_ref().is_some_and(|f| a.tx.is_same(f));
         let its_own = if sets_the_pace {
-            MAX_WAITING_BESIDE_OTHERS
+            MAX_LAST_OF_THE_FIRST
         } else {
             0
         };
@@ -1859,5 +1859,28 @@ mod tests {
             assert!(waiting(&mgr).await <= 256 * MIB);
         }
         assert!(waiting(&mgr).await > 240 * MIB);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_owner_whose_session_goes_on_stays_however_much_waits_for_ended_ones() {
+        let mgr = Arc::new(SessionManager::new(1000, 3600, 3600));
+        let mine = session_with_output(&mgr, b"").await;
+        let _owner = client(&mgr, &mine, 9000, "control", "alice", 0.0).await;
+        let _ = client(&mgr, &mine, 9001, "readonly", "alice", FAST).await;
+        let more = tokio::spawn({
+            let (mgr, mine) = (mgr.clone(), mine.clone());
+            async move { pump(&mgr, &mine, 8 * MIB).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        for n in 0..80 {
+            let id = session_with_output(&mgr, b"").await;
+            let _ = client(&mgr, &id, n, "control", "alice", 0.0).await;
+            let _ = client(&mgr, &id, 100 + n, "readonly", "alice", FAST).await;
+            pump(&mgr, &id, 4 * MIB - 200 * 1024).await;
+            mgr.finish(&id, 0).await;
+            assert!(attached(&mgr, &mine).await.contains(&9000), "after {n}");
+        }
+        assert!(!more.is_finished(), "the program waits for it");
+        more.abort();
     }
 }

@@ -14,7 +14,7 @@ pub const MAX_WAITING_BYTES: usize = 256 * 1024;
 pub const MAX_WAITING_BESIDE_OTHERS: usize = 4 * 1024 * 1024;
 
 /// What may wait for the one who sets the pace when its session ends: its limit, one more piece, and what messages cost.
-const MAX_LAST_OF_THE_FIRST: usize = MAX_WAITING_BESIDE_OTHERS + 1024 * 1024;
+pub const MAX_LAST_OF_THE_FIRST: usize = MAX_WAITING_BESIDE_OTHERS + 1024 * 1024;
 
 /// How far one that nobody waits for may be behind before it is cut off.
 pub const MAX_LAGGING: usize = 32 * 1024 * 1024;
