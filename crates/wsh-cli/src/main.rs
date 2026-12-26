@@ -651,12 +651,14 @@ async fn main() {
     if cli.verbose {
         tracing_subscriber::fmt()
             .with_writer(std::io::stderr)
+            .log_internal_errors(false) // it would report a stderr that cannot be written on stderr, and abort
             .with_env_filter("wsh=debug,wsh_cli=debug,wsh_client=debug,wsh_core=debug")
             .with_target(true)
             .init();
     } else {
         tracing_subscriber::fmt()
             .with_writer(std::io::stderr)
+            .log_internal_errors(false) // it would report a stderr that cannot be written on stderr, and abort
             .with_env_filter("wsh=warn,wsh_cli=warn")
             .with_target(false)
             .init();
@@ -1121,7 +1123,8 @@ async fn main() {
     if let Err(e) = result {
         commands::forward::cleanup();
         error!("{:#}", e);
-        eprintln!("wsh: {e:#}");
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "wsh: {e:#}"); // `eprintln!` would abort when stderr cannot be written
         std::process::exit(1);
     }
 
