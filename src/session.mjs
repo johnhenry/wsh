@@ -924,7 +924,8 @@ export class WshSession {
   #emit(type, value) {
     const output = this.#heldOutput[type];
     // More came than is kept. What follows is not given to a handler either: it would look like the continuation of what was kept.
-    if (output?.gap) return;
+    // A terminal goes on with what comes after its handler was set: without it, it would look dead while it still takes input.
+    if (output?.gap && !(this.kind === 'pty' && this.#handlers[type])) return;
     if (this.#handlers[type]) {
       if (!this.#deliveryDue) this.#call(type, value);
       else this.#hold(type, value);
