@@ -559,6 +559,8 @@ session (`createWispServer`) and three transports: a WebSocket (`websocketTransp
 (`dataChannelTransport`, paced by `bufferedAmount`) and a length-prefixed byte stream (`framedStreamTransport`, web streams
 or a Node socket). A relay over any of them applies the same policy the same way; `@johnhenry/wsh/testing` exports the
 conformance kit (`runRelayGuardConformance`) that checks it. Design: [spec/wisp-core.md](../../spec/wisp-core.md).
+With `perMessageDeflate` on in your own `ws` server (it is off by default), a client that pings without stopping can be cut although it reads, when the output
+compresses extremely well (seen from 16,384 pings).
 
 ```js
 import { createRelayGuard, createWispServer, dataChannelTransport, refuseAllPolicy } from '@johnhenry/wsh/wisp';
@@ -575,7 +577,7 @@ The core imports no other package and no Node module, so a page can bundle it (a
 **An embedder with rules of its own** (per client, or over several relays) adds them to the guard; each can only narrow:
 
 - **Rules per client:** one guard per client, each with that client's policy, and one `createWispServer` per guard.
-- **`authorizeDestination({ client, type, host, port, context })`**, asked after the policy: `true`, or `{ reason, closeCode }` (default `0x48`).
+- **`authorizeDestination({ client, type, host, port, context })`**, asked after the policy: `true`, or `{ reason, closeCode }` (default `0x48`). While `streamsPerConnection` calls of a connection wait for an answer, a further stream is refused (`cap-per-connection`).
 - **`reserve({ client, type, host, port, context })`**, asked after the guard's caps and before the lookup: its own count of one more
   stream (a cap over all its guards, a budget). It answers at once with `{ release(reason), account(direction, bytes), opened(lease) }`,
   of which only `release` is required and is called exactly once, or with `{ reason, closeCode }` (default `0x49`). Bytes for which

@@ -361,7 +361,9 @@ position. From the Rust release after `rust-v0.6.0` the server's defaults are:
   `192.0.0.0/24`, `192.88.99.0/24`, `240.0.0.0/4`, IPv6 outside `2000::/3`, and
   `168.63.129.16`. A rule that is an address range or a literal address permits whatever
   class that address has, as before (and as the Node host's `allow` does), so listing the
-  range, for example `"192.0.2.0/24"`, keeps a lab setup working. Unlike the Node host
+  range, for example `"192.0.2.0/24"`, keeps a lab setup working. The exception is an IPv6 address
+  that a translator or tunnel turns into an IPv4 one: a NAT64 or 6to4 address with a non-public IPv4 address needs a
+  rule inside `64:ff9b::/96` or `2002::/16`, a local-use NAT64 address one inside `64:ff9b:1::/48`, so `::/0` opens none of them. Unlike the Node host
   there is no `allowPrivate` switch: private space needs a rule that names it.
 - **Reverse listeners are off** (`enable_reverse_tunnels = false`) and, when on,
   bind to `reverse_bind_addr` (default `127.0.0.1`). The client's own `bind_addr`

@@ -276,6 +276,10 @@ impl TransportSession for WebTransportSession {
             if let Some(frame) = self.decoder.pop() {
                 return Ok(frame);
             }
+            if let Some(len) = self.decoder.decoder.refused() {
+                self.connected = false;
+                return Err(wsh_core::codec::too_large(len));
+            }
 
             let mut buf = vec![0u8; 8192];
             match self.control_recv.read(&mut buf).await {

@@ -179,6 +179,7 @@ export async function startWebTransport({ options, host, attach, log }) {
               for (;;) {
                 const { done: fin, value } = await reader.read();
                 if (fin) break;
+                if (!conn.admit(value.byteLength)) break;
                 // a frame that does not decode is logged and dropped; the good ones around it are handled. An oversized claimed length ends the stream.
                 const { messages: msgs, errors, fatal } = decoder.feedAll(value);
                 for (const m of msgs) conn.receiveMessage(m);

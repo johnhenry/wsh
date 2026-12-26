@@ -124,9 +124,9 @@ impl RelayGateway {
             .chain(self.operators.iter().flat_map(|g| g.allow.iter()))
         {
             // The enforcer ignores a rule it cannot parse (which only narrows the policy); a typo should not do so silently.
-            if wsh_core::gateway::policy::parse_rule_check(rule).is_err() {
+            if let Err(why) = wsh_core::gateway::policy::parse_rule_check(rule) {
                 return Err(format!(
-                    "--relay-gateway-allow: `{rule}` is not a destination rule"
+                    "--relay-gateway-allow: `{rule}` is not a destination rule: {why}"
                 ));
             }
         }

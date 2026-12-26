@@ -77,7 +77,10 @@ Closing the stream rejects every pending request with `-32001` / `reason:
 unsupported protocol, `-32001` cancelled / timed out / closed, `-32002` too many
 requests in flight (`rpcMaxInflight`, default 64), `-32003` unauthorized.
 A message over the negotiated maximum is refused locally when sending and
-closes the channel when received.
+closes the channel when received. A peer that sends requests and does not read
+the answers has its channel closed (`replies-not-read`) once 16384 of them wait;
+while more than `maxInflight` times the maximum message of answers wait, a further
+request is refused with `-32002`.
 
 **Built-in protocols**
 
