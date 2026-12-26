@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Upgrading
+
+- Rust: `wsh-server` serves `/wisp/<name>` and `/wisp-connect/<name>` only with `[relay] wisp_tunnels = true`, and answers 404 otherwise. If a guest of yours uses them, set it.
+
+### Changed
+
+- Rust: the WebSocket paths `/wisp/<name>` and `/wisp-connect/<name>` of `wsh-server` are off unless `[relay] wisp_tunnels = true`. They ask for no login. A name that a guest has cannot be taken by another
+  (closed with 1008); a guest that has not answered a ping for 90 s loses it. No command and no JavaScript module of this package uses them.
+
 ### Fixed
 
 - Rust: `wsh-server` limits the QUIC handshakes in progress: 512 in all and 128 for one address (an IPv4 address or an IPv6 /64), 30 s each. With 64 in progress it asks a client to show that its address is its own (a QUIC

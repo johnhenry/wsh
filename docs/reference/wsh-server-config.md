@@ -149,6 +149,7 @@ How the relay (started with `--enable-relay`) bridges operators to peers.
 |---|---|---|---|
 | `max_operators_per_peer` | integer | `1` | How many operators one peer may be bridged to at once, 1 to 64. Above 1 the relay advertises `relay-multi-operator`; only a peer that states the same feature in its `ReverseAccept` is bridged to several, every other peer stays at one. |
 | `carry_gateway` | boolean | `true` | Carry a reverse host's gateway requests (`OpenTcp`, `OpenUdp`, `ResolveDns`, `ListenRequest` and their answers) between an operator and a peer whose owner turned its gateway on. The relay lists `relay-gateway` in its `ServerHello.features`. `false`: it carries none. The relay opens nothing on a host by itself either way: the host's own policy decides. |
+| `wisp_tunnels` | boolean | `false` | Serve the WebSocket paths `/wisp/<name>` (the tunnel of a guest, such as a virtual machine in a page) and `/wisp-connect/<name>` (a connection to a port in it). Off: both are answered with 404. **They ask for no login:** whoever reaches the port can use a name that is free and connect to any guest, so the guest has to ask for its own login. A name stays with the guest that has it until that one leaves or has not answered a ping for 90 s; another is closed with 1008. For each connection that does not read, up to 64 messages wait, and the number of connections has no limit. Works without `--enable-relay`, and not with `seal_session = "require"`. |
 
 ## `[[mcp.tools]]`
 

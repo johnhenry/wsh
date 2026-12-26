@@ -12,6 +12,7 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio_rustls::TlsAcceptor;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
 use tracing::{debug, error, info, warn};
@@ -139,15 +140,18 @@ async fn within_login<T, E: From<std::io::Error>>(
 /// `login_timeout` (`[server] login_timeout_secs`, wsh #248) bounds the TLS handshake and the
 /// WebSocket upgrade of each connection, counted from the TCP accept; `None` = no bound. The
 /// accept time travels with a wsh connection so the login that follows is held to the same clock.
+///
+/// `wisp_tunnels` (`[relay] wisp_tunnels`): without it the two WISP paths are answered with 404.
 pub async fn start_listener(
     bind_addr: SocketAddr,
     tls_config: Arc<rustls::ServerConfig>,
     login_timeout: Option<std::time::Duration>,
+    wisp_tunnels: bool,
 ) -> WshResult<ListenerChannels> {
     let tcp_listener = TcpListener::bind(bind_addr)
         .await
         .map_err(|e| WshError::Transport(format!("WSS bind failed: {e}")))?;
-    start_listener_on(tcp_listener, tls_config, login_timeout)
+    start_listener_on(tcp_listener, tls_config, login_timeout, wisp_tunnels)
 }
 
 /// [`start_listener`] on a socket the caller already bound. `--port 0` needs the TCP port before the
@@ -156,6 +160,7 @@ pub fn start_listener_on(
     tcp_listener: TcpListener,
     tls_config: Arc<rustls::ServerConfig>,
     login_timeout: Option<std::time::Duration>,
+    wisp_tunnels: bool,
 ) -> WshResult<ListenerChannels> {
     let bind_addr = tcp_listener
         .local_addr()
@@ -188,6 +193,14 @@ pub fn start_listener_on(
                                 let cb_slot = path_slot.clone();
                                 let callback =
                                     move |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
+                                        if !wisp_tunnels && !matches!(parse_route(req.uri().path()), Route::Wsh) {
+                                            warn!(remote = %addr, path = req.uri().path(), "refused a WISP tunnel: [relay] wisp_tunnels is off");
+                                            let mut refused = ErrorResponse::new(Some(
+                                                "WISP tunnels are off on this server ([relay] wisp_tunnels)\n".into(),
+                                            ));
+                                            *refused.status_mut() = StatusCode::NOT_FOUND;
+                                            return Err(refused);
+                                        }
                                         if let Ok(mut slot) = cb_slot.lock() {
                                             *slot = req.uri().path().to_string();
                                         }
@@ -299,8 +312,18 @@ fn ws_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
 /// Returns `None` if the connection is closed. Text messages are ignored.
 /// Rejects frames larger than 1 MiB (consistent with QUIC transport limit).
 pub async fn ws_recv_raw(ws: &mut WebSocketStream<BoxedWsIo>) -> WshResult<Option<Vec<u8>>> {
+    ws_recv_heard(ws, &mut tokio::time::Instant::now()).await
+}
+
+/// [`ws_recv_raw`] that also notes when anything arrived, a pong too.
+pub async fn ws_recv_heard(
+    ws: &mut WebSocketStream<BoxedWsIo>,
+    heard: &mut tokio::time::Instant,
+) -> WshResult<Option<Vec<u8>>> {
     loop {
-        match ws.next().await {
+        let message = ws.next().await;
+        *heard = tokio::time::Instant::now();
+        match message {
             Some(Ok(Message::Binary(data))) => {
                 if data.len() > MAX_WS_FRAME_SIZE {
                     return Err(WshError::InvalidMessage(format!(

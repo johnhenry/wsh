@@ -29,6 +29,7 @@
 //! stream_ids are logged and dropped rather than guessed at, matching the
 //! same fail-closed posture as the PoC.
 
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::{mpsc, Mutex, RwLock};
@@ -304,11 +305,21 @@ impl WispRegistry {
         }
     }
 
-    pub async fn register(&self, session: Arc<WispGuestSession>) {
-        self.sessions
+    /// False if another guest has the name: whoever is there keeps it until it leaves.
+    #[must_use]
+    pub async fn register(&self, session: Arc<WispGuestSession>) -> bool {
+        match self
+            .sessions
             .write()
             .await
-            .insert(session.fingerprint().to_string(), session);
+            .entry(session.fingerprint().to_string())
+        {
+            Entry::Occupied(_) => false,
+            Entry::Vacant(free) => {
+                free.insert(session);
+                true
+            }
+        }
     }
 
     pub async fn unregister(&self, fingerprint: &str) {
@@ -460,7 +471,7 @@ mod tests {
         let registry = WispRegistry::new();
         let (to_guest_tx, _rx) = mpsc::channel(4);
         let session = WispGuestSession::new("fp-guest-1".to_string(), to_guest_tx);
-        registry.register(session.clone()).await;
+        assert!(registry.register(session.clone()).await);
 
         assert_eq!(registry.count().await, 1);
         let found = registry.get("fp-guest-1").await.unwrap();
