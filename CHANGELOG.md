@@ -19,8 +19,10 @@
 - Rust: a relay (`wsh-server --enable-relay`) no longer leaves out output for an operator that reads slowly. It kept 512 messages for each connection and dropped what came after them, the end of a
   command included, without a word to either side. It now keeps up to 32 MiB for each direction of a bridge, in order. An operator that is further behind is disconnected with a reason, and so is one that sends a host more
   than it takes in; the host stays connected and goes on serving others. Before, a full queue ended the host's connection if the message belonged to a gateway connection.
-- Rust: a command on `wsh-server` waits when its output is not read, as over `ssh`. The server kept all of it before. When several clients are attached and one of them has not kept up
-  (more than 4 MiB wait for it, and the others have waited for that for more than 5 s all told), that one is detached; it can attach again, and goes on with the time it had. A client that is attached alone is waited for however long it takes. A session that nobody is attached to goes on as before.
+- Rust: a command on `wsh-server` waits when its output is not read, as over `ssh`. The server kept all of it before. When several clients are attached, only one is waited for: one that may type, the session's owner
+  first. Read-only clients and further ones never hold the output up. One that is more than 32 MiB behind is detached with an error that says so; it can attach again. 256 MiB of output may wait for all of them on a server. With
+  only read-only clients attached, or nobody, the command runs on. A client that is attached alone and may type is waited for however long it takes.
+- Rust: at most 64 clients can be attached to one session, and 8 more of the user who owns it that may type. Past that, Attach and Resume get an error. There was no limit before. (The Node host has 16.)
 - Rust: input for a command on `wsh-server` that does not read it waits, and the client is held up once about 4 MiB wait. No other client has to wait for it, and a signal, a resize or a `Close` behind less than 3.5 MiB gets through.
   `^C` in a terminal drops the input that waits there, as the terminal itself does. **While a client is held up, the other sessions on the same connection stand still too**: use a second connection for a command that may leave much input unread.
 - Rust: `wsh` and `wsh-client` go on reading while they send, over WebSocket (#415). With much in both directions at once (`wsh host cat < large-file`, or a busy `wsh reverse`) the connection stood still for good.

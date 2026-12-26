@@ -1157,6 +1157,7 @@ impl WshServer {
             }
             Err(AttachError::NotFound) => error(3, format!("session not found: {session_id}")),
             Err(AttachError::Gap(message)) => error(4, message),
+            Err(AttachError::Full(message)) => error(3, message),
         }
     }
 
@@ -1361,14 +1362,8 @@ impl WshServer {
     /// Forward one attachment's ordered queue to its connection's sender.
     /// Ends (closing the queue, so the attachment is pruned on the next
     /// push) when the connection goes away.
-    fn spawn_attachment_forwarder(mut rx: AttachmentOutput, peer_tx: mpsc::Sender<Envelope>) {
-        tokio::spawn(async move {
-            while let Some(envelope) = rx.recv().await {
-                if peer_tx.send(envelope).await.is_err() {
-                    break;
-                }
-            }
-        });
+    fn spawn_attachment_forwarder(rx: AttachmentOutput, peer_tx: mpsc::Sender<Envelope>) {
+        tokio::spawn(rx.forward(peer_tx));
     }
 
     /// Stream a file to the client as a sequence of FileChunk control

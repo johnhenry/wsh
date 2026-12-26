@@ -1,4 +1,4 @@
-//! A session's output on its whole way from the pump to its clients while one of them, which does not keep up, is ended: the order in
+//! A session's output on its whole way from the pump to its clients while one of them, which does not keep up, is cut off: the order in
 //! which the tasks on that way get their turn must not matter. Each seed is another order, on paused time.
 
 use super::*;
@@ -10,7 +10,8 @@ use tokio::sync::Notify;
 use tokio_tungstenite::{tungstenite::protocol::Role, WebSocketStream};
 
 const PIECE: usize = 16 * 1024;
-const OUTPUT: usize = 20 * 1024 * 1024;
+/// More than the connection takes and the 32 MiB that may wait before it.
+const OUTPUT: usize = 48 * 1024 * 1024;
 
 /// Let others go first, or not; now and then for as long as the timers on the way take.
 async fn turn(rng: &mut StdRng) {
@@ -130,12 +131,18 @@ async fn client(
     (peer_tx, got_rx, hosting)
 }
 
-async fn attach(server: &SessionManager, id: &str, conn_id: u64, to: mpsc::Sender<Envelope>) {
+async fn attach(
+    server: &SessionManager,
+    id: &str,
+    conn_id: u64,
+    mode: &str,
+    to: mpsc::Sender<Envelope>,
+) {
     let (tx, rx) = AttachmentQueue::new();
     let attachment = Attachment {
         conn_id: Some(conn_id),
         channel_id: conn_id as u32,
-        mode: "readonly".into(),
+        mode: mode.into(),
         username: "alice".into(),
         tx,
         input: None,
@@ -145,11 +152,11 @@ async fn attach(server: &SessionManager, id: &str, conn_id: u64, to: mpsc::Sende
     WshServer::spawn_attachment_forwarder(rx, to);
 }
 
-/// What else happens while the slow one holds the output up.
+/// What else happens while the slow one falls behind.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Meanwhile {
     Nothing,
-    /// The slow one reads again just when it is being ended.
+    /// The slow one reads again just when it may be cut off.
     ItReads,
     /// Its connection goes just then.
     ItGoes,
@@ -177,8 +184,8 @@ async fn one_order(seed: u64, meanwhile: Meanwhile) {
     let go = Arc::new(Notify::new());
     let (to_owner, mut owner_got, _) = client(rng.gen(), None).await;
     let (to_viewer, _viewer_got, viewer) = client(rng.gen(), Some(go.clone())).await;
-    attach(&sessions, &id, 1, to_owner).await;
-    attach(&sessions, &id, 2, to_viewer).await;
+    attach(&sessions, &id, 1, "control", to_owner).await;
+    attach(&sessions, &id, 2, "readonly", to_viewer).await;
 
     let pump = tokio::spawn({
         let (sessions, id, mut rng) = (
@@ -200,8 +207,7 @@ async fn one_order(seed: u64, meanwhile: Meanwhile) {
             StdRng::seed_from_u64(rng.gen()),
         );
         async move {
-            // Around the end of the 5 s.
-            let around = Duration::from_millis(rng.gen_range(4_900..5_500));
+            let around = Duration::from_millis(rng.gen_range(0..5_000));
             match meanwhile {
                 Meanwhile::Nothing => {}
                 Meanwhile::ItReads => {
@@ -219,7 +225,7 @@ async fn one_order(seed: u64, meanwhile: Meanwhile) {
                     sessions.list().await;
                     sessions.push_stderr(&id, b"e").await;
                     let (tx, _rx) = mpsc::channel(1);
-                    attach(&sessions, &id, 3, tx).await;
+                    attach(&sessions, &id, 3, "readonly", tx).await;
                     turn(&mut rng).await;
                     sessions.detach_connection(3).await;
                 },
