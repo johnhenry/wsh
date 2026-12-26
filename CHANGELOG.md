@@ -1,21 +1,5 @@
 # Changelog
 
-## Unreleased
-
-### Upgrading
-
-- Rust: `wsh-server` serves `/wisp/<name>` and `/wisp-connect/<name>` only with `[relay] wisp_tunnels = true`, and answers 404 otherwise. If a guest of yours uses them, set it.
-
-### Changed
-
-- Rust: the WebSocket paths `/wisp/<name>` and `/wisp-connect/<name>` of `wsh-server` are off unless `[relay] wisp_tunnels = true`. They ask for no login. A name that a guest has cannot be taken by another
-  (closed with 1008); a guest that has not answered a ping for 90 s loses it. No command and no JavaScript module of this package uses them.
-
-### Fixed
-
-- Rust: `wsh-server` limits the QUIC handshakes in progress: 512 in all and 128 for one address (an IPv4 address or an IPv6 /64), 30 s each. With 64 in progress it asks a client to show that its address is its own (a QUIC
-  Retry), which costs one round trip.
-
 ## 0.70.0 / Rust `rust-v0.35.0` (2026-12-25)
 
 ### Added
@@ -32,6 +16,8 @@
 
 ### Upgrading
 
+- **Rust: `wsh-server` no longer serves the WebSocket paths `/wisp/<name>` and `/wisp-connect/<name>` unless `[relay] wisp_tunnels = true` is in its configuration.** Without it both are answered with 404. If a guest of yours
+  uses them, set it, and read what the setting means in `docs/reference/wsh-server-config.md` first.
 - npm: a range such as `^0.69.0` does not accept 0.70.0 (below 1.0.0 the caret stays within one minor version). Change it to `^0.70.0`.
 - **Rust: `::/0` and other IPv6 blocks no longer cover IPv4-mapped addresses.** In Rust and Node they no longer cover a private IPv4 address behind NAT64 or 6to4 either. Add the IPv4 block, or a block
   inside the prefix of the translator.
@@ -45,6 +31,10 @@
 
 ### Changed
 
+- Rust: the WebSocket paths `/wisp/<name>` and `/wisp-connect/<name>` of `wsh-server` have a setting, `[relay] wisp_tunnels`, and are off by default. Where they are on, a name in use stays with its guest: another one with the same name
+  is closed with 1008. A guest that has not answered a ping for 90 s loses its name. No command and no JavaScript module of this package uses these paths.
+- Rust: `wsh-server` limits the QUIC handshakes in progress: 512 in all and 128 for one address (an IPv4 address or an IPv6 /64), 30 s each. With 64 in progress it asks a client to show that its address is its own (a QUIC
+  Retry), which costs one round trip.
 - Rust gateway rules (`wsh --relay-gateway-allow`, `--dynamic-allow`, `[gateway] allowed_destinations`) compare an IPv4-mapped address as the IPv4 address it
   carries, in the rule and in the destination, as the Node host does. `10.0.0.0/8` matches `::ffff:10.0.0.1` (the same destination, which `wsh-server` refused before in that spelling); `::/0` no longer does, and `::ffff:0:0/96` means
   every IPv4 address. **If you rely on an IPv6 block for IPv4-mapped addresses, add the IPv4 block.**
