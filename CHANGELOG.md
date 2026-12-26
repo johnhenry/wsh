@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- The JavaScript client no longer loses the end of a command's output over WebTransport (#418). The host's `Close` can overtake the last data there, most often when several commands run at once, and the session ended on it. It now ends
+  when all output has arrived. If the host never ends the data stream, it ends 2 s after the last data. `onExit` can still come before the last output; `onClose` comes after it.
 - Rust: a relay (`wsh-server --enable-relay`) no longer leaves out output for an operator that reads slowly. It kept 512 messages for each connection and dropped what came after them, the end of a
   command included, without a word to either side. It now keeps up to 32 MiB for each direction of a bridge, in order. An operator that is further behind is disconnected with a reason, and so is one that sends a host more
   than it takes in; the host stays connected and goes on serving others. Before, a full queue ended the host's connection if the message belonged to a gateway connection.

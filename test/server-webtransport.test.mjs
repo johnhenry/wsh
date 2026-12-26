@@ -132,6 +132,22 @@ describe('WebTransport listener', { skip: skipReason }, () => {
     await client.disconnect();
   });
 
+  it('commands that run at once keep the end of their output, though their CLOSE can overtake it (#418)', async () => {
+    const client = await connect();
+    const SIZE = 1 << 20;
+    for (let round = 0; round < 3; round++) {
+      const sizes = await Promise.all(Array.from({ length: 20 }, async () => {
+        const session = await client.openSession({ type: 'exec', command: `head -c ${SIZE} /dev/zero` });
+        let bytes = 0;
+        session.onData = (d) => { bytes += d.byteLength; };
+        await new Promise((resolve) => { session.onClose = resolve; });
+        return bytes;
+      }));
+      assert.deepEqual(sizes.filter((n) => n !== SIZE), []);
+    }
+    await client.disconnect();
+  });
+
   it('the password throttle counts the address of a peer, not the port of each connection', async () => {
     let calls = 0;
     const refused = [];

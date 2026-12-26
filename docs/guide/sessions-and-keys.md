@@ -48,6 +48,7 @@ first-class, resumable object, not just a pipe.
 `session.onClose` receives a `closeReason` (`Error | null`) — `null` for
 a clean close, an `Error` when the session ended abnormally, so a client can
 distinguish "you closed it" from "it died" without guessing from side effects.
+For a command, it comes after the last of the output. `session.onExit` can come before that: wait for `onClose` to have all of it.
 
 On the Rust `wsh-server` a command waits when its output is not read, as over `ssh`: a client that is attached and does not read holds it up. When
 several clients are attached and one of them has not read for 5 s while another has, that one is detached (its session closes without an exit

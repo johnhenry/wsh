@@ -1878,7 +1878,7 @@ export class WshSession {
    * Handle a control message dispatched by WshClient for this channel.
    * @internal
    */
-  _handleControlMessage(msg: WshMessage): void;
+  _handleControlMessage(msg: WshMessage, options?: { connectionLost?: boolean }): void;
 
   /**
    * Continuously read from the stdout data stream and invoke onData.

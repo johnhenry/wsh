@@ -1082,7 +1082,7 @@ async function makeControllableStreamSession() {
   const session = new WshSession(dummyTransport, 1, {}, 'exec', { dataMode: 'stream' });
   session._bind(readable, new WritableStream());
 
-  return { session, closeDataStream: () => controller.close() };
+  return { session, sendData: (n) => controller.enqueue(new Uint8Array(n)), closeDataStream: () => controller.close() };
 }
 
 describe('WshSession data-stream EOF vs EXIT/CLOSE control-message race (wsh #24)', () => {
@@ -1184,6 +1184,57 @@ describe('WshSession data-stream EOF vs EXIT/CLOSE control-message race (wsh #24
     assert.ok(elapsed >= 250, `expected the grace-period fallback (~300ms), closed after only ${elapsed}ms`);
     // ...but also must not hang indefinitely.
     assert.ok(elapsed < 2000, `grace-period fallback took far too long: ${elapsed}ms`);
+  });
+
+  /** A session whose host has said EXIT and CLOSE while data is still on its way. */
+  async function overtaken() {
+    const t = await makeControllableStreamSession();
+    const seen = { bytes: 0, closedAt: null };
+    t.session.onData = (d) => { seen.bytes += d.byteLength; };
+    const closed = new Promise((resolve) => { t.session.onClose = () => { seen.closedAt = seen.bytes; resolve(); }; });
+    t.sendData(10);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    t.session._handleControlMessage({ type: MSG.EXIT, code: 0 });
+    t.session._handleControlMessage({ type: MSG.CLOSE });
+    return { ...t, seen, closed };
+  }
+
+  it('data that CLOSE overtook is delivered before the session closes (wsh #418)', async () => {
+    const { session, sendData, closeDataStream, seen, closed } = await overtaken();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(seen.closedAt, null, 'the data stream has not ended');
+    sendData(20);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    sendData(30);
+    closeDataStream();
+    await closed;
+    assert.deepEqual(seen, { bytes: 60, closedAt: 60 });
+    assert.equal(session.state, 'closed');
+  });
+
+  it('after CLOSE, a data stream that never ends does not keep the session open', async () => {
+    const { session, sendData, seen, closed } = await overtaken();
+    sendData(20);
+    const start = Date.now();
+    await closed;
+    assert.deepEqual(seen, { bytes: 30, closedAt: 30 });
+    assert.equal(session.state, 'closed');
+    assert.ok(Date.now() - start >= 1900, 'it was waited for');
+  });
+
+  it('after CLOSE, close() and a lost connection end the session at once', async () => {
+    const one = await overtaken();
+    let closes = 0;
+    one.session.onClose = () => { closes++; };
+    const start = Date.now();
+    await one.session.close(); // settles although the data stream never ends
+    assert.ok(Date.now() - start < 1000);
+    assert.equal(one.session.state, 'closed');
+    await one.session.close();
+    assert.equal(closes, 1);
+    const two = await overtaken();
+    two.session._handleControlMessage({ type: MSG.CLOSE }, { connectionLost: true });
+    assert.deepEqual([two.session.state, two.seen.closedAt], ['closed', 10]);
   });
 });
 
