@@ -111,6 +111,12 @@ const s = await client.openSession({ type: 'exec', command: 'echo hello' });
   an operator that insists on `--sealed` is refused by such a peer. The Rust relay also carries
   `KeyExchange.signature` and advertises `e2e-sign`, so a JS reverse host signs its half of an end-to-end
   exchange through it.
+- **An end that reads slowly is waited for, or ended; nothing is left out.** The relay keeps what a connection has not read yet, in order, up to
+  32 MiB. A pager that stands still for a while loses nothing. Past that the relay ends a connection, so both sides know. The **JS relay** ends
+  the one that does not read. The **Rust relay** keeps 32 MiB for each connection that sends to it, and always ends the operator, since a host
+  may serve others: an operator that does not read is closed with `this connection did not keep up with what the relay had for it`, one that
+  sends more than its host takes in with `the host does not keep up with what this connection sends it` (WebSocket code 1008). The host is
+  sent a `ReverseClose` for it and stays registered. Plan memory for it: 32 MiB for each direction of each bridge at the most.
 - **The gateway through a relay (#289): the host's owner turns it on, nothing else can.** An operator behind a relay can open a
   TCP connection, a UDP flow, a name lookup or a reverse tunnel **from the reverse host's network** (`OpenTcp`, `OpenUdp`,
   `ResolveDns`, `ListenRequest`, and their answers `DnsResult`, `ListenOk`, `ListenFail`, `ListenClose`, `InboundOpen`,
