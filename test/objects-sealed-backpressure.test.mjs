@@ -35,12 +35,13 @@ async function countingRelay() {
   wss.on('connection', (ws, req) => {
     const id = new URL(req.url, 'ws://x').pathname.split('/').pop();
     const first = waiting.get(id);
-    if (!first) { waiting.set(id, ws); return; }
+    if (!first) { waiting.set(id, ws); ws.pause(); return; } // whoever dials first may send at once: nothing is read before there is a far side
     waiting.delete(id);
     for (const [from, to, key] of [[first, ws, 'fromHost'], [ws, first, 'fromOperator']]) {
       from.on('message', (data, isBinary) => { bytes[key] += data.length; if (to.readyState === 1) to.send(data, { binary: isBinary }); });
       from.on('close', () => { if (to.readyState === 1) to.close(); });
     }
+    first.resume();
   });
   closers.push(async () => { for (const c of wss.clients) c.terminate(); wss.close(); });
   return { url: `ws://127.0.0.1:${wss.address().port}`, bytes };
