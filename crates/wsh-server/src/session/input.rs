@@ -1,12 +1,13 @@
 //! Input on its way from a client to a program that may not read it: it waits here, counted, and never on the connection that brought it
 //! or under a lock. The client gets room for more only as the program takes it.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use tokio::sync::watch;
 
 /// How much input may wait for the programs of one connection before the client gets no more room. Its other messages (`Signal`,
-/// `Resize`, `Close`) come after the input on the same ordered stream: up to here they get through while it waits.
+/// `Resize`, `Close`) come after the input on the same ordered stream: while less waits they get through. (3.5 MiB is sure: the room is
+/// topped up when an eighth of it is used.) Past it, all sessions of the connection wait.
 pub const MAX_WAITING_PER_CONNECTION: usize = 4 * 1024 * 1024;
 
 /// How much input may wait for one program, whoever sent it: connections that come, write and go would add up otherwise.
@@ -19,15 +20,27 @@ const PIECE_COST: usize = 64;
 pub struct InputMeter {
     /// Bytes received, and bytes the client was told it has room for again.
     counts: Mutex<(u64, u64)>,
+    /// What waits for each of the channels of the connection that have input waiting.
+    channels: Mutex<HashMap<u32, Arc<Share>>>,
     held: watch::Sender<usize>,
     /// Tells the client that it has room for so many bytes more.
     grant: Box<dyn Fn(usize) + Send + Sync>,
+}
+
+/// What waits from one channel; `None` once the channel is over (`InputMeter::release`), and counts no longer.
+struct Share(Mutex<Option<usize>>);
+
+impl Share {
+    fn locked(&self) -> MutexGuard<'_, Option<usize>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 impl InputMeter {
     pub fn new(grant: impl Fn(usize) + Send + Sync + 'static) -> Arc<Self> {
         Arc::new(Self {
             counts: Mutex::default(),
+            channels: Mutex::default(),
             held: watch::Sender::new(0),
             grant: Box::new(grant),
         })
@@ -38,14 +51,47 @@ impl InputMeter {
         self.settle(bytes);
     }
 
-    /// Count `bytes` of input as waiting until what is returned is dropped.
-    pub fn hold(self: &Arc<Self>, bytes: usize) -> Held {
+    /// Count `bytes` of input on `channel` as waiting until what is returned is dropped, or the channel is over.
+    pub fn hold(self: &Arc<Self>, channel: u32, bytes: usize) -> Held {
         let cost = bytes + PIECE_COST;
-        self.held.send_modify(|n| *n += cost);
+        let share = {
+            let mut channels = self.locked_channels();
+            let share = channels
+                .entry(channel)
+                .or_insert_with(|| Arc::new(Share(Mutex::new(Some(0)))));
+            if let Some(n) = share.locked().as_mut() {
+                *n += cost;
+                self.held.send_modify(|n| *n += cost);
+            }
+            share.clone()
+        };
         Held {
             meter: self.clone(),
+            share,
             cost,
         }
+    }
+
+    /// `channel` is over. Its session may go on, and what waits for that still counts there ([`MAX_WAITING_PER_SESSION`]), but it does
+    /// not take the connection's room from its other sessions.
+    fn release(&self, channel: u32) {
+        let share = self.locked_channels().remove(&channel);
+        if let Some(waiting) = share.and_then(|share| share.locked().take()) {
+            self.held.send_modify(|n| *n -= waiting);
+            self.settle(0);
+        }
+    }
+
+    /// Something to keep with the channel: when it is dropped, the channel is over.
+    pub fn channel(self: &Arc<Self>, channel: u32) -> Arc<InputChannel> {
+        Arc::new(InputChannel {
+            meter: self.clone(),
+            channel,
+        })
+    }
+
+    fn locked_channels(&self) -> MutexGuard<'_, HashMap<u32, Arc<Share>>> {
+        self.channels.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Resolves once less waits than [`MAX_WAITING_PER_CONNECTION`]; for a transport whose client is held up by not reading.
@@ -75,13 +121,38 @@ impl InputMeter {
 /// Input that waits. Dropped when the program has it, or never will.
 pub struct Held {
     meter: Arc<InputMeter>,
+    share: Arc<Share>,
     cost: usize,
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
-        self.meter.held.send_modify(|n| *n -= self.cost);
+        match self.share.locked().as_mut() {
+            Some(n) => {
+                *n -= self.cost;
+                self.meter.held.send_modify(|n| *n -= self.cost);
+            }
+            None => return, // the channel was over before
+        }
         self.meter.settle(0);
+    }
+}
+
+/// See [`InputMeter::channel`].
+pub struct InputChannel {
+    meter: Arc<InputMeter>,
+    channel: u32,
+}
+
+impl std::fmt::Debug for InputChannel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "InputChannel({})", self.channel)
+    }
+}
+
+impl Drop for InputChannel {
+    fn drop(&mut self) {
+        self.meter.release(self.channel);
     }
 }
 
@@ -150,16 +221,13 @@ impl InputQueue {
         Ok(true)
     }
 
-    /// Drop all that waits and put `input` in its place.
-    pub fn replace(&self, input: Input) {
+    /// Drop all that waits.
+    pub fn clear(&self) {
         let mut queue = self.locked();
         for piece in std::mem::take(&mut queue.pieces) {
             queue.waiting -= piece.cost();
         }
         queue.dropped += 1;
-        if !queue.closed {
-            self.put(&mut queue, input);
-        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -256,7 +324,7 @@ mod tests {
         let (meter, granted) = meter();
         meter.received(1000);
         assert_eq!(granted.load(Ordering::Relaxed), 1000, "nothing waits");
-        let held = meter.hold(900);
+        let held = meter.hold(1, 900);
         meter.received(1000);
         assert_eq!(granted.load(Ordering::Relaxed), 2000 - 900 - PIECE_COST);
         drop(held);
@@ -268,12 +336,32 @@ mod tests {
     }
 
     #[test]
+    fn what_waits_for_a_channel_that_is_over_is_not_the_connections_any_more() {
+        let (meter, granted) = meter();
+        let (over, other) = (meter.channel(1), meter.channel(2));
+        meter.received(5000);
+        let held = [meter.hold(1, 1000), meter.hold(1, 500), meter.hold(2, 300)];
+        assert_eq!(*meter.held.borrow(), 1800 + 3 * PIECE_COST);
+        drop(over);
+        assert_eq!(*meter.held.borrow(), 300 + PIECE_COST);
+        meter.received(2000);
+        assert_eq!(granted.load(Ordering::Relaxed), 7000 - 300 - PIECE_COST);
+        // The same number again (it is refused elsewhere): what was there before does not count against it.
+        let again = meter.hold(1, 10);
+        drop(held);
+        assert_eq!(*meter.held.borrow(), 10 + PIECE_COST);
+        drop((again, other));
+        assert_eq!(*meter.held.borrow(), 0);
+        assert_eq!(granted.load(Ordering::Relaxed), 7000);
+    }
+
+    #[test]
     fn a_queue_is_bounded_and_replacing_what_waits_frees_it() {
         let (meter, granted) = meter();
         let queue = InputQueue::default();
         let piece = |n: usize| Input {
             data: vec![0; n],
-            held: Some(meter.hold(n)),
+            held: Some(meter.hold(1, n)),
         };
         meter.received(MAX_WAITING_PER_SESSION);
         assert_eq!(queue.push(piece(1000)), Ok(true));
@@ -282,7 +370,8 @@ mod tests {
         assert!(!queue.is_empty(), "it is not written yet");
         assert!(!queue.is_dropped(&taken));
         queue.push(piece(5)).unwrap();
-        queue.replace(piece(1));
+        queue.clear();
+        queue.push(piece(1)).unwrap();
         assert!(queue.is_dropped(&taken));
         queue.done(taken);
         let last = queue.next_blocking().unwrap();

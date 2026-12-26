@@ -48,8 +48,7 @@ describe('input for a program on wsh-server that does not read', { timeout: 120_
       setTimeout(() => reject(new Error(`wsh-server not ready: ${log}`)), 20_000).unref();
     });
     url = `wss://127.0.0.1:${port}`;
-    [client, other] = [new WshClient(), new WshClient()];
-    for (const c of [client, other]) await c.connect(url, { username: 'tester', keyPair });
+    [client, other] = [await connect(), await connect()];
   });
 
   after(async () => {
@@ -58,6 +57,12 @@ describe('input for a program on wsh-server that does not read', { timeout: 120_
     rmSync(home, { recursive: true, force: true });
     if (tlsBefore === undefined) delete process.env.NODE_TLS_REJECT_UNAUTHORIZED; else process.env.NODE_TLS_REJECT_UNAUTHORIZED = tlsBefore;
   });
+
+  async function connect(options) {
+    const c = new WshClient(options);
+    await c.connect(url, { username: 'tester', keyPair });
+    return c;
+  }
 
   /** Run `command`: its session, what it writes, and its exit code. */
   async function run(c, command, stdio) {
@@ -110,6 +115,31 @@ describe('input for a program on wsh-server that does not read', { timeout: 120_
       await within(exit, 5000, 'the exit after the signal');
       await before.session.signal('KILL');
     }
+  });
+
+  /** Send `mib` MiB, or as much as there is room for; what waits is not awaited. */
+  const fill = (session, mib) => (async () => { const piece = new Uint8Array(64 * 1024); for (let n = 0; n < mib * MIB; n += piece.length) await session.write(piece); })().catch(() => {});
+
+  it('input of a closed session leaves the room to the others of the connection', async () => {
+    const first = await run(client, 'exec sleep 20', 'pipes');
+    await within(fill(first.session, 3), 5000, 'the input');
+    await within(first.session.close(), 5000, 'close');
+    const { session, exit } = await run(client, 'exec sleep 60', 'pipes');
+    await within(fill(session, 3), 5000, 'the input of the second');
+    await session.signal('KILL');
+    await within(exit, 5000, 'the exit after the signal');
+  });
+
+  it('a client that is held up is told so, and can leave', async () => {
+    const held = await connect({ pingIntervalMs: 100, pongTimeoutMs: 500 });
+    const errors = [];
+    held.onError = (e) => errors.push(e.message);
+    const { session } = await run(held, 'exec sleep 20', 'pipes');
+    void fill(session, 8);
+    await sleep(2000);
+    assert.equal(errors.length, 1, errors.join('; '));
+    assert.match(errors[0], /nothing could be sent for \d+ms/);
+    await within(held.disconnect(), 3000, 'disconnect()');
   });
 
   it('a signal gets through behind input that waits', async () => {

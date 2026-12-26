@@ -559,6 +559,10 @@ impl WebSocketSession {
         *alive.lock().await = false;
     }
 
+    pub(crate) fn control_writer(&self) -> (Arc<QMuxConnection>, u64) {
+        (self.qmux.clone(), self.control_stream_id)
+    }
+
     async fn event_loop(
         mut event_rx: mpsc::UnboundedReceiver<QMuxEvent>,
         control_stream_id: u64,

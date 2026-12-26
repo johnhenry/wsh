@@ -130,15 +130,13 @@ impl PtyHandle {
     ///
     /// A terminal that is full of unread input takes no `^C` either. The kernel drops unread input at a `^C` anyway (unless the
     /// program asked otherwise), so what waits here is dropped then too, and the `^C` gets through.
-    pub fn write(&self, input: Input) -> WshResult<()> {
+    pub fn write(&self, mut input: Input) -> WshResult<()> {
         if !self.input.is_empty() {
             if let Some(at) = self.last_interrupt(&input.data) {
-                self.input.replace(Input {
-                    data: input.data[at..].to_vec(),
-                    held: input.held,
-                });
+                // The `^C` goes in after the flush, which would drop what follows it otherwise.
+                self.input.clear();
                 self.drop_unread_input();
-                return Ok(());
+                input.data.drain(..at);
             }
         }
         match self.input.push(input) {
@@ -172,14 +170,25 @@ impl PtyHandle {
 
     /// Empty the terminal of what its program has not read. A write that waits for room goes on.
     fn drop_unread_input(&self) {
-        // Seen from this side of the terminal it is output on Linux, and input elsewhere.
-        #[cfg(target_os = "linux")]
-        const UNREAD: libc::c_int = libc::TCOFLUSH;
-        #[cfg(all(unix, not(target_os = "linux")))]
-        const UNREAD: libc::c_int = libc::TCIFLUSH;
         // SAFETY: `fd` is open for the call.
-        #[cfg(unix)]
-        self.with_master_fd(|fd| unsafe { libc::tcflush(fd, UNREAD) });
+        #[cfg(all(unix, not(target_os = "linux")))]
+        self.with_master_fd(|fd| unsafe { libc::tcflush(fd, libc::TCIFLUSH) });
+        // On Linux a flush from this side leaves what the program's side holds already, so that a `^C` still waits behind it, and wakes
+        // no write. From the program's side it does both. (TIOCGPTPEER is in Linux 4.13 and later. Without it nothing is dropped here:
+        // the `^C` waits until the program reads, and the thread that writes stays until then or until the terminal is closed. Nobody else
+        // waits for either.)
+        #[cfg(target_os = "linux")]
+        self.with_master_fd(|fd| {
+            let flags = libc::O_RDWR | libc::O_NOCTTY | libc::O_NONBLOCK | libc::O_CLOEXEC;
+            // SAFETY: `fd` is open for the call; what the first call opens is closed here and used nowhere else.
+            unsafe {
+                let program_side = libc::ioctl(fd, libc::TIOCGPTPEER, flags);
+                if program_side >= 0 {
+                    libc::tcflush(program_side, libc::TCIFLUSH);
+                    libc::close(program_side);
+                }
+            }
+        });
     }
 
     #[cfg(unix)]
@@ -361,5 +370,75 @@ mod tests {
         let (program, args) = command_spec(None, &shell).unwrap();
         assert_eq!(program, shell);
         assert!(args.is_empty());
+    }
+
+    /// A terminal that is full of input nobody reads: `^C` gets through to the program, whatever waits before it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_interrupt_gets_past_input_that_nobody_reads() {
+        for setup in ["", "stty -icanon -echo;"] {
+            let pty =
+                super::PtyHandle::spawn(Some(&format!("{setup} exec sleep 60")), 80, 24, None)
+                    .unwrap();
+            let reader = pty.reader();
+            std::thread::spawn(move || {
+                let mut buf = [0; 8192];
+                while matches!(
+                    std::io::Read::read(&mut *reader.blocking_lock(), &mut buf),
+                    Ok(1..)
+                ) {}
+            });
+            let input = |data: Vec<u8>| super::Input { data, held: None };
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            pty.write(input(b"0123456789\n".repeat(20_000))).unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            assert!(!pty.input.is_empty(), "it waits");
+            pty.write(input(vec![3])).unwrap();
+            let wait = tokio::time::timeout(std::time::Duration::from_secs(5), pty.wait());
+            assert!(wait.await.is_ok(), "{setup} the program is not interrupted");
+        }
+    }
+
+    /// What follows the `^C` in the same message is for whoever reads next.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn text_after_an_interrupt_is_kept() {
+        for _ in 0..5 {
+            let command = "trap : INT; sleep 60; read x; exit $x";
+            let pty = super::PtyHandle::spawn(Some(command), 80, 24, None).unwrap();
+            let reader = pty.reader();
+            std::thread::spawn(move || {
+                let mut buf = [0; 8192];
+                while matches!(
+                    std::io::Read::read(&mut *reader.blocking_lock(), &mut buf),
+                    Ok(1..)
+                ) {}
+            });
+            let input = |data: Vec<u8>| super::Input { data, held: None };
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            pty.write(input(b"0123456789\n".repeat(20_000))).unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            pty.write(input(b"lost\n\x037\n".to_vec())).unwrap();
+            let wait = tokio::time::timeout(std::time::Duration::from_secs(5), pty.wait());
+            assert_eq!(wait.await.expect("the program is interrupted").unwrap(), 7);
+        }
+    }
+
+    /// A program that goes on in the background keeps the terminal; the thread that writes the input must not stay for it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_input_thread_ends_with_the_handle() {
+        let pty = super::PtyHandle::spawn(Some("trap '' HUP; sleep 20"), 80, 24, None).unwrap();
+        let queue = std::sync::Arc::downgrade(&pty.input);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        pty.write(super::Input {
+            data: b"0123456789\n".repeat(20_000),
+            held: None,
+        })
+        .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        drop(pty);
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        assert_eq!(queue.strong_count(), 0);
     }
 }

@@ -10,6 +10,9 @@ use wsh_core::messages::{Envelope, Payload};
 /// An attachment with more than this waiting is behind: the session's output waits for it (`SessionManager::push_output`).
 pub const MAX_WAITING_BYTES: usize = 256 * 1024;
 
+/// The same for one that others are attached beside: they need not wait for a link that is slow for a moment.
+pub const MAX_WAITING_BESIDE_OTHERS: usize = 4 * 1024 * 1024;
+
 /// What a message costs beside its data.
 const MESSAGE_COST: usize = 128;
 
@@ -69,8 +72,8 @@ impl AttachmentQueue {
         self.tx.send(envelope).map_err(|_| Gone)
     }
 
-    pub fn is_behind(&self) -> bool {
-        !self.tx.is_closed() && *self.waiting.borrow() > MAX_WAITING_BYTES
+    pub fn is_behind(&self, limit: usize) -> bool {
+        !self.tx.is_closed() && *self.waiting.borrow() > limit
     }
 
     /// Whether nobody reads it any more.
@@ -83,14 +86,14 @@ impl AttachmentQueue {
         !self.tx.is_closed() && *self.waiting.borrow() == 0
     }
 
-    /// Whether half of [`MAX_WAITING_BYTES`] is free, or nobody reads any more.
-    pub fn has_room(&self) -> bool {
-        self.tx.is_closed() || *self.waiting.borrow() <= MAX_WAITING_BYTES / 2
+    /// Whether half of `limit` is free, or nobody reads any more.
+    pub fn has_room(&self, limit: usize) -> bool {
+        self.tx.is_closed() || *self.waiting.borrow() <= limit / 2
     }
 
     /// Resolves once it [`has_room`](Self::has_room).
-    pub fn room(&self) -> impl std::future::Future<Output = ()> {
-        self.down_to(MAX_WAITING_BYTES / 2)
+    pub fn room(&self, limit: usize) -> impl std::future::Future<Output = ()> {
+        self.down_to(limit / 2)
     }
 
     /// Resolves once it [`is_idle`](Self::is_idle), or nobody reads any more.

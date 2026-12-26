@@ -422,6 +422,8 @@ export class WshClient {
 
   /** @type {number|null} Timestamp of last pong received. */
   #lastPong = null;
+  /** When the ping that is still to be sent was handed over; `null` when none is. */
+  #pingWaits = null;
   #pingIntervalMs = DEFAULT_PING_INTERVAL;
   #pongTimeoutMs = DEFAULT_PONG_TIMEOUT;
 
@@ -1314,7 +1316,10 @@ export class WshClient {
     for (const session of this.#sessions.values()) {
       closePromises.push(session.close().catch(() => {}));
     }
-    await Promise.allSettled(closePromises);
+    // A `Close` waits behind input that the host has no room for, for as long as its program does not read: not for ever.
+    let timer;
+    await Promise.race([Promise.allSettled(closePromises), new Promise((r) => { timer = setTimeout(r, 1000); })]);
+    clearTimeout(timer);
     this.#sessions.clear(); this.#rpcLinks.clear();
 
     // Close the transport.
@@ -3933,6 +3938,7 @@ export class WshClient {
    */
   #startPing() {
     this.#stopPing();
+    this.#pingWaits = null;
     this.#lastPong = Date.now();
 
     this.#pingTimer = setInterval(() => {
@@ -3957,6 +3963,16 @@ export class WshClient {
        * incapable of firing at all. (browsermesh#32 shipped exactly that.) A
        * timestamp comparison has no such failure mode.
        */
+      // A ping waits its turn behind the input that the host has no room for. Then the host was not asked, and has not failed to answer.
+      if (this.#pingWaits) {
+        const waits = Date.now() - this.#pingWaits.since;
+        if (waits > this.#pongTimeoutMs && !this.#pingWaits.told) {
+          this.#pingWaits.told = true;
+          this.#emitError(new Error(`wsh: nothing could be sent for ${waits}ms: the host has no room for more input, or is gone`));
+        }
+        return;
+      }
+
       if (this.#lastPong !== null && Date.now() - this.#lastPong > this.#pongTimeoutMs) {
         const silentFor = Date.now() - this.#lastPong;
         this.#stopPing();
@@ -3966,10 +3982,16 @@ export class WshClient {
         return;
       }
 
+      const waits = { since: Date.now(), told: false };
+      this.#pingWaits = waits;
       this.#transport?.sendControl(
         pingMsg({ id: ++this.#pingId })
       ).catch((err) => {
         console.warn('[wsh:client] Failed to send ping:', err.message);
+      }).then(() => {
+        if (this.#pingWaits !== waits) return;
+        this.#pingWaits = null;
+        if (Date.now() - waits.since > this.#pingIntervalMs) this.#lastPong = Date.now(); // the time to answer begins now
       });
     }, this.#pingIntervalMs);
 

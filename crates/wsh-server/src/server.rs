@@ -1059,7 +1059,14 @@ impl WshServer {
 
                 // Session message loop
                 let result = ended
-                    .or(self.session_loop_quic(&mut send, &mut recv, &mut ctx, peer_rx, relayed))
+                    .or(self.session_loop_quic(
+                        &conn.connection,
+                        &mut send,
+                        &mut recv,
+                        &mut ctx,
+                        peer_rx,
+                        relayed,
+                    ))
                     .await;
 
                 // Cleanup: unregister peer if registered
@@ -1115,6 +1122,7 @@ impl WshServer {
             mode: mode.to_string(),
             username: ctx.username.clone(),
             tx: att_tx,
+            input: Some(ctx.input.channel(channel_id)),
             input_count: None,
         };
         match self
@@ -2597,6 +2605,7 @@ impl WshServer {
     /// Post-auth message loop over WebTransport.
     async fn session_loop_quic(
         &self,
+        connection: &wtransport::Connection,
         send: &mut wtransport::SendStream,
         recv: &mut wtransport::RecvStream,
         ctx: &mut ConnectionContext,
@@ -2640,8 +2649,11 @@ impl WshServer {
 
                 // While too much input waits nothing is read, and QUIC's own flow control holds the client up.
                 frame_result = async {
-                    input.room().await;
-                    frames.next(recv).await
+                    tokio::select! {
+                        () = input.room() => frames.next(recv).await,
+                        // Nobody reads meanwhile, so that the end of the connection has to be looked for.
+                        gone = connection.closed() => Err(WshError::Transport(format!("WebTransport connection: {gone}"))),
+                    }
                 } => {
                     match frame_result {
                         Ok(data) => {
@@ -3851,6 +3863,7 @@ impl WshServer {
                                             mode: "control".into(),
                                             username: ctx.username.clone(),
                                             tx: att_tx,
+                                            input: Some(ctx.input.channel(channel_id)),
                                             input_count: None,
                                         },
                                         p.writer_id.as_deref(),
@@ -4044,7 +4057,7 @@ impl WshServer {
                     // another connection, does not).
                     let input = Input {
                         data: p.data.clone(),
-                        held: Some(ctx.input.hold(p.data.len())),
+                        held: Some(ctx.input.hold(p.channel_id, p.data.len())),
                     };
                     match self
                         .sessions

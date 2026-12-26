@@ -3,8 +3,8 @@
 //! Tracks all active sessions, handles creation, attachment, detachment,
 //! and garbage collection of expired/idle sessions.
 
-use super::input::Input;
-use super::output_queue::AttachmentQueue;
+use super::input::{Input, InputChannel};
+use super::output_queue::{AttachmentQueue, MAX_WAITING_BESIDE_OTHERS, MAX_WAITING_BYTES};
 use super::pipes::{PipeHandle, SessionIo, TOO_MUCH_INPUT};
 use super::pty::PtyHandle;
 use super::recording::{RecordingEvent, SessionRecorder};
@@ -57,6 +57,8 @@ pub struct Attachment {
     pub mode: String,
     pub username: String,
     pub tx: AttachmentQueue,
+    /// While it is attached its input counts for its connection (see `InputMeter::channel`).
+    pub input: Option<Arc<InputChannel>>,
     /// The input count of this attachment's writer (set by the manager, wsh
     /// #384); `None` for a client that named none.
     pub input_count: Option<Arc<AtomicU64>>,
@@ -512,17 +514,20 @@ impl SessionManager {
             let Some(session) = sessions.get(session_id) else {
                 return false;
             };
+            let limit = limit_of(session);
             let queues = session.attachments.iter().map(|a| &a.tx);
-            queues.filter(|q| q.is_behind()).cloned().collect()
+            queues.filter(|q| q.is_behind(limit)).cloned().collect()
         };
         loop {
+            let limit;
             let others: Vec<AttachmentQueue> = {
                 let sessions = self.sessions.read().await;
                 let Some(session) = sessions.get(session_id) else {
                     return false;
                 };
+                limit = limit_of(session);
                 let queues = || session.attachments.iter().map(|a| &a.tx);
-                waited.retain(|w| !w.has_room() && queues().any(|q| q.is_same(w)));
+                waited.retain(|w| !w.has_room(limit) && queues().any(|q| q.is_same(w)));
                 let others = queues().filter(|q| !q.is_closed());
                 let others = others.filter(|q| !waited.iter().any(|w| q.is_same(w)));
                 others.cloned().collect()
@@ -532,7 +537,7 @@ impl SessionManager {
             }
             let since = tokio::time::Instant::now();
             let holding_up = others.iter().any(|q| q.is_idle());
-            let room = select_all(waited.iter().map(|w| Box::pin(w.room())));
+            let room = select_all(waited.iter().map(|w| Box::pin(w.room(limit))));
             let idle = async {
                 if holding_up || others.is_empty() {
                     std::future::pending().await
@@ -550,7 +555,7 @@ impl SessionManager {
                 continue;
             }
             for w in &waited {
-                if w.held_up(Some(since)) > MAX_HOLDING_UP && !w.has_room() {
+                if w.held_up(Some(since)) > MAX_HOLDING_UP && !w.has_room(limit) {
                     self.end_slow_attachment(session_id, w).await;
                 }
             }
@@ -829,6 +834,17 @@ fn exit_envelope(channel_id: u32, code: i32) -> Envelope {
     }
 }
 
+/// How much may wait for one attachment before the program waits for it. One that is alone holds the program up early; beside others a
+/// slow one gets more room before they wait for it.
+fn limit_of(session: &Session) -> usize {
+    let open = session.attachments.iter().filter(|a| !a.tx.is_closed());
+    if open.count() > 1 {
+        MAX_WAITING_BESIDE_OTHERS
+    } else {
+        MAX_WAITING_BYTES
+    }
+}
+
 fn close_envelope(channel_id: u32) -> Envelope {
     Envelope {
         msg_type: MsgType::Close,
@@ -876,6 +892,7 @@ mod tests {
                 mode: mode.into(),
                 username: "alice".into(),
                 tx,
+                input: None,
                 input_count: None,
             },
             rx,
@@ -1140,6 +1157,7 @@ mod tests {
             mode: "control".into(),
             username: "bob".into(),
             tx,
+            input: None,
             input_count: None,
         };
         mgr.add_attachment(&id, mine, None).await.unwrap();
@@ -1198,18 +1216,25 @@ mod tests {
         mgr.add_attachment(&id, reads, None).await.unwrap();
         let reader = tokio::spawn(async move {
             let mut got = 0;
-            while got < 4 * MIB {
+            while got < 12 * MIB - 128 * 1024 {
                 if let Payload::SessionData(d) = reads_rx.recv().await.unwrap().payload {
                     got += d.data.len();
                 }
             }
             reads_rx
         });
-        pump(&mgr, &id, 4 * MIB).await;
+        // It may be some way behind, and nobody waits for it.
+        let start = tokio::time::Instant::now();
+        pump(&mgr, &id, 4 * MIB - 128 * 1024).await;
+        assert!(start.elapsed().as_millis() < 100, "{:?}", start.elapsed());
+        assert_eq!(mgr.list().await[0].attached_count, 2);
+        // Then it is waited for, as long as the others have waited 5 s for it, and ended.
+        pump(&mgr, &id, 8 * MIB).await;
+        assert_eq!(start.elapsed().as_secs(), 5);
         let _reads_rx = reader.await.unwrap();
         assert_eq!(mgr.list().await[0].attached_count, 1);
         let (_, data, rest) = drain(&mut stuck_rx);
-        assert!(data.len() < 300_000);
+        assert!((3 * MIB..=4 * MIB).contains(&data.len()), "{}", data.len());
         assert_eq!(rest, vec![MsgType::Close]);
     }
 

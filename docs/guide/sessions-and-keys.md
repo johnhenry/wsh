@@ -63,16 +63,20 @@ terminal (`kind: 'pty'`) goes on after the gap with what comes once the handler 
 
 On the Rust `wsh-server` a command waits when its output is not read, as over `ssh`: a client that is attached and does not read holds it up. When
 several clients are attached and one of them has not kept up, that one is detached (its session closes without an exit status) and the others go
-on: the time in which the others have read everything and wait for it is added up, goes down again while they do not, and may not pass 5 s. So a
-client on a slow link can fall behind for a moment, but one that is always less than half as fast as another is detached in the end. A client that is
-attached alone is waited for however long it takes. With nobody attached, the command runs on.
+on. It may be 4 MiB behind without anybody waiting. Past that, the time in which the others have read everything and wait for it is added up, goes
+down again while they do not, and may not pass 5 s. So a client on a slow link can fall behind for a while, but one that is always less than half as
+fast as another is detached in the end, when there is that much output. A client that is attached alone is waited for however long it takes. With nobody attached, the command runs on.
 
 A client whose machine sleeps or has lost its network is still attached, and holds a command with much output up, until TCP gives up: about 15
 minutes on Linux when data was on its way, and about 2 hours when none was (keepalive, the system's settings). Closing the client, or detaching, lets
 the command go on at once.
 
-Input works the same way in the other direction. What a command has not read waits on the server, and the client is held up once 4 MiB wait. A
-signal, a resize or a `Close` that comes after less than that gets through. `^C` in a terminal drops the input that waits, as terminals do.
+Input works the same way in the other direction. What a command has not read waits on the server, and the client is held up once about 4 MiB
+wait. A signal, a resize or a `Close` that comes after less than 3.5 MiB gets through. `^C` in a terminal drops the input that waits, as terminals do.
+
+**A client that is held up is held up as a whole:** the input, signals and new sessions of its other sessions on the same connection wait too, until the
+command reads or ends, or the connection is closed. Use a second connection for a command that may leave much input unread. After `pongTimeoutMs` in
+that state the JavaScript client's `onError` says that nothing could be sent; the connection stays open.
 
 ### Why the connection closed
 

@@ -71,6 +71,30 @@ describe('a command on wsh-server whose output is read slowly', { timeout: 150_0
     assert.equal(tail.toString(), 'end');
   });
 
+  it('much input and much output at once: both go through', async () => {
+    const { createHash, randomBytes } = await import('node:crypto');
+    const block = randomBytes(MIB);
+    const proc = spawn(WSH_BIN, [...base, 'cat'], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+    let stderr = '';
+    proc.stderr.on('data', (d) => { stderr += d; });
+    const ended = new Promise((r) => proc.once('exit', (code) => r(code)));
+    const [sent, got] = [createHash('sha256'), createHash('sha256')];
+    let bytes = 0; let done = false;
+    const late = setTimeout(() => { if (!done) proc.kill('SIGKILL'); }, 40_000);
+    proc.stdin.on('error', () => {});
+    const input = (async () => {
+      for (let i = 0; i < 20; i++) { sent.update(block); if (!proc.stdin.write(block)) await Promise.race([new Promise((r) => proc.stdin.once('drain', r)), ended]); }
+      proc.stdin.end();
+    })();
+    for await (const d of proc.stdout) { bytes += d.length; got.update(d); }
+    const code = await ended;
+    done = true; clearTimeout(late);
+    await input;
+    assert.equal(bytes, 20 * MIB, `it stood still: ${stderr}`);
+    assert.equal(code, 0, stderr);
+    assert.equal(got.digest('hex'), sent.digest('hex'));
+  });
+
   it('the end of the output is not cut off when the command has gone before it is read', async () => {
     const proc = spawn(WSH_BIN, [...base, 'head -c 30000000 /dev/zero; printf end; exit 5'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
     const ended = new Promise((r) => proc.once('exit', (code) => r(code)));
