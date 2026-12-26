@@ -54,8 +54,8 @@
       "gzip": 49813
     },
     "./address-guard": {
-      "raw": 9286,
-      "gzip": 3669
+      "raw": 10340,
+      "gzip": 4048
     },
     "./gateway": {
       "raw": 63495,

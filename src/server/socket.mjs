@@ -12,6 +12,9 @@ const CONNECTING = 0;
 const OPEN = 1;
 /** Most bytes held for a socket that is still connecting (a handshake is a few hundred). */
 const MAX_WAITING_BYTES = 256 * 1024;
+/** Most that is taken in before the host has finished starting, each message counted as its bytes and `EARLY_MESSAGE_COST` more. */
+const MAX_EARLY_BYTES = 1024 * 1024;
+const EARLY_MESSAGE_COST = 512;
 
 /** @param {unknown} data - a message payload as `ws` (Buffer, ArrayBuffer, Buffer[]) or a browser (ArrayBuffer, view, Blob) delivers it */
 async function toBytes(data) {
@@ -96,6 +99,8 @@ export function bindSocket(socket, ready, { remote = {}, dataStreams, sealSessio
   // The close joins the chain behind the messages that were received before it: each message is handled asynchronously, and
   // marking the connection closed at once would drop the peer's last messages (its final write, the end of its input).
   let closing = false;
+  /** What came before the host was ready to take it: no more than a login needs. */
+  let early = 0;
   const drop = () => {
     if (closing) return;
     closing = true;
@@ -103,6 +108,10 @@ export function bindSocket(socket, ready, { remote = {}, dataStreams, sealSessio
   };
   listen('message', (data) => {
     if (closing) return;
+    if (!conn) {
+      early += (data?.byteLength ?? data?.size ?? data?.length ?? 0) + EARLY_MESSAGE_COST;
+      if (early > MAX_EARLY_BYTES) { closing = true; closed = true; try { socket.close(1008); } catch { /* already closed */ } return; }
+    }
     chain = chain.then(async () => {
       if (closed || !conn) return;
       const bytes = await toBytes(data);

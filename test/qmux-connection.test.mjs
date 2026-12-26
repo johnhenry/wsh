@@ -1,7 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { QMuxConnection, DEFAULTS } from '../src/qmux-connection.mjs';
-import { ERROR_CODE, QMuxProtocolError } from '../src/qmux.mjs';
+import { ERROR_CODE, QMuxProtocolError, encodeVarint } from '../src/qmux.mjs';
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
@@ -444,6 +444,22 @@ describe('QMuxConnection: connection close', () => {
     await nextTick(2);
 
     assert.deepEqual(closeArgs, { errorCode: ERROR_CODE.NO_ERROR, reason: 'done' });
+  });
+});
+
+describe('QMuxConnection: a record that is too large', () => {
+  it('ends the connection, and tells the peer', async () => {
+    const { client, server } = makeLinkedPair();
+    client.sendHandshake();
+    server.sendHandshake();
+    await nextTick(2);
+    let told = null; let error = null;
+    client.onClose = (errorCode, reason) => { told = { errorCode, reason }; };
+    server.onError = (e) => { error = e; };
+    server.receiveBytes(encodeVarint(2 ** 40));
+    await nextTick(2);
+    assert.match(String(error?.message), /record of/);
+    assert.equal(told?.errorCode, ERROR_CODE.FRAME_ENCODING_ERROR);
   });
 });
 

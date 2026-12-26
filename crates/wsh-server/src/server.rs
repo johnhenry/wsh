@@ -20,6 +20,11 @@ use crate::transport::{websocket, webtransport};
 /// The most a peer may wrap in one `RelayForward` it writes itself (the JS relay's bound).
 const MAX_RELAY_FORWARD_BYTES: usize = 8 * 1024 * 1024;
 
+/// How often a WISP guest is pinged. One that is not heard for three times as long is gone, and its name is free.
+const WISP_GUEST_PING: std::time::Duration =
+    std::time::Duration::from_millis(if cfg!(test) { 200 } else { 30_000 });
+
+use futures_util::SinkExt;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -27,6 +32,8 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{mpsc, RwLock};
+use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
+use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, info, warn};
 use wsh_client::e2e::{E2eResponder, InitiatorAuth};
 use wsh_client::seal_gate::{SealGate, SESSION_SEAL_FEATURE, SESSION_SEAL_REQUIRED_FEATURE};
@@ -532,10 +539,20 @@ impl WshServer {
             mut wisp_guest_rx,
             mut wisp_connect_rx,
         } = match ws_listener {
-            Some(tcp) => websocket::start_listener_on(tcp, tls_config, server.login_timeout())?,
+            Some(tcp) => websocket::start_listener_on(
+                tcp,
+                tls_config,
+                server.login_timeout(),
+                server.config.relay_wisp_tunnels,
+            )?,
             None => {
-                websocket::start_listener(any_addr(port)?, tls_config, server.login_timeout())
-                    .await?
+                websocket::start_listener(
+                    any_addr(port)?,
+                    tls_config,
+                    server.login_timeout(),
+                    server.config.relay_wisp_tunnels,
+                )
+                .await?
             }
         };
 
@@ -950,6 +967,7 @@ impl WshServer {
                     session_id = %result.session_id,
                     "WebTransport auth OK"
                 );
+                webtransport::logged_in(&conn.connection);
 
                 let (peer_tx, peer_rx) =
                     mpsc::channel::<Envelope>(crate::relay::bridges::PEER_QUEUE_DEPTH);
@@ -1651,6 +1669,9 @@ impl WshServer {
             },
             Authenticated,
         }
+        /// What a peer may send before it has logged in, all told (as `MAX_LOGIN_BYTES` in `src/server/connection.mjs`).
+        const MAX_LOGIN_BYTES: usize = 256 * 1024;
+        let mut login_bytes = 0usize;
         let mut state = ConnState::AwaitingHello;
         let mut ctx: Option<ConnectionContext> = None;
         // The sealed session (#155): off until a key login with `seal_session` on; then every message but the keepalive
@@ -1806,6 +1827,12 @@ impl WshServer {
                 ws_result = websocket::ws_recv_raw(&mut conn.ws_stream) => {
                     match ws_result {
                         Ok(Some(data)) => {
+                            if !matches!(state, ConnState::Authenticated) {
+                                login_bytes += data.len();
+                                if login_bytes > MAX_LOGIN_BYTES {
+                                    break 'session Err(WshError::AuthFailed("too much was sent before the login".into()));
+                                }
+                            }
                             qmux.receive_bytes(&data);
                         }
                         Ok(None) => {
@@ -1848,7 +1875,11 @@ impl WshServer {
                                 continue;
                             }
 
-                            for raw in control_decoder.feed_raw(&data) {
+                            let frames = control_decoder.feed_raw(&data);
+                            if let Some(len) = control_decoder.refused() {
+                                break 'session Err(wsh_core::codec::too_large(len));
+                            }
+                            for raw in frames {
                                 // The sealed-session gate (#155): once the session is sealed, or must be, what
                                 // arrives is the keepalive, the key exchange for this connection or a frame of the
                                 // session; a plain message is not heard (a relay in the middle can write any), and a
@@ -2335,26 +2366,51 @@ impl WshServer {
             return;
         }
 
-        info!(remote = %remote_addr, %fingerprint, "WISP guest tunnel connected");
-
         let (to_guest_tx, mut to_guest_rx) = mpsc::channel::<Vec<u8>>(64);
         let session = WispGuestSession::new(fingerprint.clone(), to_guest_tx);
-        self.wisp_registry.register(session.clone()).await;
+        if !self.wisp_registry.register(session.clone()).await {
+            warn!(remote = %remote_addr, %fingerprint, "refused a WISP guest tunnel: the name is in use");
+            let _ = ws_stream
+                .close(Some(CloseFrame {
+                    code: CloseCode::Policy,
+                    reason: "this name is in use".into(),
+                }))
+                .await;
+            return;
+        }
+        info!(remote = %remote_addr, %fingerprint, "WISP guest tunnel connected");
+
+        // A guest that is gone without a word would keep its name for good.
+        let mut heard = tokio::time::Instant::now();
+        let mut ping = tokio::time::interval(WISP_GUEST_PING);
+        ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
             tokio::select! {
+                _ = ping.tick() => {
+                    if heard.elapsed() > WISP_GUEST_PING * 3 {
+                        warn!(%fingerprint, "WISP guest tunnel: no answer to pings");
+                        break;
+                    }
+                    let write = ws_stream.send(Message::Ping(Vec::new().into()));
+                    if !matches!(tokio::time::timeout(WISP_GUEST_PING, write).await, Ok(Ok(()))) {
+                        warn!(%fingerprint, "WISP guest tunnel: the guest takes nothing in");
+                        break;
+                    }
+                }
                 outbound = to_guest_rx.recv() => {
                     match outbound {
                         Some(bytes) => {
-                            if let Err(e) = websocket::ws_send_raw(&mut ws_stream, &bytes).await {
-                                warn!(%fingerprint, error = %e, "failed to send WISP frame to guest");
+                            let write = websocket::ws_send_raw(&mut ws_stream, &bytes);
+                            if !matches!(tokio::time::timeout(WISP_GUEST_PING * 3, write).await, Ok(Ok(()))) {
+                                warn!(%fingerprint, "failed to send a WISP frame to the guest");
                                 break;
                             }
                         }
                         None => break,
                     }
                 }
-                incoming = websocket::ws_recv_raw(&mut ws_stream) => {
+                incoming = websocket::ws_recv_heard(&mut ws_stream, &mut heard) => {
                     match incoming {
                         Ok(Some(bytes)) => {
                             if let Some(frame) = wisp::decode_frame(&bytes) {
@@ -5706,6 +5762,7 @@ mod wisp_reverse_connect_e2e_tests {
             enable_relay: true,
             relay_max_operators_per_peer: 1,
             relay_carry_gateway: true,
+            relay_wisp_tunnels: true,
             allow_pubkey: true,
             allow_password: false,
             gateway_enabled: false,
@@ -5820,14 +5877,7 @@ mod wisp_reverse_connect_e2e_tests {
         }
     }
 
-    #[tokio::test]
-    async fn external_wsh_connect_reaches_guest_service_via_reverse_open() {
-        // Normally installed once in `main()`; tests bypass main, so install
-        // it here (harmless if another test in this binary already did).
-        let _ = rustls::crypto::ring::default_provider().install_default();
-
-        // 1. Real listener: routes /wisp/<fp> and /wisp-connect/<fp> exactly
-        //    as production `WshServer::run` does.
+    async fn relay() -> (Arc<WshServer>, SocketAddr) {
         let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
         let tls_config = self_signed_tls_config();
         let tcp_probe = std::net::TcpListener::bind(addr).unwrap();
@@ -5838,7 +5888,7 @@ mod wisp_reverse_connect_e2e_tests {
             ws_rx: _ws_rx,
             mut wisp_guest_rx,
             mut wisp_connect_rx,
-        } = websocket::start_listener(bound_addr, tls_config, None)
+        } = websocket::start_listener(bound_addr, tls_config, None, true)
             .await
             .unwrap();
 
@@ -5861,6 +5911,74 @@ mod wisp_reverse_connect_e2e_tests {
                 }
             });
         }
+        (server, bound_addr)
+    }
+
+    async fn guest(
+        port: u16,
+    ) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>
+    {
+        let url = format!("wss://127.0.0.1:{port}/wisp/a-name");
+        connect_async_tls_with_config(url, None, false, Some(insecure_test_connector()))
+            .await
+            .expect("connects")
+            .0
+    }
+
+    /// A name belongs to the guest that has it until that one leaves, or no longer answers.
+    #[tokio::test]
+    async fn a_name_in_use_is_not_given_to_another_guest() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (server, addr) = relay().await;
+        let within = std::time::Duration::from_secs(10);
+        let mut first = guest(addr.port()).await;
+        // The first ping says that it is registered.
+        assert!(matches!(first.next().await, Some(Ok(WsMessage::Ping(_)))));
+        let reads = tokio::spawn(async move { while let Some(Ok(_)) = first.next().await {} });
+        let owner = server.wisp_registry().get("a-name").await.unwrap();
+
+        let mut second = guest(addr.port()).await;
+        let refused = tokio::time::timeout(within, second.next()).await.unwrap();
+        let Some(Ok(WsMessage::Close(Some(frame)))) = refused else {
+            panic!("not refused: {refused:?}");
+        };
+        assert_eq!(
+            (u16::from(frame.code), &*frame.reason),
+            (1008, "this name is in use")
+        );
+
+        // The first answers pings and stays; the one refused did not take its entry with it.
+        tokio::time::sleep(WISP_GUEST_PING * 5).await;
+        assert!(Arc::ptr_eq(
+            &owner,
+            &server.wisp_registry().get("a-name").await.unwrap()
+        ));
+
+        // It goes: the name is free. One that is there and never answers loses it too.
+        reads.abort();
+        for _ in 0..2 {
+            tokio::time::timeout(within, async {
+                while server.wisp_registry().get("a-name").await.is_some() {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the name is not free");
+            std::mem::forget(guest(addr.port()).await); // open, and nobody reads it
+            tokio::time::sleep(WISP_GUEST_PING / 2).await;
+            assert!(server.wisp_registry().get("a-name").await.is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn external_wsh_connect_reaches_guest_service_via_reverse_open() {
+        // Normally installed once in `main()`; tests bypass main, so install
+        // it here (harmless if another test in this binary already did).
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
+        // 1. Real listener: routes /wisp/<fp> and /wisp-connect/<fp> exactly
+        //    as production `WshServer::run` does.
+        let (server, bound_addr) = relay().await;
 
         // 2. The "guest-local service" this fake guest will fake_tcp_connect to.
         let svc_listener = TokioTcpListener::bind("127.0.0.1:0").await.unwrap();
