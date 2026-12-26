@@ -6,6 +6,8 @@ import net from 'node:net';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import v8 from 'node:v8';
+import vm from 'node:vm';
 import { WshClient, generateKeyPair, exportPublicKeySSH } from '../src/index.mjs';
 import { createWshServer } from '../src/server/index.mjs';
 import { createConnectionFactory } from '../src/server/connection.mjs';
@@ -314,6 +316,56 @@ describe('who sets the pace', () => {
     }
     assert.match(seen.at(-1).message, /too much output waits/);
     assert.ok(bytes <= 9 * MIB, `${bytes}`);
+    sessions.closeAll();
+  });
+
+  it('an owner gets the end of the output and the exit, however much waits for others', async () => {
+    const { reg, create, attach } = setup(); const crowd = [];
+    reg.maxDetached = 1000;
+    for (let n = 0; n < 12; n++) {
+      const s = create();
+      for (let i = 0; i < 15; i++) crowd.push(attach(s, 'guest', 'readonly'));
+      push(s, 1.5);
+    }
+    assert.ok(waiting(...crowd) > 240 * MIB);
+    const mine = create(); const owner = attach(mine, 'owner', 'control'); attach(mine, 'owner', 'readonly', true);
+    push(mine, 3);
+    mine.finish(7);
+    assert.equal(owner.why, null);
+    while (owner.open.length) { owner.open.shift()(); await null; await null; }
+    assert.deepEqual([owner.got, owner.exits], [3 * MIB, 1]);
+    // Those who set the pace are limited too, when nobody else is left.
+    const last = [];
+    for (let n = 0; n < 80; n++) {
+      const s = create(); last.push(attach(s, 'owner', 'control')); attach(s, 'owner', 'readonly', true);
+      push(s, 3.75);
+      s.finish(0);
+    }
+    assert.ok(crowd.every((a) => a.why !== null));
+    const kept = last.filter((a) => a.why === null);
+    assert.ok(waiting(...kept) <= MAX_LAGGING_TOTAL && kept.length > 60, `${kept.length}`);
+    reg.closeAll();
+  });
+
+  it('attaching and leaving again over a connection that takes nothing at all does not pile up output', async () => {
+    v8.setFlagsFromString('--expose-gc');
+    const gc = vm.runInNewContext('gc');
+    const held = async () => { for (let i = 0; i < 3; i++) { gc(); await sleep(20); } return process.memoryUsage().arrayBuffers / MIB; };
+    const sessions = new SessionRegistry();
+    const s = sessions.create({ owner: { username: 't', principal: 'f', fingerprint: 'f' }, kind: 'exec' });
+    push(s, 1);
+    const never = []; // kept, or the promises and what hangs on them could be collected
+    const { conn } = await messages({ sessions, send: () => new Promise((r) => { never.push(r); }) });
+    const before = await held();
+    for (let n = 1; n <= 200; n++) {
+      conn.receiveMessage(attachMsg({ sessionId: s.id, mode: 'readonly' }));
+      conn.receiveMessage(closeMsg({ channelId: n }));
+      await sleep(0);
+    }
+    await sleep(20);
+    assert.deepEqual([s.attachments.size, never.length], [0, 200]);
+    const more = await held() - before;
+    assert.ok(more < 20, `${more} MiB`);
     sessions.closeAll();
   });
 

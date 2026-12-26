@@ -1229,13 +1229,24 @@ export function createConnectionFactory(cfg) {
       let out = Promise.resolve();
       const enqueue = (fn) => { out = out.then(fn).catch(() => {}); return out; };
       const queue = new OutputQueue();
+      // Pieces whose turn has not come. They let go of their bytes when the client has left: the chain itself may stand still.
+      const held = new Set();
+      queue.onDropped = () => { for (const piece of held) piece.bytes = null; held.clear(); };
       return {
         connId: cid, channelId, mode, username: state.username, principal: principalKey(), queue,
-        write: (bytes) => enqueue(async () => {
-          if (queue.isDropped) return;
-          state.onItsWay += bytes.byteLength;
-          try { await send(sessionData({ channelId, data: bytes })); } finally { state.onItsWay -= bytes.byteLength; }
-        }),
+        write(bytes) {
+          const piece = { bytes };
+          held.add(piece);
+          return enqueue(async () => {
+            held.delete(piece);
+            const data = piece.bytes;
+            piece.bytes = null;
+            if (!data) return;
+            const n = data.byteLength;
+            state.onItsWay += n;
+            try { await send(sessionData({ channelId, data })); } finally { state.onItsWay -= n; }
+          });
+        },
         notify: (msg) => enqueue(() => send(presenceMsg(msg))),
         exit: (code) => enqueue(async () => {
           channels.delete(channelId);
@@ -1316,12 +1327,12 @@ export function createConnectionFactory(cfg) {
       att.queue.add(0, () => att.notify(reply));
       const replay = s.ring.read(from);
       for (let off = 0; off < replay.byteLength; off += REPLAY_CHUNK_BYTES) {
-        const chunk = replay.subarray(off, off + REPLAY_CHUNK_BYTES);
+        const chunk = replay.slice(off, off + REPLAY_CHUNK_BYTES); // of its own: a part would keep the whole
         att.queue.add(chunk.byteLength, () => att.write(chunk));
       }
       if (s.state === 'exited') {
         att.queue.add(0, () => att.exit(s.exitCode ?? 0));
-        reg._keepRests(s, [att]);
+        reg._keepRests(s, [att], mode === 'control' ? att : undefined);
       } else {
         s.attach(att);
         reg._keepToTheTotal();

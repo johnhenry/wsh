@@ -22,6 +22,8 @@ import { MAX_ATTACHMENTS } from './server/constants.mjs';
 import { COUNT_AGAIN, InputGate, MAX_LAGGING, MAX_LAGGING_TOTAL, MAX_WAITING_BESIDE_OTHERS, MAX_WAITING_INPUT, OutputQueue, paceSetter, waitForRoom, waitingLimit, whyCutOff } from './server/flow.mjs';
 export { MAX_ATTACHMENTS };
 
+/** What may wait for the one who sets the pace when its session ends: its limit, one more piece, and what messages cost. */
+const MAX_LAST_OF_THE_FIRST = MAX_WAITING_BESIDE_OTHERS + 1024 * 1024;
 const NO_EXPIRY = new Uint8Array(8).fill(0xff);
 
 /**
@@ -274,9 +276,10 @@ export class HostedSession {
     this.exitCode = code;
     this.state = 'exited';
     const att = [...this.attachments];
+    const first = paceSetter(this.attachments, this.owner.principal);
     this.attachments.clear();
     for (const a of att) a.queue.add(0, () => a.exit(code));
-    this.registry._keepRests(this, att);
+    this.registry._keepRests(this, att, first);
     this.#markDetached();
   }
 
@@ -321,7 +324,7 @@ export class HostedSession {
 export class SessionRegistry {
   /** @type {Map<string, HostedSession>} */
   #sessions = new Map();
-  /** Who still reads the output of a session that is over. @type {Map<Attachment, HostedSession>} */
+  /** Who still reads the output of a session that is over; `first`: it set the pace. @type {Map<Attachment, { session: HostedSession, first: boolean }>} */
   #rests = new Map();
   /** Queued since the total was last looked at. */
   #sinceCounted = 0;
@@ -379,10 +382,10 @@ export class SessionRegistry {
     this.#sessions.delete(session.id);
   }
 
-  /** `session` is over: what waits for these clients stays in the total. */
-  _keepRests(session, attachments) {
+  /** `session` is over: what waits for these clients stays in the total. `first` was waited for until now. */
+  _keepRests(session, attachments, first) {
     for (const a of this.#rests.keys()) if (a.queue.waiting === 0) this.#rests.delete(a);
-    for (const a of attachments) if (a.queue.waiting > 0) this.#rests.set(a, session);
+    for (const a of attachments) if (a.queue.waiting > 0) this.#rests.set(a, { session, first: a === first });
     this._keepToTheTotal();
   }
 
@@ -395,14 +398,17 @@ export class SessionRegistry {
     if (this.#sinceCounted >= COUNT_AGAIN) this._keepToTheTotal();
   }
 
-  /** While too much waits for all on the host, cut off whoever is furthest behind. */
+  /**
+   * While too much waits for all on the host, cut off whoever is furthest behind. The last to go are those who set the pace of a session
+   * that is over: what they have not read yet is no more than they were allowed, unless the turn came to them while they were behind.
+   */
   _keepToTheTotal() {
     this.#sinceCounted = 0;
-    const all = [...this.#rests].map(([a, s]) => [a.queue.waiting, a, s]);
-    for (const s of this.#sessions.values()) for (const [n, a] of s.behind()) all.push([n, a, s]);
+    const all = [...this.#rests].map(([a, { session, first }]) => [a.queue.waiting, a, session, first && a.queue.waiting <= MAX_LAST_OF_THE_FIRST]);
+    for (const s of this.#sessions.values()) for (const [n, a] of s.behind()) all.push([n, a, s, false]);
     let total = all.reduce((sum, [n]) => sum + n, 0);
     if (total <= MAX_LAGGING_TOTAL) return;
-    all.sort((x, y) => x[0] - y[0]);
+    all.sort((x, y) => y[3] - x[3] || x[0] - y[0]);
     while (total > MAX_LAGGING_TOTAL) {
       const [n, a, s] = all.pop();
       total -= n;

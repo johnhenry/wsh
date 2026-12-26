@@ -57,6 +57,8 @@ export class OutputQueue {
   waiting = 0;
   /** Set for good by `clear()`: output that is on its way to the connection need not be sent either. */
   isDropped = false;
+  /** Called then. @type {(() => void) | null} */
+  onDropped = null;
   /** A message that says who is attached waits; it is made when its turn comes. */
   rosterWaits = false;
   /** Called whenever something was taken. @type {(() => void) | null} */
@@ -91,6 +93,7 @@ export class OutputQueue {
   /** Drop what the connection has not been given. */
   clear() {
     this.isDropped = true;
+    this.onDropped?.();
     for (let piece; (piece = this.#next.shift());) this.waiting -= piece.cost;
     this.onTaken?.();
   }
