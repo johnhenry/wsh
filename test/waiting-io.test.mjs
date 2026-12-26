@@ -10,7 +10,7 @@ import { WshClient, generateKeyPair, exportPublicKeySSH } from '../src/index.mjs
 import { createWshServer } from '../src/server/index.mjs';
 import { createConnectionFactory } from '../src/server/connection.mjs';
 import { SessionRegistry } from '../src/session-registry.mjs';
-import { close as closeMsg, open as openMsg, ping, sessionData, signal as signalMsg, MSG } from '../src/messages.gen.mjs';
+import { attach as attachMsg, close as closeMsg, open as openMsg, ping, sessionData, signal as signalMsg, MSG } from '../src/messages.gen.mjs';
 import { ptyInput, ptyOutput } from '../src/server/pty-io.mjs';
 import { INPUT_WINDOW, MAX_UNPAUSED_OUTPUT, MAX_LAGGING, MAX_LAGGING_TOTAL, MAX_WAITING_INPUT, MAX_WAITING_OUTPUT, OutputQueue, TOO_MUCH_INPUT, paceSetter } from '../src/server/flow.mjs';
 
@@ -183,15 +183,15 @@ describe('who sets the pace', () => {
     reg.closeAll();
   });
 
-  it('one that takes nothing for 5 s is passed over for a second one of the owner, until it has caught up', async (t) => {
+  it('one that takes nothing for 30 s is passed over for a second one of the owner, until it has caught up', async (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
     let now = 0; t.mock.method(performance, 'now', () => now);
     const { reg, create, attach } = setup(); const s = create();
     const asleep = attach(s, 'owner', 'control'); const here = attach(s, 'owner', 'control', true);
     const gate = push(s, 5); let at = 0;
     gate.then(() => { at = now; });
-    for (; now < 10_000; now += 200) { t.mock.timers.tick(200); for (let i = 0; i < 9; i++) await null; }
-    assert.ok(at >= 5000 && at < 6000, `${at} ms`);
+    for (; now < 40_000; now += 200) { t.mock.timers.tick(200); for (let i = 0; i < 9; i++) await null; }
+    assert.ok(at >= 30_000 && at < 31_000, `${at} ms`);
     assert.equal(paceSetter(s.attachments, 'owner'), here);
     assert.equal(push(s, 5), undefined);
     asleep.reads = true;
@@ -215,6 +215,106 @@ describe('who sets the pace', () => {
     assert.ok(MAX_LAGGING < MAX_LAGGING_TOTAL);
     reg.closeAll();
     assert.ok(waiting(...all) <= all.length * 2 * MAX_WAITING_OUTPUT);
+  });
+
+  it('sessions that end with a little waiting for each are limited too', () => {
+    const { reg, create, attach } = setup(); const all = [];
+    for (let n = 0; n < 90; n++) {
+      const s = create();
+      all.push(attach(s, 'guest', 'readonly'));
+      push(s, 3.5);
+      s.finish(0);
+      assert.ok(waiting(...all) <= MAX_LAGGING_TOTAL + all.length * 2 * MAX_WAITING_OUTPUT);
+    }
+    // What a connection was given before it was cut off is no longer the queue's to drop.
+    const kept = all.filter((a) => a.why === null);
+    assert.ok(kept.length < 75 && waiting(...kept) > 200 * MIB, `${kept.length}`);
+    reg.closeAll();
+  });
+
+  for (const ends of [true, false]) {
+    it(`one that was behind when the turn came to it counts${ends ? ', also when the session ends then' : ''}`, () => {
+      const { reg, create, attach } = setup(); const all = [];
+      for (let n = 0; n < 14; n++) {
+        const s = create(); const reads = attach(s, 'owner', 'control', true);
+        all.push(attach(s, 'owner', 'control'));
+        push(s, 30);
+        s.detach(reads);
+        if (ends) s.finish(0);
+      }
+      const kept = all.filter((a) => a.why === null);
+      // What sets the pace may have 4 MiB waiting that are not in the total.
+      assert.ok(waiting(...kept) <= MAX_LAGGING_TOTAL + (ends ? 1 : 4 * 14 + 30) * MIB, `${waiting(...kept) / MIB}`);
+      assert.ok(kept.length >= 8);
+      reg.closeAll();
+    });
+  }
+
+  it('an owner on a slow link stays beside a second client of its own', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    let now = 0; t.mock.method(performance, 'now', () => now);
+    const { reg, create, attach } = setup(); const s = create();
+    const slow = attach(s, 'owner', 'control'); attach(s, 'owner', 'control', true);
+    // 20 KB/s, seen in steps of 512 KiB; the program writes when it may.
+    let gate = null; let written = 0;
+    for (; now < 1200_000; now += 200) {
+      if (now % 26_000 === 0) for (let i = 0; i < 2 && slow.open.length; i++) { slow.open.shift()(); await null; await null; }
+      for (let i = 0; i < 4 && !gate; i++) { written++; gate = push(s, 0.25) ?? null; gate?.then(() => { gate = null; }); }
+      t.mock.timers.tick(200);
+      for (let i = 0; i < 6; i++) await null;
+    }
+    assert.equal(slow.why, null);
+    assert.ok(written > 80, `the program goes on at the pace of the slow one: ${written}`);
+    assert.equal(paceSetter(s.attachments, 'owner'), slow);
+    reg.closeAll();
+  });
+
+  it('one message says who is attached, however often that changes while it waits', async () => {
+    const { reg, create, attach } = setup(); const s = create();
+    const viewer = attach(s, 'guest', 'readonly'); const told = [];
+    viewer.notify = (m) => { told.push(m.attachments.length); };
+    push(s, 1);
+    for (let i = 0; i < 100; i++) s.detach(attach(s, 'guest', 'readonly', true));
+    attach(s, 'owner', 'control', true);
+    assert.deepEqual(told, []);
+    viewer.reads = true;
+    while (viewer.open.length) { viewer.open.shift()(); await null; await null; }
+    assert.deepEqual(told, [2]);
+    reg.closeAll();
+  });
+
+  it('what is sent on attaching is limited too, and dropped when the client leaves', async () => {
+    const sessions = new SessionRegistry(); const never = () => new Promise(() => {});
+    const quiet = () => { const s = sessions.create({ owner: { username: 't', principal: 'f', fingerprint: 'f' }, kind: 'exec' }); push(s, 1); return s; };
+    const atts = [];
+    for (let n = 0; n < 20; n++) {
+      const s = quiet();
+      for (let i = 0; i < 15; i++) {
+        const { conn } = await messages({ sessions, send: never });
+        conn.receiveMessage(attachMsg({ sessionId: s.id, mode: 'readonly' }));
+      }
+      await until('attached', () => s.attachments.size > 0);
+      await sleep(5);
+      atts.push(...s.attachments);
+      if (n % 5 === 4) assert.ok(waiting(...atts) <= MAX_LAGGING_TOTAL + 80 * MIB, `${waiting(...atts) / MIB}`);
+    }
+    const live = atts.filter((a) => !a.queue.isDropped);
+    assert.ok(live.length < atts.length && waiting(...live) <= MAX_LAGGING_TOTAL + MIB);
+    // Again and again over one connection that does not read.
+    const s = quiet(); let bytes = 0; const seen = [];
+    const { conn } = await messages({ sessions, send: (m) => { bytes += m.data?.byteLength ?? 0; seen.push(m); return m.data ? never() : undefined; } });
+    for (let n = 1; n <= 1500; n++) {
+      conn.receiveMessage(attachMsg({ sessionId: s.id, mode: 'readonly' }));
+      const answered = seen.length;
+      await until('answered', () => seen.length > answered || seen.at(-1)?.type === MSG.ERROR);
+      if (seen.at(-1).type === MSG.ERROR) break;
+      const own = seen.findLast((m) => m.type === MSG.PRESENCE);
+      conn.receiveMessage(closeMsg({ channelId: own.attachments[0].channel_id }));
+      await sleep(0);
+    }
+    assert.match(seen.at(-1).message, /too much output waits/);
+    assert.ok(bytes <= 9 * MIB, `${bytes}`);
+    sessions.closeAll();
   });
 
   it('nothing waits any more once a viewer, a session or the host is closed', async () => {

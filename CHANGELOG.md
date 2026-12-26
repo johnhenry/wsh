@@ -5,7 +5,7 @@
 ### Fixed
 
 - Node host: a command, and a `pty`, wait when their output is not read, as over `ssh`. The host kept all of it before. In a hosted session (`sessions`) only one
-  attachment is waited for: one that may type, the owner's first. Read-only clients and further ones never hold the output up. One that is more than 32 MiB behind is detached with an error that says so; it can attach again. 256 MiB may wait for all of them on a host. With only read-only clients attached, or nobody, the command runs on. A `pty` that has no `pause()` and `resume()` (`node-pty` has them) cannot wait: its client is ended once 32 MiB wait.
+  attachment is waited for: one that may type, the owner's first. Read-only clients and further ones never hold the output up. One that is more than 32 MiB behind is detached with an error that says so; it can attach again. 256 MiB of output may wait for all of them on a host; what is sent on attaching counts too. With only read-only clients attached, or nobody, the command runs on. A `pty` that has no `pause()` and `resume()` (`node-pty` has them) cannot wait: its client is ended once 32 MiB wait.
 - Node host: input that a command does not read waits, and the client is held up. A signal, a resize or a `Close` behind less than 3.5 MiB of it gets through. **What is not on a data stream of its own (a `pty`, or `dataStreams: false`)
   holds the other sessions on the same connection up too** once about 4 MiB wait: use a second connection for a command that may leave much input unread. A client that sends on without regard to its window is ended once 32 MiB wait (over a relay bridge: the session).
   A custom `exec` runner can take part: its `onInput` callback may return a promise. So may the `write()` of an injected `pty`.

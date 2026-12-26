@@ -45,7 +45,7 @@ import { HOST_KEY_PREFIX, HOST_KEY_SIG_PREFIX, findClientNonce, hostKeyProofMess
 import { checkKeyRequest } from '../key-options.mjs';
 import { resolveUsernamePattern, usernameAllowed } from './username.mjs';
 import { SHARES_FEATURE, createShareSession } from '../shares.mjs';
-import { allTaken, Fifo, InputGate, InputShare, INPUT_WINDOW, MAX_WAITING_INPUT, NOT_KEPT_UP, QUEUED_MESSAGE_COST, STREAM_WINDOW, TOO_MUCH_INPUT } from './flow.mjs';
+import { allTaken, Fifo, InputGate, InputShare, INPUT_WINDOW, MAX_ON_ITS_WAY, MAX_WAITING_INPUT, NOT_KEPT_UP, OutputQueue, QUEUED_MESSAGE_COST, STREAM_WINDOW, TOO_MUCH_INPUT } from './flow.mjs';
 import { ptyInput, ptyOutput } from './pty-io.mjs';
 
 export const STREAM_ANNOUNCE = 'stream-announce';
@@ -275,7 +275,7 @@ export function createConnectionFactory(cfg) {
     const log = (m) => cfg.log(`[conn ${cid}] ${m}`);
     const state = {
       sessionId: randomUUID(), nonce: null, username: authenticated?.username ?? null, authed: !!authenticated,
-      closed: false, nextChannel: 0, fingerprint: authenticated?.fingerprint ?? null,
+      closed: false, nextChannel: 0, onItsWay: 0, fingerprint: authenticated?.fingerprint ?? null,
       /** What `authorize()` granted, when it returned a capability set instead of `true` (#122). */
       grant: authenticated?.grant ?? null,
     };
@@ -1228,9 +1228,14 @@ export function createConnectionFactory(cfg) {
     function virtualAttachment(hosted, channelId, mode) {
       let out = Promise.resolve();
       const enqueue = (fn) => { out = out.then(fn).catch(() => {}); return out; };
+      const queue = new OutputQueue();
       return {
-        connId: cid, channelId, mode, username: state.username, principal: principalKey(),
-        write: (bytes) => enqueue(() => send(sessionData({ channelId, data: bytes }))),
+        connId: cid, channelId, mode, username: state.username, principal: principalKey(), queue,
+        write: (bytes) => enqueue(async () => {
+          if (queue.isDropped) return;
+          state.onItsWay += bytes.byteLength;
+          try { await send(sessionData({ channelId, data: bytes })); } finally { state.onItsWay -= bytes.byteLength; }
+        }),
         notify: (msg) => enqueue(() => send(presenceMsg(msg))),
         exit: (code) => enqueue(async () => {
           channels.delete(channelId);
@@ -1287,6 +1292,7 @@ export function createConnectionFactory(cfg) {
       const writerId = mode === 'control' ? m.writer_id : undefined;
       if (s.attachments.size - (s.replacesAttachment(att, writerId) ? 1 : 0) >= MAX_ATTACHMENTS) return fail(3, 'too many attachments to this session');
       if (channels.size >= MAX_CHANNELS) return fail(3, 'too many open channels');
+      if (state.onItsWay > MAX_ON_ITS_WAY) return fail(3, 'too much output waits for this connection');
 
       let from = s.ring.start;
       if (isResume) {
@@ -1306,11 +1312,20 @@ export function createConnectionFactory(cfg) {
       // Reply, replay, then (if the process is already over) its exit -- all before any live output,
       // which only reaches `att` once `s.attach(att)` registers it, after these are queued.
       const self = { session_id: s.id, mode, username: state.username, channel_id: channelId, seq: from, ...(inputSeq !== undefined ? { input_seq: inputSeq } : {}) };
-      att.notify({ attachments: [self, ...s.roster(previous)] });
+      const reply = { attachments: [self, ...s.roster(previous)] };
+      att.queue.add(0, () => att.notify(reply));
       const replay = s.ring.read(from);
-      for (let off = 0; off < replay.byteLength; off += REPLAY_CHUNK_BYTES) att.write(replay.subarray(off, off + REPLAY_CHUNK_BYTES));
-      if (s.state === 'exited') att.exit(s.exitCode ?? 0);
-      else s.attach(att);
+      for (let off = 0; off < replay.byteLength; off += REPLAY_CHUNK_BYTES) {
+        const chunk = replay.subarray(off, off + REPLAY_CHUNK_BYTES);
+        att.queue.add(chunk.byteLength, () => att.write(chunk));
+      }
+      if (s.state === 'exited') {
+        att.queue.add(0, () => att.exit(s.exitCode ?? 0));
+        reg._keepRests(s, [att]);
+      } else {
+        s.attach(att);
+        reg._keepToTheTotal();
+      }
       previous?.replaced?.(); // after `att` is attached, so the session is never unattended in between
       log(`${isResume ? 'resumed' : `attached (${mode})`} session ${s.id.slice(0, 8)} on channel ${channelId} from seq ${from}`);
     }

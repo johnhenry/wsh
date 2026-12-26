@@ -12,8 +12,15 @@ export const MAX_UNPAUSED_OUTPUT = 32 * 1024 * 1024;
 /** How far an attachment that nobody waits for may be behind before it is cut off, and how much may wait for all of those on a host. */
 export const MAX_LAGGING = 32 * 1024 * 1024;
 export const MAX_LAGGING_TOTAL = 256 * 1024 * 1024;
-/** One that is waited for and has taken nothing for this long is passed over, if its user has another one attached. */
-export const MAX_WITHOUT_A_SIGN_MS = 5000;
+/** The total is looked at once this much more was queued, not at every piece. */
+export const COUNT_AGAIN = 1024 * 1024;
+/** No more sessions can be attached to over a connection that has this much output on its way to a client that does not read it. */
+export const MAX_ON_ITS_WAY = 8 * 1024 * 1024;
+/**
+ * One that is waited for and has taken nothing for this long is passed over, if its user has another one attached. A slow client shows
+ * only now and then that it reads: it gives room in steps of half its window (512 KiB), which take 30 s at 17 KB/s.
+ */
+export const MAX_WITHOUT_A_SIGN_MS = 30_000;
 /** How often a wait for an attachment looks at who is attached. */
 const LOOK_AGAIN_MS = 200;
 /** `Error.code` for a client that was cut off because it was too far behind. */
@@ -48,6 +55,10 @@ const isThenable = (p) => typeof p?.then === 'function';
 /** The output on its way to one attachment. What the connection has not been given yet can still be dropped. */
 export class OutputQueue {
   waiting = 0;
+  /** Set for good by `clear()`: output that is on its way to the connection need not be sent either. */
+  isDropped = false;
+  /** A message that says who is attached waits; it is made when its turn comes. */
+  rosterWaits = false;
   /** Called whenever something was taken. @type {(() => void) | null} */
   onTaken = null;
   #next = new Fifo();
@@ -79,6 +90,7 @@ export class OutputQueue {
 
   /** Drop what the connection has not been given. */
   clear() {
+    this.isDropped = true;
     for (let piece; (piece = this.#next.shift());) this.waiting -= piece.cost;
     this.onTaken?.();
   }
