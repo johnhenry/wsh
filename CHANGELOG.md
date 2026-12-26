@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- The JavaScript client no longer loses the end of a command's output over WebTransport (#418). The host's `Close` can overtake the last data there, most often when several commands run at once, and the session ended on it. It now ends
+  when all output has arrived. If the host never ends the data stream, it ends 2 s after the last data. `onExit` can still come before the last output; `onClose` comes after it.
+
 ## 0.70.0 / Rust `rust-v0.35.0` (2026-12-25)
 
 ### Added

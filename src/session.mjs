@@ -31,6 +31,13 @@ const STATE_CLOSED  = 'closed';
  */
 const DATA_EOF_CLOSE_GRACE_MS = 300;
 
+/**
+ * The other order: `CLOSE` overtakes the last data (over WebTransport, when streams wait for each other or for a lost packet). What the
+ * host wrote before it is still on its way and ends with the FIN of the data stream, so the session waits for that. A host that sends no
+ * FIN is waited for this long after the last data.
+ */
+const CLOSE_DATA_IDLE_MS = 2000;
+
 /** Input sent again after a resume goes in messages of at most this many bytes. */
 const INPUT_RESEND_CHUNK_BYTES = 16 * 1024;
 
@@ -150,6 +157,12 @@ export class WshSession {
    * @type {ReadableStream<Uint8Array>|null}
    */
   #stdoutReadable = null;
+
+  /** Whether the data stream is being read, and whether the host's CLOSE came while it was. */
+  #pumping = false;
+  #closeReceived = false;
+  /** @type {ReadableStreamDefaultReader<Uint8Array>|null} */
+  #stdoutReader = null;
 
   /** @type {AbortController} Cancels the background data pump. */
   #abort = new AbortController();
@@ -770,6 +783,13 @@ export class WshSession {
   async close() {
     if (this.#state === STATE_CLOSED) return;
 
+    // The host has closed it already, and only the rest of its data was awaited: there is nobody to tell and nothing to wait for.
+    if (this.#closeReceived) {
+      this.#clearCloseGraceTimer();
+      this.#closeNow();
+      return;
+    }
+
     // Optimistically mark closed so no further writes are accepted.
     this.#state = STATE_CLOSED;
     this.#abort.abort();
@@ -821,7 +841,7 @@ export class WshSession {
    * @param {object} msg - Decoded CBOR control message
    * @internal
    */
-  _handleControlMessage(msg) {
+  _handleControlMessage(msg, { connectionLost = false } = {}) {
     switch (msg.type) {
       case MSG.SESSION_DATA: {
         if (this.stderrChannelId !== undefined && msg.channel_id === this.stderrChannelId) {
@@ -907,9 +927,11 @@ export class WshSession {
         // Server-initiated close. This is the authoritative close signal
         // for stream-mode sessions (wsh #24) -- it always short-circuits
         // any pending data-EOF grace timer, regardless of which arrived
-        // first.
+        // first. Data that it overtook is delivered before the session
+        // closes (wsh #418), unless the connection itself is gone.
         this.#clearCloseGraceTimer();
-        this.#closeNow();
+        if (this.#pumping && !connectionLost) this.#closeAfterData();
+        else this.#closeNow();
         break;
       }
 
@@ -1028,17 +1050,20 @@ export class WshSession {
     if (!this.#stdoutReadable) return;
 
     const reader = this.#stdoutReadable.getReader();
+    this.#stdoutReader = reader;
+    this.#pumping = true;
     try {
       while (true) {
         if (this.#abort.signal.aborted) break;
 
         const { done, value } = await reader.read();
+        if (this.#closeReceived) this.#closeAfterData(); // more came: wait on
         if (done) {
           // Clean EOF: catch a torn (truncated) chunk left in the E2E
           // accumulator, if any -- per the design, no partial-chunk
           // plaintext is ever released, so this is purely a diagnostic
           // (the stream is ending either way).
-          if (this.#e2eKey !== null && this.#streamAccumulator) {
+          if (this.#e2eKey !== null && this.#streamAccumulator && !this.#abort.signal.aborted) {
             try {
               this.#streamAccumulator.finish();
             } catch (err) {
@@ -1103,7 +1128,16 @@ export class WshSession {
         console.error('[wsh:session] data stream read error:', err);
       }
     } finally {
+      this.#pumping = false;
+      this.#stdoutReader = null;
       reader.releaseLock();
+    }
+
+    // The host's CLOSE was here first: nothing is missing now.
+    if (this.#closeReceived) {
+      this.#clearCloseGraceTimer();
+      this.#closeNow();
+      return;
     }
 
     // The data stream ended, but its FIN carries no ordering guarantee
@@ -1157,9 +1191,23 @@ export class WshSession {
     this.#state = STATE_CLOSED;
     this.#abort.abort();
     this.#virtualBackend?.close();
+    // After CLOSE nothing else ends a read that waits for data which does not come.
+    if (this.#closeReceived && this.#pumping) this.#stdoutReader?.cancel().catch(() => {});
     this.#releaseStreams();
     this.#resolvePendingFileChunk(null);
     this.#emitClose();
+  }
+
+  /** The host said CLOSE and the data stream has not ended: close when it does, or when nothing more comes. */
+  #closeAfterData() {
+    if (this.#state === STATE_CLOSED) return;
+    this.#closeReceived = true;
+    this.#clearCloseGraceTimer();
+    this.#closeGraceTimer = setTimeout(() => {
+      this.#closeGraceTimer = null;
+      this.#closeNow();
+    }, CLOSE_DATA_IDLE_MS);
+    this.#closeGraceTimer?.unref?.();
   }
 
   #clearCloseGraceTimer() {
