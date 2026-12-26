@@ -843,9 +843,7 @@ mod tests {
     }
 
     /// Drain what is queued: (own Presence entry, replayed bytes, other messages).
-    fn drain(
-        rx: &mut AttachmentOutput,
-    ) -> (Option<AttachmentInfo>, Vec<u8>, Vec<MsgType>) {
+    fn drain(rx: &mut AttachmentOutput) -> (Option<AttachmentInfo>, Vec<u8>, Vec<MsgType>) {
         let (mut own, mut data, mut rest) = (None, Vec::new(), Vec::new());
         while let Some(env) = rx.try_recv() {
             match env.payload {

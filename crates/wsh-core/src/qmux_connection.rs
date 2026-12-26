@@ -83,6 +83,8 @@ struct StreamState {
     recv_window: u64,
     /// The window value last announced via MAX_STREAM_DATA.
     recv_window_granted: u64,
+    /// What the caller has taken (only with `grant_consumed`).
+    recv_consumed: u64,
     reliable_size: Option<u64>,
     reset_error_code: Option<ErrorCode>,
 }
@@ -98,6 +100,7 @@ impl StreamState {
             recv_buffered_up_to: 0,
             recv_window,
             recv_window_granted: recv_window,
+            recv_consumed: 0,
             reliable_size: None,
             reset_error_code: None,
         }
@@ -200,6 +203,7 @@ struct Inner {
     peer_streams_granted: u64,
 
     initial_max_stream_data: u64,
+    grant_consumed: bool,
 }
 
 pub struct QMuxConnectionConfig {
@@ -207,6 +211,10 @@ pub struct QMuxConnectionConfig {
     pub initial_max_data: u64,
     pub initial_max_stream_data: u64,
     pub initial_max_streams_bidi: u64,
+    /// Whether the caller says what it has taken, with [`QMuxConnection::consumed`]. The peer then gets room on a stream
+    /// only for that, may not send past it, and gets no more streams for those that ended: what waits in the events
+    /// channel is bounded, however slowly it is read. Without it the peer gets new room as soon as its data arrives.
+    pub grant_consumed: bool,
 }
 
 impl Default for QMuxConnectionConfig {
@@ -216,6 +224,7 @@ impl Default for QMuxConnectionConfig {
             initial_max_data: DEFAULT_INITIAL_MAX_DATA,
             initial_max_stream_data: DEFAULT_INITIAL_MAX_STREAM_DATA,
             initial_max_streams_bidi: DEFAULT_INITIAL_MAX_STREAMS_BIDI,
+            grant_consumed: false,
         }
     }
 }
@@ -257,6 +266,7 @@ impl QMuxConnection {
             peer_streams_opened: 0,
             peer_streams_granted: config.initial_max_streams_bidi,
             initial_max_stream_data: config.initial_max_stream_data,
+            grant_consumed: config.grant_consumed,
         };
         Self {
             inner: Mutex::new(inner),
@@ -664,6 +674,33 @@ impl QMuxConnection {
         }
     }
 
+    /// `bytes` of what arrived on a stream have been taken (see [`QMuxConnectionConfig::grant_consumed`]).
+    pub fn consumed(&self, stream_id: u64, bytes: usize) {
+        let new_limit = {
+            let mut inner = self.inner.lock().unwrap();
+            if !inner.grant_consumed || inner.closed {
+                return;
+            }
+            let Some(stream) = inner.streams.get_mut(&stream_id) else {
+                return;
+            };
+            stream.recv_consumed += bytes as u64;
+            let remaining = stream
+                .recv_window_granted
+                .saturating_sub(stream.recv_consumed);
+            if remaining.saturating_mul(2) > stream.recv_window {
+                return;
+            }
+            stream.recv_window_granted = stream.recv_consumed + stream.recv_window;
+            stream.recv_window_granted
+        };
+        if let Ok(record) =
+            encode_max_stream_data(stream_id, new_limit).and_then(|f| encode_record(&f))
+        {
+            (self.send)(&record);
+        }
+    }
+
     fn handle_record(&self, record: &[u8]) {
         let frames = match decode_frames(record) {
             Ok(f) => f,
@@ -788,7 +825,10 @@ impl QMuxConnection {
                 });
             }
             Frame::Datagram { data } => {
-                let _ = self.events.send(QMuxEvent::Datagram { data });
+                // Outside flow control, and nobody can say that it was taken.
+                if !self.inner.lock().unwrap().grant_consumed {
+                    let _ = self.events.send(QMuxEvent::Datagram { data });
+                }
             }
             Frame::Padding => {}
         }
@@ -852,6 +892,7 @@ impl QMuxConnection {
 
         let outcome = {
             let mut inner = self.inner.lock().unwrap();
+            let grant_consumed = inner.grant_consumed;
             let lookup = self.get_or_create_peer_stream(&mut inner, stream_id)?;
             if matches!(lookup, PeerStreamLookup::NotOurs) {
                 Outcome::Skip
@@ -870,6 +911,21 @@ impl QMuxConnection {
                             stream.recv_buffered_up_to
                         ),
                     ));
+                }
+
+                if grant_consumed {
+                    if matches!(stream.recv_state, RecvState::DataRecvd) {
+                        return Err(QMuxError::new(
+                            ErrorCode::StreamStateError,
+                            format!("stream {stream_id}: STREAM frame after its end"),
+                        ));
+                    }
+                    if stream.recv_buffered_up_to + data.len() as u64 > stream.recv_window_granted {
+                        return Err(QMuxError::new(
+                            ErrorCode::FlowControlError,
+                            format!("stream {stream_id}: more data than the window allows"),
+                        ));
+                    }
                 }
 
                 if matches!(stream.recv_state, RecvState::ResetRecvd) {
@@ -898,7 +954,9 @@ impl QMuxConnection {
                         // lifetime) has been consumed.
                         let remaining =
                             stream.recv_window_granted as i64 - stream.recv_buffered_up_to as i64;
-                        if remaining.saturating_mul(2) <= stream.recv_window as i64 {
+                        if !grant_consumed
+                            && remaining.saturating_mul(2) <= stream.recv_window as i64
+                        {
                             let new_limit = stream.recv_buffered_up_to + stream.recv_window;
                             stream.recv_window_granted = new_limit;
                             window_update = Some(new_limit);
@@ -1045,7 +1103,7 @@ impl QMuxConnection {
             }
             inner.streams.remove(&stream_id);
 
-            if is_client_initiated(stream_id) != inner.is_client {
+            if is_client_initiated(stream_id) != inner.is_client && !inner.grant_consumed {
                 let headroom = inner.peer_streams_granted as i64 - inner.peer_streams_opened as i64;
                 if headroom.saturating_mul(2) <= inner.max_streams_bidi as i64 {
                     let new_granted = inner.peer_streams_opened + inner.max_streams_bidi;
