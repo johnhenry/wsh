@@ -48,7 +48,7 @@ function adaptStream({ readable, writable }, onGone) {
           for (;;) {
             const { done, value } = await reader.read();
             if (done) { stream.onEnd?.(); return; }
-            stream.onData?.(value);
+            await stream.onData?.(value); // a promise: the consumer has not taken it yet, and nothing more is read meanwhile
           }
         } catch {
           stream.onReset?.();
@@ -181,10 +181,11 @@ export async function startWebTransport({ options, host, attach, log }) {
                 if (fin) break;
                 if (!conn.admit(value.byteLength)) break;
                 // a frame that does not decode is logged and dropped; the good ones around it are handled. An oversized claimed length ends the stream.
-                const { messages: msgs, errors, fatal } = decoder.feedAll(value);
-                for (const m of msgs) conn.receiveMessage(m);
+                const { messages: msgs, sizes, errors, fatal } = decoder.feedAll(value);
+                msgs.forEach((m, i) => conn.receiveMessage(m, sizes[i]));
                 for (const e of errors) log(`webtransport frame decode error: ${e.message}`);
                 if (fatal) { log(`webtransport frame decode error: ${fatal.message}`); break; }
+                await conn.room(); // too much waits to be handled, or for a program: nothing more is read meanwhile
               }
             } catch { /* session went away */ }
             end();

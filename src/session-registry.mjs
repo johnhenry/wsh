@@ -19,6 +19,7 @@ export const DEFAULT_MAX_DETACHED = 16;
 export const MAX_WRITERS = 64;
 const MAX_WRITER_ID = 64;
 import { MAX_ATTACHMENTS } from './server/constants.mjs';
+import { MAX_WAITING_INPUT, OutputQueue, waitForRoom, waitingLimit } from './server/flow.mjs';
 export { MAX_ATTACHMENTS };
 
 const NO_EXPIRY = new Uint8Array(8).fill(0xff);
@@ -83,7 +84,9 @@ export class ByteRing {
  * @property {'control' | 'readonly'} mode
  * @property {string} username
  * @property {string} principal - who this connection authenticated as (see `principalKey`)
- * @property {(bytes: Uint8Array) => unknown} write - live output
+ * @property {(bytes: Uint8Array) => unknown} write - live output; a promise it returns settles when the client has room for more
+ * @property {OutputQueue} [queue] - what waits for it (set by `attach()` if it is not there)
+ * @property {() => unknown} [tooSlow] - it has not kept up: leave, and tell the client (Close) after what is queued
  * @property {(msg: object) => unknown} notify - an ordered control message (e.g. Presence)
  * @property {(code: number) => unknown} exit - the session ended
  * @property {() => unknown} [replaced] - its writer came back on another connection: leave, and tell the client (Close)
@@ -110,6 +113,10 @@ export class HostedSession {
   detachedAt = 0;
   name;
   #timer = null;
+  /** Pending while the output waits for an attachment. @type {Promise<void> | null} */
+  #gate = null;
+  /** Input that the process has not taken yet, whoever sent it. */
+  #inputWaiting = 0;
   /** `principal, writer id` -> Writer, the longest unused first. @type {Map<string, Writer>} */
   #writers = new Map();
 
@@ -125,19 +132,48 @@ export class HostedSession {
     this.handlers = {};
   }
 
-  /** Output from the process: retained in the ring, delivered to every attachment. */
+  /**
+   * Output from the process: retained in the ring, delivered to every attachment.
+   * @returns {Promise<void> | undefined} while an attachment is behind: settles when the process may go on
+   */
   push(bytes) {
     this.lastActivity = Date.now();
     this.ring.push(bytes);
-    for (const a of this.attachments) a.write(bytes);
+    const limit = waitingLimit(this.attachments);
+    let behind = false;
+    for (const a of this.attachments) { a.queue.add(bytes.byteLength, a.write(bytes)); behind ||= a.queue.isBehind(limit); }
+    if (behind) this.#gate ??= waitForRoom(this.attachments, (a) => this.#endSlow(a)).finally(() => { this.#gate = null; });
+    return this.#gate ?? undefined;
+  }
+
+  #endSlow(a) {
+    this.registry.log(`session ${this.id}: ending the attachment of connection ${a.connId}, which has not kept up`);
+    try { a.tooSlow?.(); } catch { /* its connection is gone */ }
+    this.detach(a);
+  }
+
+  /** End every attachment that is behind: the process cannot be made to wait. */
+  endBehind() {
+    const limit = waitingLimit(this.attachments);
+    for (const a of [...this.attachments]) if (a.queue.isBehind(limit)) this.#endSlow(a);
   }
 
   /**
    * Input from an attachment, on its way to the process. Every byte is counted for the attachment's writer, whether or not the
    * process still takes it: the count is a position in what the client sent.
+   * @returns {Promise<unknown> | undefined | false} settles when the process has taken it; false when too much waits (it is then neither
+   *   counted nor passed on, and the caller ends the connection)
    */
   input(att, bytes) {
-    if (this.countInput(att, bytes?.byteLength)) this.handlers.input?.(bytes);
+    const n = bytes?.byteLength ?? 0;
+    if (!att.fenced && this.#inputWaiting > 0 && this.#inputWaiting + n > MAX_WAITING_INPUT) return false;
+    if (!this.countInput(att, n)) return undefined;
+    const taken = this.handlers.input?.(bytes);
+    if (typeof taken?.then !== 'function') return undefined;
+    this.#inputWaiting += n;
+    const done = () => { this.#inputWaiting -= n; };
+    taken.then(done, done);
+    return taken;
   }
 
   /** Count input that is consumed but not passed on (a primer). False if the attachment's writer has moved on. */
@@ -180,6 +216,7 @@ export class HostedSession {
   }
 
   attach(att) {
+    att.queue ??= new OutputQueue();
     this.attachments.add(att);
     this.state = 'attached';
     this.#clearTimer();

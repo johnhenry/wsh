@@ -40,6 +40,26 @@ function tlsChannelBinding(socket) {
   } catch { return null; }
 }
 
+/** Bytes a socket may hold before the host waits for it: a peer can grant room without end and still read nothing. */
+const MAX_SOCKET_BYTES = 1024 * 1024;
+
+/** When TCP begins to ask whether an idle client is still there: the usual setting of a system, as for `sshd`. */
+const KEEPALIVE_MS = 2 * 60 * 60 * 1000;
+
+/** Pending while more than `MAX_SOCKET_BYTES` wait in the socket; undefined when they do not. */
+function drainedSocket(ws, socket) {
+  let pending = null;
+  return () => {
+    if (ws.readyState !== 1 || ws.bufferedAmount <= MAX_SOCKET_BYTES) return undefined;
+    pending ??= new Promise((resolve) => {
+      const done = () => { socket.off('drain', done); ws.off('close', done); pending = null; resolve(); };
+      socket.on('drain', done);
+      ws.on('close', done);
+    });
+    return pending;
+  };
+}
+
 /**
  * @param {object} [options]
  * @param {string} [options.host='127.0.0.1']
@@ -223,7 +243,8 @@ export function createWshServer({
         const conn = attach({
           send: (b) => { if (ws.readyState === 1) ws.send(b); },
           remote: { address: req?.socket?.remoteAddress, headers: req?.headers ?? {} },
-          closeTransport: () => ws.close(1000),
+          closeTransport: (reason) => (reason ? ws.close(1008, reason) : ws.close(1000)),
+          drained: drainedSocket(ws, req.socket),
           channelBinding: tlsChannelBinding(req?.socket),
         });
         ws.on('message', (d) => {
@@ -233,6 +254,7 @@ export function createWshServer({
         ws.on('close', () => conn.close());
         // `ws` keeps a message until all of it is here (up to 100 MiB): before the login, count what comes in as it comes in.
         const sock = req.socket;
+        sock.setKeepAlive(true, KEEPALIVE_MS); // a client that is gone without a word does not stay for good
         let early = 0;
         const count = (d) => {
           if (conn.loggedIn) { sock.off('data', count); return; }

@@ -61,7 +61,7 @@ handler gets that first part only, nothing that came later (it would look like a
 terminal (`kind: 'pty'`) goes on after the gap with what comes once the handler is set, so that it stays usable. The reason is
 `'output-incomplete'` also when `onData` is never set, unless the session is read with `read()`. For a missing `onStderr` it is only said once the handler is set.
 
-On the Rust `wsh-server` a command waits when its output is not read, as over `ssh`: a client that is attached and does not read holds it up. When
+On both hosts (the Rust `wsh-server` and `createWshServer`) a command waits when its output is not read, as over `ssh`: a client that is attached and does not read holds it up. When
 several clients are attached and one of them has not kept up, that one is detached (its session closes without an exit status) and the others go
 on. It may be 4 MiB behind without anybody waiting. Past that, the time in which the others have read everything and wait for it is added up, goes
 down again while they do not, and may not pass 5 s. So a client on a slow link can fall behind for a while, but one that is always less than half as
@@ -72,11 +72,13 @@ minutes on Linux when data was on its way, and about 2 hours when none was (keep
 the command go on at once.
 
 Input works the same way in the other direction. What a command has not read waits on the server, and the client is held up once about 4 MiB
-wait. A signal, a resize or a `Close` that comes after less than 3.5 MiB gets through. `^C` in a terminal drops the input that waits, as terminals do.
+wait (1 MiB on the data stream of an `exec` session on the Node host). A signal, a resize or a `Close` that comes after less than 3.5 MiB gets
+through. On the Rust `wsh-server`, `^C` in a terminal drops the input that waits, as terminals do; on the Node host it waits its turn behind it.
 
 **A client that is held up is held up as a whole:** the input, signals and new sessions of its other sessions on the same connection wait too, until the
-command reads or ends, or the connection is closed. Use a second connection for a command that may leave much input unread. After `pongTimeoutMs` in
-that state the JavaScript client's `onError` says that nothing could be sent; the connection stays open.
+command reads or ends, or the connection is closed. Use a second connection for a command that may leave much input unread. (An `exec` session of the
+JavaScript client on the Node host has a data stream of its own and holds up nobody else.) After `pongTimeoutMs` in that state the JavaScript client's
+`onError` says that nothing could be sent; the connection stays open.
 
 ### Why the connection closed
 

@@ -4,6 +4,12 @@
 
 ### Fixed
 
+- Node host: a command, and a `pty`, wait when their output is not read, as over `ssh`. The host kept all of it before. In a hosted session (`sessions`) an attachment that has not kept up
+  (more than 4 MiB wait for it, and the others have waited for that for more than 5 s all told) is detached; it can attach again. One that is attached alone is waited for however long it takes. A `pty` that has no `pause()` and `resume()` (`node-pty` has them) cannot wait: its client is ended once 32 MiB wait.
+- Node host: input that a command does not read waits, and the client is held up. A signal, a resize or a `Close` behind less than 3.5 MiB of it gets through. **What is not on a data stream of its own (a `pty`, or `dataStreams: false`)
+  holds the other sessions on the same connection up too** once about 4 MiB wait: use a second connection for a command that may leave much input unread. A client that sends on without regard to its window is ended once 32 MiB wait (over a relay bridge: the session).
+  A custom `exec` runner can take part: its `onInput` callback may return a promise. So may the `write()` of an injected `pty`.
+- Node host: what is sent waits for the socket too, not only for the window that the client grants, and TCP keepalive is on (2 hours, as usual).
 - Rust: `wsh host command | head` ends when nobody reads its output any more, as `ssh` does (#412). It hangs up on the command and returns its exit status, or 255 when it reports none within 2 s.
   When stdout cannot be written for another reason, such as a full disk, it ends in the same way with a message. When only stderr cannot be written, stdout is still copied to its end. After a full disk on either
   of them, a status of 0 becomes 255. (A stdout that is closed from the start, `>&-`, is not an error, as with `ssh`.)

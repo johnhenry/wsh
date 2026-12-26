@@ -137,8 +137,10 @@ export interface WshConnectionPipe {
   /** Send these bytes to the peer. */
   send(bytes: Uint8Array): void;
   remote?: { address?: string; headers?: Record<string, unknown> };
-  /** End the underlying transport (the host ends the connection: a refused login, say). */
-  closeTransport?(): void;
+  /** End the underlying transport (the host ends the connection: a refused login, say). `reason`: what the peer may be told. */
+  closeTransport?(reason?: string): void;
+  /** A promise while too much waits in the transport to be sent, else undefined. Without it the host relies on the peer's window alone. */
+  drained?(): Promise<unknown> | undefined;
   /**
    * Serve the connection without client-opened QMux streams: exec output rides `SessionData` (`data_mode: 'virtual'`) and
    * `stream-announce` is not offered, and rpc is stated as `rpc-virtual` (#191). Default `true`. Needed for a peer that cannot open streams (#132).
