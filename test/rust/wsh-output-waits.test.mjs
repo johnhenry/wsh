@@ -83,4 +83,17 @@ describe('a command on wsh-server whose output is read slowly', { timeout: 150_0
     assert.equal(bytes, 30_000_003);
     assert.equal(tail.toString(), 'end');
   });
+
+  it('what is still in the pipe when the command ends arrives, however late it is read', async () => {
+    // One byte of `marks` for each 4 KiB written. The command is ended while its output stands still, and nobody reads for 6 s more.
+    const marks = path.join(home, 'marks');
+    const command = `trap 'exit 9' TERM; (sleep 4; kill -TERM $$) & while :; do printf '%04096d' 1; printf x >> ${marks}; done`;
+    const proc = spawn(WSH_BIN, [...base, command], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+    const ended = new Promise((r) => proc.once('exit', (code) => r(code)));
+    await sleep(10_000);
+    let bytes = 0;
+    for await (const d of proc.stdout) bytes += d.length;
+    assert.equal(await ended, 9);
+    assert.equal(bytes, statSync(marks).size * 4096);
+  });
 });

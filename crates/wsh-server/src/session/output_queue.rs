@@ -1,8 +1,10 @@
 //! What waits for one attachment of a session: in order, and with a count of its bytes, so that whoever produces output can wait for
 //! those who read it.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
 use wsh_core::messages::{Envelope, Payload};
 
 /// An attachment with more than this waiting is behind: the session's output waits for it (`SessionManager::push_output`).
@@ -19,11 +21,20 @@ fn cost(envelope: &Envelope) -> usize {
         }
 }
 
+/// How long an attachment has held up others that had room. It goes down again in the time in which it does not.
+#[derive(Debug)]
+struct HeldUp {
+    total: Duration,
+    /// Up to when `total` counts.
+    until: Instant,
+}
+
 /// The writing end, held by the session.
 #[derive(Debug, Clone)]
 pub struct AttachmentQueue {
     tx: mpsc::UnboundedSender<Envelope>,
     waiting: Arc<watch::Sender<usize>>,
+    held_up: Arc<Mutex<HeldUp>>,
 }
 
 /// The reading end, held by the attachment's connection.
@@ -44,6 +55,10 @@ impl AttachmentQueue {
         let queue = Self {
             tx,
             waiting: waiting.clone(),
+            held_up: Arc::new(Mutex::new(HeldUp {
+                total: Duration::ZERO,
+                until: Instant::now(),
+            })),
         };
         (queue, AttachmentOutput { rx, waiting })
     }
@@ -58,12 +73,54 @@ impl AttachmentQueue {
         !self.tx.is_closed() && *self.waiting.borrow() > MAX_WAITING_BYTES
     }
 
-    /// Resolves once half of [`MAX_WAITING_BYTES`] is free, or both ends are gone.
+    /// Whether nobody reads it any more.
+    pub fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+
+    /// Whether its reader has taken everything and could take more.
+    pub fn is_idle(&self) -> bool {
+        !self.tx.is_closed() && *self.waiting.borrow() == 0
+    }
+
+    /// Whether half of [`MAX_WAITING_BYTES`] is free, or nobody reads any more.
+    pub fn has_room(&self) -> bool {
+        self.tx.is_closed() || *self.waiting.borrow() <= MAX_WAITING_BYTES / 2
+    }
+
+    /// Resolves once it [`has_room`](Self::has_room).
     pub fn room(&self) -> impl std::future::Future<Output = ()> {
+        self.down_to(MAX_WAITING_BYTES / 2)
+    }
+
+    /// Resolves once it [`is_idle`](Self::is_idle), or nobody reads any more.
+    pub fn idle(&self) -> impl std::future::Future<Output = ()> {
+        self.down_to(0)
+    }
+
+    fn down_to(&self, bytes: usize) -> impl std::future::Future<Output = ()> {
         let mut level = self.waiting.subscribe();
+        let tx = self.tx.clone();
         async move {
-            let _ = level.wait_for(|n| *n <= MAX_WAITING_BYTES / 2).await;
+            tokio::select! {
+                _ = level.wait_for(|n| *n <= bytes) => {}
+                () = tx.closed() => {}
+            }
         }
+    }
+
+    pub fn is_same(&self, other: &Self) -> bool {
+        self.tx.same_channel(&other.tx)
+    }
+
+    /// How long it has held others up. With `since`, the time from then to now is added.
+    pub fn held_up(&self, since: Option<Instant>) -> Duration {
+        let now = Instant::now();
+        let mut held = self.held_up.lock().unwrap_or_else(PoisonError::into_inner);
+        let from = since.unwrap_or(now).max(held.until);
+        held.total = held.total.saturating_sub(from - held.until) + (now - from);
+        held.until = now;
+        held.total
     }
 }
 

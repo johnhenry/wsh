@@ -3,12 +3,14 @@
 //! Tracks all active sessions, handles creation, attachment, detachment,
 //! and garbage collection of expired/idle sessions.
 
+use super::input::Input;
 use super::output_queue::AttachmentQueue;
-use super::pipes::{PipeHandle, SessionIo};
+use super::pipes::{PipeHandle, SessionIo, TOO_MUCH_INPUT};
 use super::pty::PtyHandle;
 use super::recording::{RecordingEvent, SessionRecorder};
 use super::ring_buffer::RingBuffer;
 use crate::auth::permissions::KeyPermissions;
+use futures_util::future::select_all;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -24,8 +26,11 @@ const DEFAULT_RING_BUFFER_SIZE: usize = 256 * 1024;
 /// Replay is sent in chunks of at most this many bytes.
 const REPLAY_CHUNK_BYTES: usize = 16 * 1024;
 
-/// How long output waits for an attachment that is behind while another one reads. After it that attachment is ended.
-const SLOW_ATTACHMENT_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long, all told, one attachment may hold up others that have read everything. Past it that attachment is ended.
+const MAX_HOLDING_UP: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How often a wait for an attachment looks at who else is attached.
+const LOOK_AGAIN: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// Writers whose input count a session remembers; beyond it the longest
 /// unused one without an attachment is forgotten (its resume then says so).
@@ -383,13 +388,16 @@ impl SessionManager {
     /// The check, the count and the write happen under one lock: a Resume
     /// (which takes it exclusively) sees either all of them or none, so no
     /// input can slip in after it has read the count. A failed write is
-    /// counted too: the count is a position in what the client sent.
+    /// counted too: the count is a position in what the client sent. (Not one
+    /// that was refused because too much waits: the caller ends the connection
+    /// then, and the client may send that input again.) Nothing here waits for
+    /// the process: its input is queued.
     pub async fn write_input(
         &self,
         session_id: &str,
         conn_id: Option<u64>,
         channel_id: u32,
-        data: &[u8],
+        input: Input,
     ) -> WshResult<bool> {
         let sessions = self.sessions.read().await;
         let Some(session) = sessions.get(session_id) else {
@@ -402,11 +410,13 @@ impl SessionManager {
         else {
             return Ok(false);
         };
-        if let Some(count) = &att.input_count {
-            count.fetch_add(data.len() as u64, Ordering::Relaxed);
+        let len = input.data.len() as u64;
+        let written = session.io.write_input(input);
+        let refused = matches!(&written, Err(WshError::Other(why)) if why == TOO_MUCH_INPUT);
+        if let Some(count) = att.input_count.as_ref().filter(|_| !refused) {
+            count.fetch_add(len, Ordering::Relaxed);
         }
-        session.io.write_input(data)?;
-        Ok(true)
+        written.map(|()| true)
     }
 
     /// Remove one channel's attachment (the client closed it). The session
@@ -488,58 +498,81 @@ impl SessionManager {
         self.wait_for_room(session_id).await
     }
 
-    /// Wait until no attachment is behind. One that stays behind while
-    /// another has room is ended after [`SLOW_ATTACHMENT_GRACE`]: it hears
-    /// `Close` after all that is queued for it, and the others go on. With
-    /// nobody attached there is nothing to wait for. Returns `false` once the
-    /// session no longer exists.
+    /// Wait until no attachment is behind. The time in which one is waited
+    /// for while another has nothing left to read is added up, and goes down
+    /// again in all other time; past [`MAX_HOLDING_UP`] that attachment has
+    /// not kept up and is ended: it hears `Close` after all that is queued
+    /// for it, and the others go on. One that is alone, or as slow as all
+    /// others, is waited for however long it takes. With nobody attached there
+    /// is nothing to wait for. Returns `false` once the session no longer
+    /// exists.
     async fn wait_for_room(&self, session_id: &str) -> bool {
+        let mut waited: Vec<AttachmentQueue> = {
+            let sessions = self.sessions.read().await;
+            let Some(session) = sessions.get(session_id) else {
+                return false;
+            };
+            let queues = session.attachments.iter().map(|a| &a.tx);
+            queues.filter(|q| q.is_behind()).cloned().collect()
+        };
         loop {
-            let behind: Vec<_> = {
+            let others: Vec<AttachmentQueue> = {
                 let sessions = self.sessions.read().await;
                 let Some(session) = sessions.get(session_id) else {
                     return false;
                 };
-                session
-                    .attachments
-                    .iter()
-                    .filter(|a| a.tx.is_behind())
-                    .map(|a| a.tx.room())
-                    .collect()
+                let queues = || session.attachments.iter().map(|a| &a.tx);
+                waited.retain(|w| !w.has_room() && queues().any(|q| q.is_same(w)));
+                let others = queues().filter(|q| !q.is_closed());
+                let others = others.filter(|q| !waited.iter().any(|w| q.is_same(w)));
+                others.cloned().collect()
             };
-            if behind.is_empty() {
+            if waited.is_empty() {
                 return true;
             }
-            let all = futures_util::future::join_all(behind);
-            if tokio::time::timeout(SLOW_ATTACHMENT_GRACE, all)
-                .await
-                .is_ok()
-            {
-                continue;
-            }
-            let mut sessions = self.sessions.write().await;
-            let Some(session) = sessions.get_mut(session_id) else {
-                return false;
-            };
-            if session.attachments.iter().all(|a| a.tx.is_behind()) {
-                continue;
-            }
-            let before = session.attachments.len();
-            session.attachments.retain(|a| {
-                let behind = a.tx.is_behind();
-                if behind {
-                    let _ = a.tx.send(close_envelope(a.channel_id));
+            let since = tokio::time::Instant::now();
+            let holding_up = others.iter().any(|q| q.is_idle());
+            let room = select_all(waited.iter().map(|w| Box::pin(w.room())));
+            let idle = async {
+                if holding_up || others.is_empty() {
+                    std::future::pending().await
+                } else {
+                    select_all(others.iter().map(|q| Box::pin(q.idle()))).await
                 }
-                !behind
-            });
-            if session.attachments.len() != before {
-                warn!(
-                    session_id,
-                    "ending an attachment that does not read while others do"
-                );
-                broadcast_presence(session, session_id, None);
+            };
+            tokio::select! {
+                _ = room => {}
+                _ = idle => {}
+                // Who is attached is looked at again now and then.
+                () = tokio::time::sleep(LOOK_AGAIN) => {}
+            }
+            if !holding_up {
+                continue;
+            }
+            for w in &waited {
+                if w.held_up(Some(since)) > MAX_HOLDING_UP && !w.has_room() {
+                    self.end_slow_attachment(session_id, w).await;
+                }
             }
         }
+    }
+
+    async fn end_slow_attachment(&self, session_id: &str, queue: &AttachmentQueue) {
+        let mut sessions = self.sessions.write().await;
+        let Some(session) = sessions.get_mut(session_id) else {
+            return;
+        };
+        let Some(at) = session.attachments.iter().position(|a| a.tx.is_same(queue)) else {
+            return;
+        };
+        let ended = session.attachments.remove(at);
+        let _ = ended.tx.send(close_envelope(ended.channel_id));
+        warn!(
+            session_id,
+            conn_id = ended.conn_id,
+            "ending an attachment that has not kept up while others had"
+        );
+        broadcast_presence(session, session_id, None);
     }
 
     /// stderr of a pipes session: delivered only to the opener's connection,
@@ -808,6 +841,13 @@ mod tests {
     use super::super::output_queue::AttachmentOutput;
     use super::*;
 
+    fn typed(data: &[u8]) -> Input {
+        Input {
+            data: data.to_vec(),
+            held: None,
+        }
+    }
+
     async fn session_with_output(mgr: &SessionManager, output: &[u8]) -> String {
         let id = mgr
             .create(
@@ -969,7 +1009,7 @@ mod tests {
         let (viewer, _b) = attachment(2, "readonly");
         mgr.add_attachment(&id, control, None).await.unwrap();
         mgr.add_attachment(&id, viewer, None).await.unwrap();
-        let write = |conn, channel| mgr.write_input(&id, Some(conn), channel, b"x");
+        let write = |conn, channel| mgr.write_input(&id, Some(conn), channel, typed(b"x"));
         assert!(write(7, 1).await.unwrap());
         assert!(!write(7, 2).await.unwrap(), "read-only");
         assert!(!write(8, 1).await.unwrap(), "another connection's channel");
@@ -988,8 +1028,14 @@ mod tests {
             .unwrap();
         let own = drain(&mut other_rx).0.unwrap();
         assert_eq!(own.input_seq, None, "a new writer has no count to report");
-        assert!(mgr.write_input(&id, Some(7), 1, b"abc").await.unwrap());
-        assert!(mgr.write_input(&id, Some(7), 2, b"12345").await.unwrap());
+        assert!(mgr
+            .write_input(&id, Some(7), 1, typed(b"abc"))
+            .await
+            .unwrap());
+        assert!(mgr
+            .write_input(&id, Some(7), 2, typed(b"12345"))
+            .await
+            .unwrap());
 
         // The old connection still looks alive when its writer comes back.
         let (back, mut back_rx) = attachment(3, "control");
@@ -999,11 +1045,13 @@ mod tests {
         assert_eq!(drain(&mut back_rx).0.unwrap().input_seq, Some(3));
         assert_eq!(drain(&mut first_rx).2, vec![MsgType::Close]);
         assert!(
-            !mgr.write_input(&id, Some(7), 1, b"late").await.unwrap(),
+            !mgr.write_input(&id, Some(7), 1, typed(b"late"))
+                .await
+                .unwrap(),
             "late bytes on the old connection are dropped"
         );
-        assert!(mgr.write_input(&id, Some(7), 2, b"6").await.unwrap());
-        assert!(mgr.write_input(&id, Some(7), 3, b"d").await.unwrap());
+        assert!(mgr.write_input(&id, Some(7), 2, typed(b"6")).await.unwrap());
+        assert!(mgr.write_input(&id, Some(7), 3, typed(b"d")).await.unwrap());
         assert_eq!(mgr.list().await[0].attached_count, 2);
 
         for (channel, writer, count) in [(4, "w1", 4), (5, "w2", 6)] {
@@ -1163,6 +1211,66 @@ mod tests {
         let (_, data, rest) = drain(&mut stuck_rx);
         assert!(data.len() < 300_000);
         assert_eq!(rest, vec![MsgType::Close]);
+    }
+
+    /// Take what arrives, `rate` bytes a second.
+    async fn read_at(mut rx: AttachmentOutput, rate: f64) {
+        while let Some(envelope) = rx.recv().await {
+            if let Payload::SessionData(d) = envelope.payload {
+                tokio::time::sleep(std::time::Duration::from_secs_f64(
+                    d.data.len() as f64 / rate,
+                ))
+                .await;
+            }
+        }
+    }
+
+    /// Two clients that read `rates` bytes a second, and a program that writes `bursts` times 1 MiB, `pause` apart. Who is left?
+    async fn left_of_two(rates: [f64; 2], bursts: usize, pause: u64) -> (usize, u64) {
+        let mgr = Arc::new(SessionManager::new(8, 3600, 3600));
+        let id = session_with_output(&mgr, b"").await;
+        for (channel, rate) in (1..).zip(rates) {
+            let (att, rx) = attachment(channel, "readonly");
+            mgr.add_attachment(&id, att, None).await.unwrap();
+            tokio::spawn(read_at(rx, rate));
+        }
+        let start = tokio::time::Instant::now();
+        for _ in 0..bursts {
+            pump(&mgr, &id, MIB).await;
+            tokio::time::sleep(std::time::Duration::from_secs(pause)).await;
+        }
+        let left = mgr.list().await[0].attached_count as usize;
+        (left, start.elapsed().as_secs())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_that_takes_little_by_little_does_not_hold_the_others_up_for_long() {
+        let (left, secs) = left_of_two([6e3, 1e9], 20, 0).await;
+        assert_eq!(left, 1);
+        assert!((5..12).contains(&secs), "{secs} s");
+        // Faster, but far slower than the other all the time.
+        assert_eq!(left_of_two([4e5, 1e9], 20, 0).await.0, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn neither_do_two() {
+        let mgr = Arc::new(SessionManager::new(8, 3600, 3600));
+        let id = session_with_output(&mgr, b"").await;
+        for (channel, rate) in [(1, 6e3), (2, 6e3), (3, 1e9)] {
+            let (att, rx) = attachment(channel, "readonly");
+            mgr.add_attachment(&id, att, None).await.unwrap();
+            tokio::spawn(read_at(rx, rate));
+        }
+        pump(&mgr, &id, 20 * MIB).await;
+        assert_eq!(mgr.list().await[0].attached_count, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_links_that_keep_up_all_told_stay() {
+        // Much output at once, now and then, over 200 kB/s: 4 s behind, and time to catch up.
+        assert_eq!(left_of_two([2e5, 1e9], 20, 10).await.0, 2);
+        // Two alike: neither holds the other up.
+        assert_eq!(left_of_two([2e4, 1.8e4], 20, 0).await.0, 2);
     }
 
     #[tokio::test(start_paused = true)]

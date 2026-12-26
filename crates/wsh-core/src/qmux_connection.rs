@@ -204,6 +204,16 @@ struct Inner {
 
     initial_max_stream_data: u64,
     grant_consumed: bool,
+    grant_consumed_on: Option<(u64, u64)>,
+}
+
+impl Inner {
+    fn is_metered(&self, stream_id: u64) -> bool {
+        self.grant_consumed
+            || self
+                .grant_consumed_on
+                .is_some_and(|(id, _)| id == stream_id)
+    }
 }
 
 pub struct QMuxConnectionConfig {
@@ -215,6 +225,9 @@ pub struct QMuxConnectionConfig {
     /// only for that, may not send past it, and gets no more streams for those that ended: what waits in the events
     /// channel is bounded, however slowly it is read. Without it the peer gets new room as soon as its data arrives.
     pub grant_consumed: bool,
+    /// The same for one stream that the peer opens: its id, and how much the peer may be ahead of what was taken (granted
+    /// with the first [`QMuxConnection::consumed`]).
+    pub grant_consumed_on: Option<(u64, u64)>,
 }
 
 impl Default for QMuxConnectionConfig {
@@ -225,6 +238,7 @@ impl Default for QMuxConnectionConfig {
             initial_max_stream_data: DEFAULT_INITIAL_MAX_STREAM_DATA,
             initial_max_streams_bidi: DEFAULT_INITIAL_MAX_STREAMS_BIDI,
             grant_consumed: false,
+            grant_consumed_on: None,
         }
     }
 }
@@ -267,6 +281,7 @@ impl QMuxConnection {
             peer_streams_granted: config.initial_max_streams_bidi,
             initial_max_stream_data: config.initial_max_stream_data,
             grant_consumed: config.grant_consumed,
+            grant_consumed_on: config.grant_consumed_on,
         };
         Self {
             inner: Mutex::new(inner),
@@ -678,7 +693,7 @@ impl QMuxConnection {
     pub fn consumed(&self, stream_id: u64, bytes: usize) {
         let new_limit = {
             let mut inner = self.inner.lock().unwrap();
-            if !inner.grant_consumed || inner.closed {
+            if !inner.is_metered(stream_id) || inner.closed {
                 return;
             }
             let Some(stream) = inner.streams.get_mut(&stream_id) else {
@@ -866,9 +881,11 @@ impl QMuxConnection {
         }
         inner.peer_streams_opened = inner.peer_streams_opened.max(stream_ordinal);
         let stream_data = inner.initial_max_stream_data;
-        inner
-            .streams
-            .insert(stream_id, StreamState::new(stream_data, stream_data));
+        let mut stream = StreamState::new(stream_data, stream_data);
+        if let Some((_, window)) = inner.grant_consumed_on.filter(|(id, _)| *id == stream_id) {
+            stream.recv_window = window;
+        }
+        inner.streams.insert(stream_id, stream);
         Ok(PeerStreamLookup::Created)
     }
 
@@ -892,7 +909,7 @@ impl QMuxConnection {
 
         let outcome = {
             let mut inner = self.inner.lock().unwrap();
-            let grant_consumed = inner.grant_consumed;
+            let grant_consumed = inner.is_metered(stream_id);
             let lookup = self.get_or_create_peer_stream(&mut inner, stream_id)?;
             if matches!(lookup, PeerStreamLookup::NotOurs) {
                 Outcome::Skip
@@ -1194,6 +1211,63 @@ mod tests {
             errors += matches!(event, QMuxEvent::Error { .. }) as usize;
         }
         assert_eq!(errors, 1);
+    }
+
+    /// Of one stream only what was taken makes room; the others are served as before.
+    #[test]
+    fn one_stream_gets_room_for_what_was_taken_only() {
+        let (events, mut seen) = mpsc::unbounded_channel();
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let out = sent.clone();
+        let q = QMuxConnection::new(
+            QMuxConnectionConfig {
+                is_client: false,
+                initial_max_stream_data: 1000,
+                grant_consumed_on: Some((0, 4000)),
+                ..Default::default()
+            },
+            move |b: &[u8]| out.lock().unwrap().push(b.to_vec()),
+            events,
+        );
+        let send = |id: u64, offset: u64, n: usize| {
+            let frame = encode_stream(id, offset, &vec![0; n], false).unwrap();
+            q.receive_bytes(&encode_record(&frame).unwrap());
+        };
+        let granted = || {
+            let mut limits = Vec::new();
+            for record in sent.lock().unwrap().drain(..) {
+                for body in RecordDecoder::new().feed(&record).unwrap() {
+                    for frame in decode_frames(&body).unwrap() {
+                        if let Frame::MaxStreamData {
+                            stream_id,
+                            max_stream_data,
+                        } = frame
+                        {
+                            limits.push((stream_id, max_stream_data));
+                        }
+                    }
+                }
+            }
+            limits
+        };
+        send(4, 0, 600);
+        assert_eq!(granted(), [(4, 1600)]);
+        send(0, 0, 600);
+        assert_eq!(granted(), [], "nothing was taken yet");
+        q.consumed(0, 100);
+        assert_eq!(granted(), [(0, 4100)]);
+        q.consumed(0, 500);
+        send(0, 600, 3500);
+        assert!(!q.is_closed() && granted().is_empty());
+        send(0, 4100, 1);
+        assert!(q.is_closed(), "past what it was given");
+        let mut why = None;
+        while let Ok(event) = seen.try_recv() {
+            if let QMuxEvent::Error { message } = event {
+                why = Some(message);
+            }
+        }
+        assert!(why.unwrap().contains("more data than the window allows"));
     }
 
     /// Nobody answers: a write past the window, or a stream past the limit, waits for the peer.

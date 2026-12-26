@@ -6,9 +6,11 @@
 //! needs the opposite: separate stdout/stderr, byte-exact stdin, and an EOF.
 //! Interactive sessions (`pty`, shells) never use this module.
 
+use super::input::{Input, InputQueue};
 use super::pty::{command_spec, PtyHandle};
 use std::collections::HashMap;
 use std::process::Stdio;
+use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, ChildStderr, ChildStdout, Command};
 use tokio::sync::mpsc;
@@ -23,12 +25,14 @@ pub struct PipeParts {
     pub kill_rx: mpsc::UnboundedReceiver<()>,
 }
 
+/// Why input was refused; the connection that sent it is ended with this.
+pub const TOO_MUCH_INPUT: &str = "too much input waits for the program";
+
 /// A command running on plain pipes.
 pub struct PipeHandle {
-    /// `Some(bytes)` is stdin data, `None` is EOF. Unbounded so a control
-    /// message never blocks the connection loop (a blocked loop could not
-    /// drain the output the command needs to make progress).
-    stdin_tx: mpsc::UnboundedSender<Option<Vec<u8>>>,
+    /// What a task writes to stdin; closing it is the EOF. A message never waits for it on the connection's loop (a blocked loop
+    /// could not drain the output the command needs to make progress).
+    input: Arc<InputQueue>,
     kill_tx: mpsc::UnboundedSender<()>,
     parts: std::sync::Mutex<Option<PipeParts>>,
     /// The child's pid; it leads its own process group (see `spawn`).
@@ -66,14 +70,18 @@ impl PipeHandle {
         let stdout = child.stdout.take().expect("stdout piped");
         let stderr = child.stderr.take().expect("stderr piped");
 
-        let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<Option<Vec<u8>>>();
+        let input = Arc::new(InputQueue::default());
+        let queue = input.clone();
         tokio::spawn(async move {
-            while let Some(Some(data)) = stdin_rx.recv().await {
-                if stdin.write_all(&data).await.is_err() {
+            while let Some(taken) = queue.next().await {
+                let written = stdin.write_all(&taken.input.data).await;
+                queue.done(taken);
+                if written.is_err() {
                     // The command closed its stdin (or exited): drop the rest.
                     break;
                 }
             }
+            queue.abandon();
             // Dropping `stdin` closes the pipe: that is the EOF.
             let _ = stdin.shutdown().await;
         });
@@ -81,7 +89,7 @@ impl PipeHandle {
         let (kill_tx, kill_rx) = mpsc::unbounded_channel();
         info!("exec spawned on pipes");
         Ok(Self {
-            stdin_tx,
+            input,
             kill_tx,
             parts: std::sync::Mutex::new(Some(PipeParts {
                 child,
@@ -102,15 +110,17 @@ impl PipeHandle {
     }
 
     /// Queue stdin bytes.
-    pub fn write(&self, data: &[u8]) -> WshResult<()> {
-        self.stdin_tx
-            .send(Some(data.to_vec()))
-            .map_err(|_| WshError::Other("stdin is closed".into()))
+    pub fn write(&self, input: Input) -> WshResult<()> {
+        match self.input.push(input) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(WshError::Other("stdin is closed".into())),
+            Err(_) => Err(WshError::Other(TOO_MUCH_INPUT.into())),
+        }
     }
 
     /// Close the command's stdin (EOF). Idempotent.
     pub fn close_stdin(&self) {
-        let _ = self.stdin_tx.send(None);
+        self.input.close();
     }
 
     pub fn kill(&self) {
@@ -120,6 +130,12 @@ impl PipeHandle {
     /// Hand the pump the child and its output pipes (once).
     pub fn take_parts(&self) -> Option<PipeParts> {
         self.parts.lock().ok()?.take()
+    }
+}
+
+impl Drop for PipeHandle {
+    fn drop(&mut self) {
+        self.input.close();
     }
 }
 
@@ -133,15 +149,17 @@ pub enum SessionIo {
 impl SessionIo {
     /// Client input. On pipes a zero-length write is the EOF signal; on a PTY
     /// it stays a (harmless) empty write, exactly as before.
-    pub fn write_input(&self, data: &[u8]) -> WshResult<()> {
+    ///
+    /// Neither blocks: the input waits in a queue until the program reads.
+    pub fn write_input(&self, input: Input) -> WshResult<()> {
         match self {
-            SessionIo::Pty(p) => p.write_blocking(data),
+            SessionIo::Pty(p) => p.write(input),
             SessionIo::Pipes(p) => {
-                if data.is_empty() {
+                if input.data.is_empty() {
                     p.close_stdin();
                     Ok(())
                 } else {
-                    p.write(data)
+                    p.write(input)
                 }
             }
         }
@@ -186,17 +204,24 @@ mod tests {
     use super::*;
     use tokio::io::AsyncReadExt;
 
-    async fn run(cmd: &str, input: &[&[u8]]) -> (Vec<u8>, Vec<u8>, i32) {
+    fn input(data: &[u8]) -> Input {
+        Input {
+            data: data.to_vec(),
+            held: None,
+        }
+    }
+
+    async fn run(cmd: &str, chunks: &[&[u8]]) -> (Vec<u8>, Vec<u8>, i32) {
         let io = SessionIo::Pipes(PipeHandle::spawn(Some(cmd), None).unwrap());
         let SessionIo::Pipes(h) = &io else {
             unreachable!()
         };
         let mut parts = h.take_parts().unwrap();
-        for chunk in input {
-            io.write_input(chunk).unwrap();
+        for chunk in chunks {
+            io.write_input(input(chunk)).unwrap();
         }
         // A zero-length write is the EOF.
-        io.write_input(&[]).unwrap();
+        io.write_input(input(&[])).unwrap();
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let (a, b) = tokio::join!(
             parts.stdout.read_to_end(&mut out),

@@ -61,8 +61,17 @@ handler gets that first part only, nothing that came later (it would look like a
 that also when `onData` is never set, unless the session is read with `read()`. For a missing `onStderr` it is only said once the handler is set.
 
 On the Rust `wsh-server` a command waits when its output is not read, as over `ssh`: a client that is attached and does not read holds it up. When
-several clients are attached and one of them has not read for 5 s while another has, that one is detached (its session closes without an exit
-status) and the others go on. With nobody attached, the command runs on.
+several clients are attached and one of them has not kept up, that one is detached (its session closes without an exit status) and the others go
+on: the time in which the others have read everything and wait for it is added up, goes down again while they do not, and may not pass 5 s. So a
+client on a slow link can fall behind for a moment, but one that is always less than half as fast as another is detached in the end. A client that is
+attached alone is waited for however long it takes. With nobody attached, the command runs on.
+
+A client whose machine sleeps or has lost its network is still attached, and holds a command with much output up, until TCP gives up: about 15
+minutes on Linux when data was on its way, and about 2 hours when none was (keepalive, the system's settings). Closing the client, or detaching, lets
+the command go on at once.
+
+Input works the same way in the other direction. What a command has not read waits on the server, and the client is held up once 4 MiB wait. A
+signal, a resize or a `Close` that comes after less than that gets through. `^C` in a terminal drops the input that waits, as terminals do.
 
 ### Why the connection closed
 

@@ -10,13 +10,15 @@ use crate::gateway::GatewaySession;
 use crate::handshake;
 use crate::mcp::{McpBridge, McpProxy};
 use crate::relay::bridges::Route;
-use crate::relay::outbox::{Outbox, Relayed, SERVER, TOO_SLOW};
+use crate::relay::outbox::{EndSignal, Outbox, Relayed, SERVER, TOO_SLOW};
 use crate::relay::{
     wisp, Bridges, PeerMetadata, PeerRegistry, RelayBroker, WispGuestSession, WispRegistry,
 };
 use crate::rpc::session::{open_fail as rpc_open_fail, peek_rpc_open, RpcSessions};
 use crate::rpc::RpcSettings;
+use crate::session::input::{Input, InputMeter, MAX_WAITING_PER_CONNECTION};
 use crate::session::output_queue::{AttachmentOutput, AttachmentQueue};
+use crate::session::pipes::TOO_MUCH_INPUT;
 use crate::session::{AttachError, Attachment, SessionManager};
 use crate::transport::{websocket, webtransport};
 /// Why an operator's connection was ended: its host has more waiting than the relay holds.
@@ -39,7 +41,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
-use tokio::sync::{mpsc, RwLock};
+use tokio::sync::{mpsc, Mutex, RwLock};
 use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, info, warn};
@@ -68,6 +70,39 @@ async fn write_control(
         Some(out) => qmux.write_stream(stream_id, &out).await.map_err(Into::into),
         None => Ok(()),
     }
+}
+
+/// Run `write`, a write to the control stream, and keep the WebSocket going: the write can wait for flow-control credit, which arrives on
+/// this very socket. What the client sends meanwhile waits in the events channel. `Ok(false)`: the client closed the connection.
+async fn write_while_serving(
+    write: impl std::future::Future<Output = WshResult<()>>,
+    ws: &mut tokio_tungstenite::WebSocketStream<websocket::BoxedWsIo>,
+    outbound_rx: &mut mpsc::UnboundedReceiver<Vec<u8>>,
+    qmux: &QMuxConnection,
+    ended: &EndSignal,
+) -> WshResult<bool> {
+    tokio::pin!(write);
+    loop {
+        tokio::select! {
+            why = ended.wait() => return Err(why),
+            result = &mut write => return result.map(|()| true),
+            Some(bytes) = outbound_rx.recv() => {
+                ended.or(websocket::ws_send_raw(ws, &bytes)).await?;
+            }
+            received = websocket::ws_recv_raw(ws) => match received? {
+                Some(data) => qmux.receive_bytes(&data),
+                None => {
+                    debug!("WebSocket session ended (peer closed)");
+                    return Ok(false);
+                }
+            }
+        }
+    }
+}
+
+/// How much a message counts for in the queue of the connection it goes to.
+fn wire_size(envelope: &Envelope) -> usize {
+    wsh_core::cbor_encode(envelope).map_or(0, |bytes| bytes.len())
 }
 
 /// A WebTransport connection's datagrams, for the gateway's UDP flows (`gateway-datagram`).
@@ -111,6 +146,8 @@ struct ConnectionContext {
     /// This connection's gateway: its connections, listeners and credit. Dropping the context
     /// closes them all.
     gateway: GatewaySession,
+    /// This connection's input that waits for its programs.
+    input: Arc<InputMeter>,
 }
 
 /// A share link entry for session sharing.
@@ -276,7 +313,7 @@ pub struct WshServer {
     /// In-progress file uploads: channel_id → open file handle + path.
     /// Populated on Open{kind: File, command: "upload:<path>"}, written to
     /// as FileChunk messages arrive, removed on the final chunk or Close.
-    file_uploads: Arc<RwLock<HashMap<u32, FileUploadState>>>,
+    file_uploads: Arc<RwLock<HashMap<u32, Arc<Mutex<FileUploadState>>>>>,
     /// Typed rpc channels (`Open { kind: "rpc" }`); `None` when `[rpc] enabled = false`.
     rpc: Option<Arc<RpcSettings>>,
     /// This server's own identity (`[server] host_key`); `None` = it proves nothing.
@@ -1003,6 +1040,7 @@ impl WshServer {
                         &hello.features,
                         Some(Arc::new(WebTransportDatagrams(conn.connection.clone()))),
                     ),
+                    input: InputMeter::new(|_| {}),
                 };
 
                 // The client's datagrams (UDP flows on `gateway-datagram`) go to its gateway session
@@ -1677,6 +1715,8 @@ impl WshServer {
         let qmux = Arc::new(QMuxConnection::new(
             QMuxConnectionConfig {
                 is_client: false,
+                // The input of sessions comes on the control stream, and the client gets room for as much of it as the programs took.
+                grant_consumed_on: Some((CONTROL_STREAM_ID, MAX_WAITING_PER_CONNECTION as u64)),
                 ..Default::default()
             },
             move |bytes: &[u8]| {
@@ -1684,6 +1724,14 @@ impl WshServer {
             },
             event_tx,
         ));
+        let input = {
+            let qmux = Arc::downgrade(&qmux);
+            InputMeter::new(move |bytes| {
+                if let Some(qmux) = qmux.upgrade() {
+                    qmux.consumed(CONTROL_STREAM_ID, bytes);
+                }
+            })
+        };
         qmux.send_handshake()?;
 
         // Frames a single WS binary message can map to 0..N QMux records
@@ -1803,43 +1851,11 @@ impl WshServer {
                     let ends_after = matches!(envelope.msg_type, MsgType::Shutdown);
                     match frame_encode(&envelope) {
                         Ok(frame) => {
-                            // A write can wait for flow-control credit, and the
-                            // client's credit arrives on this very socket. While
-                            // it waits, keep serving the socket (flush outbound
-                            // records, feed inbound bytes into QMux); otherwise
-                            // output larger than the window, e.g. a command that
-                            // echoes a big stdin, deadlocks both ends. Inbound
-                            // control messages queue in `event_rx` meanwhile.
                             let write = write_control(&qmux, &seal, CONTROL_STREAM_ID, frame);
-                            tokio::pin!(write);
-                            loop {
-                                tokio::select! {
-                                    e = ended.wait() => break 'session Err(e),
-                                    res = &mut write => {
-                                        if let Err(e) = res {
-                                            break 'session Err(e.into());
-                                        }
-                                        break;
-                                    }
-                                    Some(bytes) = outbound_rx.recv() => {
-                                        if let Err(e) = ended.or(websocket::ws_send_raw(&mut conn.ws_stream, &bytes)).await {
-                                            break 'session Err(e);
-                                        }
-                                    }
-                                    ws_result = websocket::ws_recv_raw(&mut conn.ws_stream) => {
-                                        match ws_result {
-                                            Ok(Some(data)) => qmux.receive_bytes(&data),
-                                            Ok(None) => {
-                                                debug!("WebSocket session ended (peer closed)");
-                                                break 'session Ok(());
-                                            }
-                                            Err(e) => {
-                                                debug!(error = %e, "WebSocket session ended");
-                                                break 'session Err(e);
-                                            }
-                                        }
-                                    }
-                                }
+                            match write_while_serving(write, &mut conn.ws_stream, &mut outbound_rx, &qmux, &ended).await {
+                                Ok(true) => {}
+                                Ok(false) => break 'session Ok(()),
+                                Err(e) => break 'session Err(e),
                             }
                             if ends_after {
                                 break 'session Ok(());
@@ -1959,8 +1975,11 @@ impl WshServer {
                                             Ok(f) => f,
                                             Err(e) => break 'session Err(e),
                                         };
-                                        if let Err(e) = ended.or(write_control(&qmux, &seal, CONTROL_STREAM_ID, frame)).await {
-                                            break 'session Err(e);
+                                        let write = write_control(&qmux, &seal, CONTROL_STREAM_ID, frame);
+                                        match write_while_serving(write, &mut conn.ws_stream, &mut outbound_rx, &qmux, &ended).await {
+                                            Ok(true) => {}
+                                            Ok(false) => break 'session Ok(()),
+                                            Err(e) => break 'session Err(e),
                                         }
                                     }
                                     match gated.deliver {
@@ -1979,8 +1998,11 @@ impl WshServer {
                                             Ok(f) => f,
                                             Err(e) => break 'session Err(e),
                                         };
-                                        if let Err(e) = ended.or(write_control(&qmux, &seal, CONTROL_STREAM_ID, frame)).await {
-                                            break 'session Err(e);
+                                        let write = write_control(&qmux, &seal, CONTROL_STREAM_ID, frame);
+                                        match write_while_serving(write, &mut conn.ws_stream, &mut outbound_rx, &qmux, &ended).await {
+                                            Ok(true) => {}
+                                            Ok(false) => break 'session Ok(()),
+                                            Err(e) => break 'session Err(e),
                                         }
                                         continue;
                                     }
@@ -2010,8 +2032,11 @@ impl WshServer {
                                                 Ok(f) => f,
                                                 Err(e) => break 'session Err(e),
                                             };
-                                            if let Err(e) = ended.or(write_control(&qmux, &seal, CONTROL_STREAM_ID, frame)).await {
-                                                break 'session Err(e);
+                                            let write = write_control(&qmux, &seal, CONTROL_STREAM_ID, frame);
+                                            match write_while_serving(write, &mut conn.ws_stream, &mut outbound_rx, &qmux, &ended).await {
+                                                Ok(true) => {}
+                                                Ok(false) => break 'session Ok(()),
+                                                Err(e) => break 'session Err(e),
                                             }
                                             continue;
                                         }
@@ -2210,6 +2235,7 @@ impl WshServer {
                                                         self.gateway_enabled,
                                                         &hello.features,
                                                     ),
+                                                    input: input.clone(),
                                                 });
                                                 rpc_sessions.set_user(&result.username);
                                                 // A sealed session (#155): from here the key exchange for this connection's
@@ -2269,8 +2295,11 @@ impl WshServer {
                                                     Ok(f) => f,
                                                     Err(e) => break 'session Err(e),
                                                 };
-                                                if let Err(e) = ended.or(write_control(&qmux, &seal, CONTROL_STREAM_ID, frame)).await {
-                                                    break 'session Err(e);
+                                                let write = write_control(&qmux, &seal, CONTROL_STREAM_ID, frame);
+                                                match write_while_serving(write, &mut conn.ws_stream, &mut outbound_rx, &qmux, &ended).await {
+                                                    Ok(true) => {}
+                                                    Ok(false) => break 'session Ok(()),
+                                                    Err(e) => break 'session Err(e),
                                                 }
                                             }
                                             Ok(None) => {}
@@ -2279,6 +2308,8 @@ impl WshServer {
                                     }
                                 }
                             }
+                            // After its messages: the input among them is counted as waiting by now.
+                            input.received(data.len());
                         }
 
                         QMuxEvent::StreamEnd { stream_id } => {
@@ -2352,7 +2383,7 @@ impl WshServer {
 
         // The reason goes after all that was written, and this client is one that reads slowly: it gets some time.
         if let Err(WshError::Other(why)) = &loop_result {
-            if why == TOO_SLOW || why == FLOODED_HOST {
+            if why == TOO_SLOW || why == FLOODED_HOST || why == TOO_MUCH_INPUT {
                 let close = CloseFrame {
                     code: CloseCode::Policy,
                     reason: why.clone().into(),
@@ -2576,6 +2607,7 @@ impl WshServer {
         // The partly read frame lives here, outside the `select!`: a frame that spans several QUIC reads is not lost
         // when another arm wins while it is half read.
         let mut frames = WtFrameReader::default();
+        let input = ctx.input.clone();
 
         loop {
             tokio::select! {
@@ -2606,7 +2638,11 @@ impl WshServer {
                     }
                 }
 
-                frame_result = frames.next(recv) => {
+                // While too much input waits nothing is read, and QUIC's own flow control holds the client up.
+                frame_result = async {
+                    input.room().await;
+                    frames.next(recv).await
+                } => {
                     match frame_result {
                         Ok(data) => {
                             let envelope = decode_envelope(&data)?;
@@ -2943,9 +2979,10 @@ impl WshServer {
                             }
                             _ => false,
                         };
+                    let size = wire_size(&envelope);
                     let senders = self.peer_senders.read().await;
                     if let Some(sender) = senders.get(&partner_id) {
-                        let _ = sender.push(conn_id, envelope, 0);
+                        let _ = sender.push(conn_id, envelope, size);
                     } else {
                         drop(senders);
                         // The requester is gone: its pending request and anything of it go.
@@ -3289,7 +3326,8 @@ impl WshServer {
                                 }),
                             };
                             if let Some(tx) = self.peer_senders.read().await.get(&partner) {
-                                let _ = tx.push(conn_id, fwd, 0);
+                                let size = wire_size(&fwd);
+                                let _ = tx.push(conn_id, fwd, size);
                             }
                         }
                     }
@@ -3316,7 +3354,8 @@ impl WshServer {
                                 }),
                             };
                             if let Some(tx) = self.peer_senders.read().await.get(&partner) {
-                                let _ = tx.push(conn_id, fwd, 0);
+                                let size = wire_size(&fwd);
+                                let _ = tx.push(conn_id, fwd, size);
                             }
                         }
                     }
@@ -3368,8 +3407,9 @@ impl WshServer {
                                     features: Self::bounded_features(p.features.as_deref(), 8, 64),
                                 }),
                             };
+                            let size = wire_size(&fwd);
                             if target_tx
-                                .push(ctx.conn_id.unwrap_or(SERVER), fwd, 0)
+                                .push(ctx.conn_id.unwrap_or(SERVER), fwd, size)
                                 .is_err()
                             {
                                 warn!(target = %&p.target_fingerprint, "failed to forward ReverseConnect");
@@ -3860,10 +3900,10 @@ impl WshServer {
                                 Ok(file) => {
                                     self.file_uploads.write().await.insert(
                                         channel_id,
-                                        FileUploadState {
+                                        Arc::new(Mutex::new(FileUploadState {
                                             file,
                                             path: PathBuf::from(&path),
-                                        },
+                                        })),
                                     );
                                     info!(channel_id, path = %path, "file upload channel opened");
                                     Ok(Some(Envelope {
@@ -4002,18 +4042,26 @@ impl WshServer {
                     // Only a control attachment of THIS connection writes to the
                     // session (a read-only viewer, or a channel id that belongs to
                     // another connection, does not).
+                    let input = Input {
+                        data: p.data.clone(),
+                        held: Some(ctx.input.hold(p.data.len())),
+                    };
                     match self
                         .sessions
-                        .write_input(&sid, ctx.conn_id, p.channel_id, &p.data)
+                        .write_input(&sid, ctx.conn_id, p.channel_id, input)
                         .await
                     {
                         Ok(true) => self.sessions.touch(&sid).await,
                         Ok(false) => {
                             warn!(channel_id = p.channel_id, session_id = %sid, "SessionData refused: not a control attachment of this connection")
                         }
+                        Err(WshError::Other(why)) if why == TOO_MUCH_INPUT => {
+                            warn!(channel_id = p.channel_id, session_id = %sid, "ending a connection: {why}");
+                            return Err(WshError::Other(why));
+                        }
                         Err(e) => {
                             self.sessions.touch(&sid).await;
-                            warn!(channel_id = p.channel_id, session_id = %sid, error = %e, "PTY write failed");
+                            warn!(channel_id = p.channel_id, session_id = %sid, error = %e, "input not taken");
                         }
                     }
                 } else {
@@ -4423,31 +4471,35 @@ impl WshServer {
                     }));
                 }
                 debug!(session_id = %p.session_id, "PTY restart request");
-                // Restart the shell within the session, preserving session metadata
-                let result = self
-                    .sessions
-                    .with_session_mut(&p.session_id, |session| {
-                        // Kill the old PTY process
-                        let Some(old) = session.io.as_pty() else {
-                            return Err(wsh_core::WshError::Other(
-                                "cannot restart a pipes (non-PTY) exec session".into(),
-                            ));
-                        };
-                        let _ = old.kill();
-                        // Get current size
-                        let (cols, rows) = old.size();
-                        // Spawn new PTY with same size
-                        let new_pty = crate::session::pty::PtyHandle::spawn(
-                            p.command.as_deref(),
-                            cols,
-                            rows,
-                            None,
-                        )?;
-                        session.io = crate::session::pipes::SessionIo::Pty(new_pty);
-                        session.last_activity = std::time::Instant::now();
-                        Ok(())
-                    })
-                    .await;
+                // Restart the shell within the session, preserving session metadata. The new one is started outside the lock.
+                let restart = async {
+                    let size = self
+                        .sessions
+                        .with_session(&p.session_id, |session| {
+                            let Some(old) = session.io.as_pty() else {
+                                return Err(wsh_core::WshError::Other(
+                                    "cannot restart a pipes (non-PTY) exec session".into(),
+                                ));
+                            };
+                            let _ = old.kill();
+                            Ok(old.size())
+                        })
+                        .await?;
+                    let new_pty = crate::session::pty::PtyHandle::spawn(
+                        p.command.as_deref(),
+                        size.0,
+                        size.1,
+                        None,
+                    )?;
+                    self.sessions
+                        .with_session_mut(&p.session_id, |session| {
+                            session.io = crate::session::pipes::SessionIo::Pty(new_pty);
+                            session.last_activity = std::time::Instant::now();
+                            Ok(())
+                        })
+                        .await
+                };
+                let result: WshResult<()> = restart.await;
 
                 match result {
                     Ok(()) => {
@@ -4852,15 +4904,18 @@ impl WshServer {
                         confidence: p.confidence,
                     }),
                 };
+                let size = wire_size(&suggestion);
                 let sender_conn_id = ctx.conn_id;
                 for (&conn_id, session_id) in conn_map.iter() {
                     if session_id == &p.session_id && Some(conn_id) != sender_conn_id {
                         if let Some(sender) = senders.get(&conn_id) {
-                            let _ = sender.push(
-                                sender_conn_id.unwrap_or(SERVER),
-                                suggestion.clone(),
-                                0,
-                            );
+                            let from = sender_conn_id.unwrap_or(SERVER);
+                            if sender.push(from, suggestion.clone(), size).is_err() {
+                                warn!(
+                                    conn_id,
+                                    "a message for a client that has not kept up was left out"
+                                );
+                            }
                         }
                     }
                 }
@@ -4914,11 +4969,18 @@ impl WshServer {
                 };
                 let conn_map = self.conn_session_map.read().await;
                 let senders = self.peer_senders.read().await;
+                let size = wire_size(&fwd);
                 let sender_conn_id = ctx.conn_id;
                 for (&conn_id, session_id) in conn_map.iter() {
                     if session_id == &p.session_id && Some(conn_id) != sender_conn_id {
                         if let Some(sender) = senders.get(&conn_id) {
-                            let _ = sender.push(sender_conn_id.unwrap_or(SERVER), fwd.clone(), 0);
+                            let from = sender_conn_id.unwrap_or(SERVER);
+                            if sender.push(from, fwd.clone(), size).is_err() {
+                                warn!(
+                                    conn_id,
+                                    "a message for a client that has not kept up was left out"
+                                );
+                            }
                         }
                     }
                 }
@@ -4952,11 +5014,18 @@ impl WshServer {
                 };
                 let conn_map = self.conn_session_map.read().await;
                 let senders = self.peer_senders.read().await;
+                let size = wire_size(&fwd);
                 let sender_conn_id = ctx.conn_id;
                 for (&conn_id, session_id) in conn_map.iter() {
                     if session_id == &p.session_id && Some(conn_id) != sender_conn_id {
                         if let Some(sender) = senders.get(&conn_id) {
-                            let _ = sender.push(sender_conn_id.unwrap_or(SERVER), fwd.clone(), 0);
+                            let from = sender_conn_id.unwrap_or(SERVER);
+                            if sender.push(from, fwd.clone(), size).is_err() {
+                                warn!(
+                                    conn_id,
+                                    "a message for a client that has not kept up was left out"
+                                );
+                            }
                         }
                     }
                 }
@@ -5267,14 +5336,16 @@ impl WshServer {
                     "file chunk"
                 );
 
-                let mut uploads = self.file_uploads.write().await;
-                let Some(state) = uploads.get_mut(&p.channel_id) else {
+                // The file has a lock of its own: a write can take long, and other uploads do not wait for it.
+                let upload = self.file_uploads.read().await.get(&p.channel_id).cloned();
+                let Some(upload) = upload else {
                     // Not an error worth surfacing: a chunk for an upload
                     // that already finished/failed (or was never opened by
                     // this connection) is simply stale/misdirected.
                     return Ok(None);
                 };
 
+                let mut state = upload.lock().await;
                 let write_result = async {
                     state.file.seek(std::io::SeekFrom::Start(p.offset)).await?;
                     state.file.write_all(&p.data).await?;
@@ -5289,8 +5360,8 @@ impl WshServer {
                     let channel_id = p.channel_id;
                     let path = state.path.clone();
                     let ok = write_result.is_ok();
-                    uploads.remove(&channel_id);
-                    drop(uploads);
+                    drop(state);
+                    self.file_uploads.write().await.remove(&channel_id);
 
                     if let Err(e) = write_result {
                         warn!(channel_id, path = ?path, error = %e, "file upload: write failed");
@@ -5298,23 +5369,22 @@ impl WshServer {
                         info!(channel_id, path = ?path, "file upload complete");
                     }
 
-                    let _ = ctx
-                        .peer_tx
-                        .send(Envelope {
+                    // From a task: the loop that empties this queue is the one that is here.
+                    let peer_tx = ctx.peer_tx.clone();
+                    let code = if ok { 0 } else { 1 };
+                    tokio::spawn(async move {
+                        let exit = Envelope {
                             msg_type: MsgType::Exit,
-                            payload: Payload::Exit(ExitPayload {
-                                channel_id,
-                                code: if ok { 0 } else { 1 },
-                            }),
-                        })
-                        .await;
-                    let _ = ctx
-                        .peer_tx
-                        .send(Envelope {
+                            payload: Payload::Exit(ExitPayload { channel_id, code }),
+                        };
+                        let close = Envelope {
                             msg_type: MsgType::Close,
                             payload: Payload::Close(ClosePayload { channel_id }),
-                        })
-                        .await;
+                        };
+                        if peer_tx.send(exit).await.is_ok() {
+                            let _ = peer_tx.send(close).await;
+                        }
+                    });
                 }
 
                 Ok(None)

@@ -19,8 +19,12 @@
 - Rust: a relay (`wsh-server --enable-relay`) no longer leaves out output for an operator that reads slowly. It kept 512 messages for each connection and dropped what came after them, the end of a
   command included, without a word to either side. It now keeps up to 32 MiB for each direction of a bridge, in order. An operator that is further behind is disconnected with a reason, and so is one that sends a host more
   than it takes in; the host stays connected and goes on serving others. Before, a full queue ended the host's connection if the message belonged to a gateway connection.
-- Rust: a command on `wsh-server` waits when its output is not read, as over `ssh`. The server kept all of it before. When several clients are attached and one of them has not read for 5 s while another has, the one that does not
-  read is detached; it can attach again. A session that nobody is attached to goes on as before.
+- Rust: a command on `wsh-server` waits when its output is not read, as over `ssh`. The server kept all of it before. When several clients are attached and one of them has not kept up,
+  so that the others waited for it for more than 5 s all told, that one is detached; it can attach again. A client that is attached alone is waited for however long it takes. A session that nobody is attached to goes on as before.
+- Rust: input for a command on `wsh-server` that does not read it waits, and the client is held up once 4 MiB wait. Nobody else has to wait for it, and a signal, a resize or a `Close` behind less than that gets through.
+  `^C` in a terminal drops the input that waits there, as the terminal itself does.
+- Rust: a large upload to a slow place on a `wsh-server` no longer holds up the uploads of others.
+- Rust: `wsh-server` turns on TCP keepalive, as `sshd` does. A connection whose client is gone without a word ends after about 2 hours on the usual settings of the system; it stayed for good before.
 - Rust: `wsh` and `wsh-client` give a host room for new data when the old has been read, not when it has arrived, over WebSocket. `wsh host command | less` no longer collects the output of the command in memory.
 
 ## 0.70.0 / Rust `rust-v0.35.0` (2026-12-25)
