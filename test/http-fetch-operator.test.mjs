@@ -484,6 +484,35 @@ describe('lookups of the system resolver', () => { // Node runs at most two at a
     assert.deepEqual([operator.running, operator.unsettled], [0, 0]);
   });
 
+  it('one that throws instead of rejecting does not hold up the next', async (t) => {
+    let n = 0;
+    t.mock.method(dns, 'lookup', () => { if (n++ < 2) throw new Error('x'); return Promise.resolve([{ address: A, family: 4 }]); });
+    const { web, operator } = await setup({ lookup: undefined, headTimeoutMs: 1000 }, await ok());
+    const all = [1, 2, 3].map(() => web.fetch('http://a.example/').then((r) => r.text(), (e) => e.code));
+    assert.deepEqual(await Promise.all(all), ['lookup-failed', 'lookup-failed', 'ok']);
+    await eventually(() => operator.running + operator.unsettled === 0, 'every place');
+  });
+
+  it('a request that is cancelled just before the next hop asks nothing, and nothing is left unhandled', async (t) => {
+    const { started } = systemResolver(t);
+    const s = await server(to('http://b.example/'));
+    const unhandled = []; const note = (e) => unhandled.push(e);
+    process.on('unhandledRejection', note);
+    closers.push(() => { process.off('unhandledRejection', note); });
+    const ac = new AbortController();
+    const dial = async () => { // the operator closes the connection of one hop right before it starts the next
+      const c = net.connect(s.port, '127.0.0.1'); const destroy = c.destroy;
+      c.destroy = function (...a) { ac.abort(); return destroy.apply(this, a); };
+      return c;
+    };
+    let fetch;
+    const channel = { closed: false, onRequest: (_n, f) => { fetch = f; } };
+    createHttpFetchOperator({ allow: ['*.example'], dial }).answer(channel);
+    await assert.rejects(fetch({ url: 'http://a.example/', method: 'GET', headers: [], redirect: 'follow' }, { signal: ac.signal, channel, progress: async () => {} }), (e) => e.data.reason === 'cancelled');
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual([started, unhandled], [['a.example'], []]);
+  });
+
   it('a `lookup` of your own is not held back', async () => {
     const asked = [];
     const { web } = await setup({ lookup: (name) => new Promise((r) => asked.push([name, r])) }, await ok());

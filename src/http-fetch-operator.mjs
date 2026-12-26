@@ -15,7 +15,7 @@
  *  - mail ports are never dialled, and certificates are always checked.
  *
  * A lookup cannot be called back once it is asked for, so a request keeps its place in `maxConcurrent` until what it started has settled, also when the host cancelled it.
- * The system resolver is asked for one name at a time for each channel: Node runs two of its lookups at once by default, so one host cannot take both.
+ * The system resolver is asked for one name at a time for each channel: Node runs two of its lookups at once by default, and one channel must not take both.
  */
 
 import http from 'node:http';
@@ -192,11 +192,10 @@ export function createHttpFetchOperator(options = {}) {
       const start = () => {
         signal.removeEventListener('abort', drop);
         line.busy = true;
-        const work = track(place, 'open', dns.lookup(name, { ...o, all: true, verbatim: true }));
+        const work = track(place, 'open', (async () => dns.lookup(name, { ...o, all: true, verbatim: true }))()); // rejects, also where `lookup` throws
         work.then(resolve, reject);
         work.then(next, next);
       };
-      if (signal.aborted) { reject(signal.reason); return; }
       if (!line.busy) { start(); return; }
       line.waiting.push(start);
       signal.addEventListener('abort', drop, { once: true });
@@ -218,6 +217,7 @@ export function createHttpFetchOperator(options = {}) {
 
   /** A connected socket to an address of `target` that a rule allows and the guard passed. `followed`: a redirect led here. */
   async function connect(target, followed, { signal, place }) {
+    if (signal.aborted) throw signal.reason; // between two hops: nobody would listen to what is started now
     const denied = () => new Refused(followed ? 'redirect-refused' : 'no-grant');
     const may = gatewayRulesAllow(rules, target.host, target.port);
     if (!may) throw denied();

@@ -221,7 +221,7 @@ const channel = await operator.serve(client);   // a connected WshClient; channe
   An operator therefore asks it for one name at a time for each channel; the next request of that host waits until the lookup before it has settled, and so one name that never answers can cost the host its
   other requests by name. **When the lookups of two or more channels are slow, requests of other hosts can still time out** (`connect-failed`, `timeout`), and so can other lookups of the process. A `lookup` of your own that does not use the pool
   (`dns.resolve4`) avoids all of this: it is asked at once. A larger `UV_THREADPOOL_SIZE` helps. Requests to an address need no lookup.
-- **One host cannot take every place.** `maxConcurrentPerChannel` (half of `maxConcurrent`, rounded up) is the most one channel may have; a number above `maxConcurrent` means no share limit. There, a request that is over also counts while the host has not
+- **One channel cannot take every place.** `maxConcurrentPerChannel` (half of `maxConcurrent`, rounded up) is the most one channel may have; a number above `maxConcurrent` means no share limit. There, a request that is over also counts while the host has not
   taken what was written to it: a host that stops reading uses up its own share, and nobody else's.
 - **What you can log.** `onEvent` gets one record for each request: method, host, port, status, bytes, redirects, `unsettled`, and why it was refused or ended. Never a path, a query, a header or a body.
 - **Not there**: a command (`bin`), an operator in the Rust `wsh`, HTTP/2, a proxy, a switch for private addresses.
