@@ -15,6 +15,7 @@
  *  - mail ports are never dialled, and certificates are always checked.
  *
  * A lookup cannot be called back once it is asked for, so a request keeps its place in `maxConcurrent` until what it started has settled, also when the host cancelled it.
+ * The system resolver is asked for one name at a time for each channel: Node runs two of its lookups at once by default, so one host cannot take both.
  */
 
 import http from 'node:http';
@@ -129,11 +130,12 @@ const pairsOf = (raw) => Array.from({ length: raw.length / 2 }, (_, i) => [raw[2
  * @param {number} [options.maxConcurrent=16] requests at once, over every channel of this operator. A request that is over still counts while a lookup or
  *   a `dial` that it started has not settled (`unsettled`)
  * @param {number} [options.maxConcurrentPerChannel] the share one channel, so one host, may take of those; default: half, rounded up. Here a request that is over also
- *   counts while the host has not taken what was written to it
+ *   counts while the host has not taken what was written to it. A number above `maxConcurrent` means no share limit
  * @param {number} [options.headTimeoutMs=30000] to the final response head, every hop together
  * @param {number} [options.timeoutMs=30000] the whole of one request
  * @param {string} [options.userAgent='wsh-http-fetch']
- * @param {(name: string, o: { family: 0 | 4 | 6 }) => Promise<Array<string | { address: string }>>} [options.lookup] every answer for a name; default: the system resolver
+ * @param {(name: string, o: { family: 0 | 4 | 6 }) => Promise<Array<string | { address: string }>>} [options.lookup] every answer for a name; default: the system resolver,
+ *   asked for one name at a time for each channel
  * @param {(t: { address: string, port: number, family: 4 | 6, signal: AbortSignal }) => Promise<import('node:net').Socket>} [options.dial] connect a TCP socket to THIS address, which
  *   has been checked; default: Node's own
  * @param {(event: object) => void} [options.onEvent] one record for each request, when it is over: `{ method, host, port, status, bytes, redirects, refused, ended, unsettled }`. The host and
@@ -178,7 +180,28 @@ export function createHttpFetchOperator(options = {}) {
     Promise.resolve(work).then(done, done);
     return work;
   }
-  const resolver = lookup ?? ((name, o) => dns.lookup(name, { ...o, all: true, verbatim: true }));
+  /** For each channel: is a lookup of the system resolver not settled yet, and the requests that wait for it. @type {WeakMap<object, { busy: boolean, waiting: Array<() => void> }>} */
+  const lines = new WeakMap();
+  /** Ask the system resolver when the channel's lookup before this one has settled. A request that ends while it waits asks nothing. */
+  function systemLookup(name, o, { signal, place }) {
+    const line = lines.get(place.channel) ?? { busy: false, waiting: [] };
+    lines.set(place.channel, line);
+    return new Promise((resolve, reject) => {
+      const drop = () => { line.waiting.splice(line.waiting.indexOf(start), 1); reject(signal.reason); };
+      const next = () => { line.busy = false; line.waiting.shift()?.(); };
+      const start = () => {
+        signal.removeEventListener('abort', drop);
+        line.busy = true;
+        const work = track(place, 'open', dns.lookup(name, { ...o, all: true, verbatim: true }));
+        work.then(resolve, reject);
+        work.then(next, next);
+      };
+      if (signal.aborted) { reject(signal.reason); return; }
+      if (!line.busy) { start(); return; }
+      line.waiting.push(start);
+      signal.addEventListener('abort', drop, { once: true });
+    });
+  }
 
   /** The checks of spec section 1 that need no network, for the first request. */
   function read(params) {
@@ -199,7 +222,8 @@ export function createHttpFetchOperator(options = {}) {
     const may = gatewayRulesAllow(rules, target.host, target.port);
     if (!may) throw denied();
     if (MAIL_PORTS.includes(target.port)) throw new Refused('port-blocked');
-    const found = (await until(resolveChecked(target.host, { lookup: (name, o) => track(place, 'open', resolver(name, o)), refuseMixed: true, timeoutMs: limit.headTimeoutMs, signal }), signal)).filter((a) => may(a.address));
+    const ask = lookup ? (name, o) => track(place, 'open', lookup(name, o)) : (name, o) => systemLookup(name, o, { signal, place });
+    const found = (await until(resolveChecked(target.host, { lookup: ask, refuseMixed: true, timeoutMs: limit.headTimeoutMs, signal }), signal)).filter((a) => may(a.address));
     if (!found.length) throw denied();
     let last;
     for (const checked of found) {

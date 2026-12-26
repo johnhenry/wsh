@@ -50,7 +50,7 @@ export interface HttpFetchOperatorOptions {
   maxConcurrent?: number;
   /**
    * The share of `maxConcurrent` one channel, so one host, may take. Default: half, rounded up. Here a request that is over also counts while the host has not taken what was
-   * written to it.
+   * written to it. A number above `maxConcurrent` means no share limit.
    */
   maxConcurrentPerChannel?: number;
   /** To the final response head, every hop together. Default 30000. */
@@ -59,7 +59,7 @@ export interface HttpFetchOperatorOptions {
   timeoutMs?: number;
   /** Default `wsh-http-fetch`. */
   userAgent?: string;
-  /** Every answer for a name, asked once for each hop. Default: the system resolver. One that never settles holds its request's place in `maxConcurrent`. */
+  /** Every answer for a name, asked once for each hop. Default: the system resolver, asked for one name at a time for each channel. One that never settles holds its request's place in `maxConcurrent`. */
   lookup?: (name: string, options: { family: 0 | 4 | 6 }) => Promise<ReadonlyArray<string | { address: string }>>;
   /** Connect a TCP socket to this address, which has been checked. Default: Node's own. One that never settles holds its request's place: heed `signal`. */
   dial?: (target: { address: string; port: number; family: 4 | 6; signal: AbortSignal }) => Promise<Socket>;
