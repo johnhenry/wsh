@@ -1356,8 +1356,8 @@ export class WshClient {
    *   mode; without `stdin`, the host's native mode (a PTY on the Rust server), exactly as before.
    *   `'pipes'` throws if the host does not advertise `exec-pipes`; `'pty'` never asks for pipes.
    * @param {string} [opts.target] - The host's execution target to run on (#121; needs `targets`, see `openSession`).
-   * @returns {Promise<{stdout: Uint8Array, exitCode: number, stderr?: Uint8Array}>} `stderr` is present
-   *   only when the command ran on pipes.
+   * @returns {Promise<{stdout: Uint8Array, exitCode: number, stderr?: Uint8Array, closeReason?: Error}>} `stderr` is present
+   *   only when the command ran on pipes, `closeReason` only when the session did not end in the ordinary way (part of the output is missing).
    */
   static async exec(url, command, { username, keyPair, signer, password, timeout = DEFAULT_EXEC_TIMEOUT, primer = true, stdin, stdio, target, ...hostKeyOpts } = {}) {
     if (stdin !== undefined) assertStdinSource(stdin);
@@ -1366,6 +1366,7 @@ export class WshClient {
     const chunks = [];
     const errChunks = [];
     let exitCode = -1;
+    let closeReason = null;
     let piped = false;
 
     try {
@@ -1393,8 +1394,9 @@ export class WshClient {
           exitCode = code;
         };
 
-        session.onClose = () => {
+        session.onClose = (reason) => {
           clearTimeout(timer);
+          closeReason = reason;
           resolve();
         };
 
@@ -1421,7 +1423,8 @@ export class WshClient {
     };
 
     const stdout = concat(chunks);
-    return piped ? { stdout, exitCode, stderr: concat(errChunks) } : { stdout, exitCode };
+    const result = piped ? { stdout, exitCode, stderr: concat(errChunks) } : { stdout, exitCode };
+    return closeReason ? { ...result, closeReason } : result;
   }
 
   // ── Reverse mode ────────────────────────────────────────────────────
@@ -2107,7 +2110,7 @@ export class WshClient {
     const code = await new Promise((resolve) => {
       session.onExit = (c) => { session.onExit = null; resolve(c); };
       session.onClose = () => resolve(null);
-      if (session.state === 'closed') resolve(null);
+      if (session.state === 'closed') resolve(session.exitCode);
     });
     if (code !== 0) {
       throw new Error(`Upload failed with exit code ${code ?? 'unknown'}`);
