@@ -82,19 +82,47 @@ describe('the Rust wsh when nobody reads its output any more', () => {
     assert.deepEqual([r.signal, r.code, r.stderr], [null, 3, '']);
   });
 
-  it('output that could not be written is no success, though the command was one', { skip: !existsSync('/dev/full') && 'no /dev/full here' }, async () => {
-    const run = (command) => new Promise((resolve) => {
-      const full = openSync('/dev/full', 'w');
-      const proc = spawn(WSH_BIN, [...base, command], { env, stdio: ['ignore', full, 'pipe'] });
-      closeSync(full);
-      let stderr = '';
-      proc.stderr.on('data', (d) => { stderr += d; });
-      const timer = setTimeout(() => proc.kill('SIGKILL'), 15_000);
-      proc.once('close', (code, signal) => { clearTimeout(timer); resolve({ code, signal, stderr }); });
+  /** Run `command` with these for stdout and stderr (`'pipe'` or a file descriptor); `leave`: stop reading stderr after its first bytes. */
+  const runWith = (command, stdout, stderr, leave = false) => new Promise((resolve) => {
+    const proc = spawn(WSH_BIN, [...base, command], { env, stdio: ['ignore', stdout, stderr] });
+    const got = { out: '', err: '' };
+    proc.stdout?.on('data', (d) => { got.out += d; });
+    proc.stderr?.on('data', (d) => { got.err += d; if (leave) proc.stderr.destroy(); });
+    const timer = setTimeout(() => proc.kill('SIGKILL'), 20_000);
+    proc.once('close', (code, signal) => { clearTimeout(timer); resolve({ code, signal, ...got }); });
+  });
+
+  // `wsh host command 2>&1 >file | head -1`: whoever read stderr has gone, and stdout is wanted.
+  for (const [name, trap] of [['', ''], [' (a command that catches HUP)', "trap 'exit 0' HUP; "]]) {
+    it(`goes on with stdout when only the reader of stderr has gone${name}`, async () => {
+      const file = path.join(home, 'out');
+      const fd = openSync(file, 'w');
+      const r = await runWith(`${trap}i=0; while [ $i -lt 30 ]; do echo "out $i"; echo "err $i" >&2; sleep 0.05; i=$((i+1)); done; exit 4`, fd, 'pipe', true);
+      closeSync(fd);
+      assert.deepEqual([r.code, r.signal], [4, null]);
+      assert.equal(readFileSync(file, 'utf8'), Array.from({ length: 30 }, (_, i) => `out ${i}\n`).join(''));
     });
-    const ok = await run('echo hi');
-    assert.deepEqual([ok.code, ok.signal], [255, null]);
-    assert.match(ok.stderr, /failed (writing|flushing)/);
-    assert.equal((await run('echo hi; exit 3')).code, 3);
+  }
+
+  it('a status of 0 stays 0 when only the reader of stderr has gone', async () => {
+    const r = await runWith('echo err >&2; sleep 0.5; echo err >&2; echo out', 'pipe', 'pipe', true);
+    assert.deepEqual([r.code, r.signal, r.out], [0, null, 'out\n']);
+  });
+
+  it('output that could not be written is no success, though the command was one', { skip: !existsSync('/dev/full') && 'no /dev/full here' }, async () => {
+    const full = openSync('/dev/full', 'w');
+    try {
+      const ok = await runWith('echo hi', full, 'pipe');
+      assert.deepEqual([ok.code, ok.signal], [255, null]);
+      assert.match(ok.err, /failed (writing|flushing)/);
+      assert.equal((await runWith('echo hi; exit 3', full, 'pipe')).code, 3);
+      // Only stderr: stdout is complete.
+      const lost = await runWith('echo e >&2; sleep 0.3; echo out', 'pipe', full);
+      assert.deepEqual([lost.code, lost.signal, lost.out], [255, null, 'out\n']);
+      const failed = await runWith('echo e >&2; sleep 0.3; echo out; exit 3', 'pipe', full);
+      assert.deepEqual([failed.code, failed.signal, failed.out], [3, null, 'out\n']);
+    } finally {
+      closeSync(full);
+    }
   });
 });
