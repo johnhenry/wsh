@@ -29,14 +29,16 @@ pub type WebTransportEndpoint = Arc<Endpoint<endpoint_side::Server>>;
 /// What a connection may send that nobody has read yet, on all its streams together, until [`logged_in`]. A login is a few KiB.
 const UNREAD_BEFORE_LOGIN: u32 = 1024 * 1024;
 
-/// Connections at once whose handshake, or request for a session, is not complete. Each costs about 35 kB, for one packet of 1.2 kB. Past
-/// it a connection is refused.
+/// Connections at once whose handshake, or request for a session, is not complete. Each costs about 25 to 40 kB, for one packet of 1.2 kB.
+/// Past it a connection is refused: four addresses that are their own can hold all places, for up to [`HANDSHAKE_TIMEOUT`] at a time, and
+/// new WebTransport clients then have to use `wss://`.
 const MAX_HANDSHAKES: usize = 512;
 /// With as many in progress, a peer first has to show that it receives what is sent to its address (a Retry, one more round trip): a
 /// packet can name any address as its source.
 const HANDSHAKES_WITHOUT_RETRY: usize = 64;
 /// The part of [`MAX_HANDSHAKES`] that one address can have, so that it cannot keep all others out. More than
 /// [`HANDSHAKES_WITHOUT_RETRY`], or packets with a made-up source could use up the part of the one they name.
+/// Clients behind one NAT address share it: of more than this many handshakes at the same moment, the rest are refused.
 const MAX_HANDSHAKES_PER_ADDRESS: usize = 128;
 /// How long a handshake and the request for a session may take together. A peer can keep an idle connection open for good.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
