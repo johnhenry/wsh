@@ -25,11 +25,42 @@ fn cost(envelope: &Envelope) -> usize {
 }
 
 /// How long an attachment has held up others that had room. It goes down again in the time in which it does not.
+#[derive(Debug, Clone)]
+pub struct HeldUp(Arc<Mutex<Held>>);
+
 #[derive(Debug)]
-struct HeldUp {
+struct Held {
     total: Duration,
     /// Up to when `total` counts.
     until: Instant,
+}
+
+impl HeldUp {
+    fn new() -> Self {
+        Self(Arc::new(Mutex::new(Held {
+            total: Duration::ZERO,
+            until: Instant::now(),
+        })))
+    }
+
+    /// The time from `since` (if there is one) to now is added. Returns the total.
+    fn count(&self, since: Option<Instant>) -> Duration {
+        let now = Instant::now();
+        let mut held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let from = since.unwrap_or(now).max(held.until);
+        held.total = held.total.saturating_sub(from - held.until) + (now - from);
+        held.until = now;
+        held.total
+    }
+
+    /// The total of an attachment that is gone.
+    pub fn left(&self) -> Duration {
+        self.count(None)
+    }
+
+    pub fn is_same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
 }
 
 /// The writing end, held by the session.
@@ -37,7 +68,7 @@ struct HeldUp {
 pub struct AttachmentQueue {
     tx: mpsc::UnboundedSender<Envelope>,
     waiting: Arc<watch::Sender<usize>>,
-    held_up: Arc<Mutex<HeldUp>>,
+    held_up: HeldUp,
 }
 
 /// The reading end, held by the attachment's connection.
@@ -58,10 +89,7 @@ impl AttachmentQueue {
         let queue = Self {
             tx,
             waiting: waiting.clone(),
-            held_up: Arc::new(Mutex::new(HeldUp {
-                total: Duration::ZERO,
-                until: Instant::now(),
-            })),
+            held_up: HeldUp::new(),
         };
         (queue, AttachmentOutput { rx, waiting })
     }
@@ -118,12 +146,16 @@ impl AttachmentQueue {
 
     /// How long it has held others up. With `since`, the time from then to now is added.
     pub fn held_up(&self, since: Option<Instant>) -> Duration {
-        let now = Instant::now();
-        let mut held = self.held_up.lock().unwrap_or_else(PoisonError::into_inner);
-        let from = since.unwrap_or(now).max(held.until);
-        held.total = held.total.saturating_sub(from - held.until) + (now - from);
-        held.until = now;
-        held.total
+        self.held_up.count(since)
+    }
+
+    pub fn held_up_count(&self) -> &HeldUp {
+        &self.held_up
+    }
+
+    /// Go on with the count of an attachment that is gone.
+    pub fn take_over(&mut self, held_up: HeldUp) {
+        self.held_up = held_up;
     }
 }
 

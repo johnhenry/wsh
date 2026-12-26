@@ -65,7 +65,7 @@ On the Rust `wsh-server` a command waits when its output is not read, as over `s
 several clients are attached and one of them has not kept up, that one is detached (its session closes without an exit status) and the others go
 on. It may be 4 MiB behind without anybody waiting. Past that, the time in which the others have read everything and wait for it is added up, goes
 down again while they do not, and may not pass 5 s. So a client on a slow link can fall behind for a while, but one that is always less than half as
-fast as another is detached in the end, when there is that much output. A client that is attached alone is waited for however long it takes. With nobody attached, the command runs on.
+fast as another is detached in the end, when there is that much output. A user that leaves and comes back goes on with the time it had. A client that is attached alone is waited for however long it takes. With nobody attached, the command runs on.
 
 A client whose machine sleeps or has lost its network is still attached, and holds a command with much output up, until TCP gives up: about 15
 minutes on Linux when data was on its way, and about 2 hours when none was (keepalive, the system's settings). Closing the client, or detaching, lets

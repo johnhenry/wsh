@@ -5748,6 +5748,9 @@ impl WtFrameReader {
 }
 
 #[cfg(test)]
+mod slow_viewer_tests;
+
+#[cfg(test)]
 mod wt_frame_reader_tests {
     use super::*;
 

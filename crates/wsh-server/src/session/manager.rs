@@ -4,7 +4,7 @@
 //! and garbage collection of expired/idle sessions.
 
 use super::input::{Input, InputChannel};
-use super::output_queue::{AttachmentQueue, MAX_WAITING_BESIDE_OTHERS, MAX_WAITING_BYTES};
+use super::output_queue::{AttachmentQueue, HeldUp, MAX_WAITING_BESIDE_OTHERS, MAX_WAITING_BYTES};
 use super::pipes::{PipeHandle, SessionIo, TOO_MUCH_INPUT};
 use super::pty::PtyHandle;
 use super::recording::{RecordingEvent, SessionRecorder};
@@ -112,6 +112,9 @@ pub struct Session {
     /// fanned out to all of them; the session keeps running, and keeps
     /// filling `ring_buffer`, with none.
     pub attachments: Vec<Attachment>,
+    /// How long the attachments, and those of late, have held others up, and
+    /// whose they are: who leaves and comes back starts where it was.
+    pub held_up: Vec<(String, HeldUp)>,
     /// Who has typed into this session, the longest unused first.
     pub writers: Vec<InputWriter>,
     /// Set once the process has ended while nobody was attached: the record
@@ -212,6 +215,7 @@ impl SessionManager {
             created_at: now,
             last_activity: now,
             attachments: Vec::new(),
+            held_up: Vec::new(),
             writers: Vec::new(),
             exit_code: None,
             ttl_secs: self.default_ttl,
@@ -275,6 +279,7 @@ impl SessionManager {
             .get_mut(session_id)
             .ok_or_else(|| WshError::SessionNotFound(session_id.to_string()))?;
         take_writer(session, &mut att, writer_id);
+        keep_held_up(session, &mut att);
         session.attachments.push(att);
         session.last_activity = Instant::now();
         Ok(())
@@ -358,6 +363,7 @@ impl SessionManager {
             return Ok(from);
         }
 
+        keep_held_up(session, &mut att);
         session.attachments.push(att);
         broadcast_presence(session, session_id, Some(session.attachments.len() - 1));
         info!(
@@ -748,6 +754,29 @@ fn roster_entry(session_id: &str) -> impl Fn(&Attachment) -> AttachmentInfo + '_
         channel_id: None,
         seq: None,
         input_seq: None,
+    }
+}
+
+/// A user that comes back to the session goes on with the time for which its
+/// earlier attachment held others up: leaving does not make it nothing.
+fn keep_held_up(session: &mut Session, att: &mut Attachment) {
+    let live = &session.attachments;
+    let gone = |h: &HeldUp| {
+        let mut open = live.iter().filter(|a| !a.tx.is_closed());
+        !open.any(|a| a.tx.held_up_count().is_same(h))
+    };
+    session
+        .held_up
+        .retain(|(_, h)| !gone(h) || !h.left().is_zero());
+    let mine = session
+        .held_up
+        .iter()
+        .filter(|(user, _)| *user == att.username);
+    match mine.filter(|(_, h)| gone(h)).max_by_key(|(_, h)| h.left()) {
+        Some((_, held_up)) => att.tx.take_over(held_up.clone()),
+        None => session
+            .held_up
+            .push((att.username.clone(), att.tx.held_up_count().clone())),
     }
 }
 
@@ -1275,6 +1304,47 @@ mod tests {
         assert!((5..12).contains(&secs), "{secs} s");
         // Faster, but far slower than the other all the time.
         assert_eq!(left_of_two([4e5, 1e9], 20, 0).await.0, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_that_comes_back_does_not_get_all_the_time_again() {
+        let mgr = Arc::new(SessionManager::new(8, 3600, 3600));
+        let id = session_with_output(&mgr, b"").await;
+        let (att, mut rx) = attachment(1, "control");
+        mgr.add_attachment(&id, att, None).await.unwrap();
+        tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        let mut gone = Vec::new();
+        // `user` comes and takes nothing. For how many ms is the program held up?
+        let mut held = async |user: &str, channel: u32| {
+            let (mut att, rx) = attachment(channel, "readonly");
+            att.username = user.into();
+            mgr.attach_with_replay(&id, att, None, None).await.unwrap();
+            gone.push(rx);
+            let start = tokio::time::Instant::now();
+            pump(&mgr, &id, 8 * MIB).await;
+            assert_eq!(mgr.list().await[0].attached_count, 1);
+            start.elapsed().as_millis()
+        };
+        assert!((5000..5500).contains(&held("bob", 2).await));
+        for channel in 3..8 {
+            assert!(held("bob", channel).await < 500);
+        }
+        assert!(held("carol", 20).await >= 5000, "another user has its own");
+        // It goes down again as for one that stays.
+        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        assert!(held("bob", 21).await >= 5000);
+        // Nor does it help to leave before the end.
+        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        let (mut att, rx) = attachment(22, "readonly");
+        att.username = "bob".into();
+        mgr.attach_with_replay(&id, att, None, None).await.unwrap();
+        let leaves = async {
+            tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+            drop(rx);
+        };
+        tokio::join!(pump(&mgr, &id, 8 * MIB), leaves);
+        assert!((800..1600).contains(&held("bob", 23).await));
+        assert!(mgr.sessions.read().await[&id].held_up.len() < 5);
     }
 
     #[tokio::test(start_paused = true)]
