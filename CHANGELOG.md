@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- `http-fetch-operator`: slow name lookups on one channel no longer make the requests of another host time out (#404). The limit is for each channel; when two or more have slow lookups, others can still time out. The operator asks the system resolver for one name at a time for each channel, and a request that ends while it waits asks nothing.
+  A `lookup` of your own is asked at once, as before.
 - Rust: `wsh host command | head` ends when nobody reads its output any more, as `ssh` does (#412). It hangs up on the command and returns its exit status, or 255 when it reports none within 2 s.
   When stdout cannot be written for another reason, such as a full disk, it ends in the same way with a message. When only stderr cannot be written, stdout is still copied to its end. After a full disk on either
   of them, a status of 0 becomes 255. (A stdout that is closed from the start, `>&-`, is not an error, as with `ssh`.)

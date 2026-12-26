@@ -3,6 +3,7 @@
 // address to a server here. Everything between the two (rules, the address guard, redirects, TLS, budgets) is the shipped code.
 import { describe, it, before, after, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
+import dns from 'node:dns/promises';
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
@@ -416,6 +417,132 @@ describe('budgets', () => {
     assert.ok(sent < 25_000_000, String(sent));
     ac.abort();
     await running;
+  });
+});
+
+describe('lookups of the system resolver', () => { // Node runs at most two at a time (half of its thread pool); a third waits, whoever asked for it
+  /** The system resolver, with two places. `slow*.example` settles when the test says so (`release`), the rest at once with `zone`. */
+  function systemResolver(t, zone = () => [{ address: A, family: 4 }]) {
+    const started = []; const stuck = []; const queue = [];
+    let running = 0;
+    const next = () => { while (running < 2 && queue.length) { running++; queue.shift()(); } };
+    t.mock.method(dns, 'lookup', (name) => new Promise((resolve, reject) => {
+      queue.push(() => {
+        started.push(name);
+        const settle = (f) => (v) => { running--; f(v); next(); };
+        if (name.startsWith('slow')) stuck.push({ resolve: settle(resolve), reject: settle(reject) }); else settle(resolve)(zone(name));
+      });
+      next();
+    }));
+    return { started, stuck };
+  }
+  const ok = async (at = {}) => ({ [`${A}:80`]: (await server(text('ok'))).port, ...at });
+
+  /** An operator with one host, and a second host on the same operator. */
+  async function twoHosts(options, at) {
+    const one = await setup({ lookup: undefined, ...options }, at);
+    const web = createHttpFetch();
+    const p = await createMemoryPair({ host: { rpc: { [HTTP_FETCH_PROTOCOL]: web.handler } } });
+    closers.push(() => p.close());
+    await one.operator.serve(p.client);
+    await eventually(() => web.operators.length === 1, 'the second host');
+    return { ...one, other: web };
+  }
+
+  it('slow ones of one host do not hold up another host', async (t) => {
+    const { started, stuck } = systemResolver(t);
+    const { web, other, operator } = await twoHosts({ headTimeoutMs: 2000 }, await ok());
+    const ac = new AbortController();
+    const mine = Array.from({ length: 8 }, (_, i) => web.fetch(`http://slow${i}.example/`, { signal: ac.signal }).catch((e) => e.name));
+    await eventually(() => operator.running === 8, 'eight requests');
+    assert.equal(await (await other.fetch('http://a.example/')).text(), 'ok');
+    ac.abort();
+    await Promise.all(mine);
+    await eventually(() => operator.running === 0, 'the cancels');
+    assert.equal(await (await other.fetch('http://a.example/')).text(), 'ok', 'also when the first host has gone on');
+    assert.deepEqual(started, ['slow0.example', 'a.example', 'a.example']);
+    assert.equal(operator.unsettled, 1, 'what never began to be looked up holds no place');
+    stuck[0].reject(new Error('x'));
+    await eventually(() => operator.unsettled === 0, 'the place');
+  });
+
+  it('the next one of a host starts when the one before has settled, however it settles', async (t) => {
+    const { started, stuck } = systemResolver(t);
+    const { web, operator } = await setup({ lookup: undefined, headTimeoutMs: 200 }, await ok());
+    const first = web.fetch('http://slow1.example/').catch((e) => e.detail);
+    await eventually(() => started.length === 1, 'the first');
+    assert.equal(await first, 'timeout');
+    const second = web.fetch('http://slow2.example/').catch((e) => e.code);
+    await eventually(() => operator.running === 1, 'the second');
+    assert.deepEqual(started, ['slow1.example'], 'out of time is not settled');
+    stuck[0].resolve([{ address: A, family: 4 }]); // an answer nobody waits for any more
+    await eventually(() => started.length === 2, 'the second lookup');
+    const third = web.fetch('http://a.example/');
+    stuck[1].reject(Object.assign(new Error('x'), { code: 'ENOTFOUND' }));
+    assert.equal(await second, 'name-not-found');
+    assert.equal(await (await third).text(), 'ok');
+    assert.deepEqual([operator.running, operator.unsettled], [0, 0]);
+  });
+
+  it('one that throws instead of rejecting does not hold up the next', async (t) => {
+    let n = 0;
+    t.mock.method(dns, 'lookup', () => { if (n++ < 2) throw new Error('x'); return Promise.resolve([{ address: A, family: 4 }]); });
+    const { web, operator } = await setup({ lookup: undefined, headTimeoutMs: 1000 }, await ok());
+    const all = [1, 2, 3].map(() => web.fetch('http://a.example/').then((r) => r.text(), (e) => e.code));
+    assert.deepEqual(await Promise.all(all), ['lookup-failed', 'lookup-failed', 'ok']);
+    await eventually(() => operator.running + operator.unsettled === 0, 'every place');
+  });
+
+  it('a request that is cancelled just before the next hop asks nothing, and nothing is left unhandled', async (t) => {
+    const { started } = systemResolver(t);
+    const s = await server(to('http://b.example/'));
+    const unhandled = []; const note = (e) => unhandled.push(e);
+    process.on('unhandledRejection', note);
+    closers.push(() => { process.off('unhandledRejection', note); });
+    const ac = new AbortController();
+    const dial = async () => { // the operator closes the connection of one hop right before it starts the next
+      const c = net.connect(s.port, '127.0.0.1'); const destroy = c.destroy;
+      c.destroy = function (...a) { ac.abort(); return destroy.apply(this, a); };
+      return c;
+    };
+    let fetch;
+    const channel = { closed: false, onRequest: (_n, f) => { fetch = f; } };
+    createHttpFetchOperator({ allow: ['*.example'], dial }).answer(channel);
+    await assert.rejects(fetch({ url: 'http://a.example/', method: 'GET', headers: [], redirect: 'follow' }, { signal: ac.signal, channel, progress: async () => {} }), (e) => e.data.reason === 'cancelled');
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual([started, unhandled], [['a.example'], []]);
+  });
+
+  it('a `lookup` of your own is not held back', async () => {
+    const asked = [];
+    const { web } = await setup({ lookup: (name) => new Promise((r) => asked.push([name, r])) }, await ok());
+    const all = [1, 2, 3].map((n) => web.fetch(`http://n${n}.example/`));
+    await eventually(() => asked.length === 3, 'three at once');
+    for (const [, r] of asked) r([A]);
+    for (const r of await Promise.all(all)) assert.equal(await r.text(), 'ok');
+  });
+
+  it('an answer that comes too late, or a second one, is never dialled', async () => {
+    let settle;
+    const { web, dialled } = await setup({ headTimeoutMs: 40, lookup: () => ({ then: (r) => { settle = r; } }) }, await ok());
+    await assert.rejects(web.fetch('http://a.example/'), code('connect-failed', { detail: 'timeout' }));
+    settle([A]);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(dialled, []);
+    const answers = [A];
+    const twice = await setup({ lookup: () => ({ then: (r) => { r(answers); r(['127.0.0.1']); } }) }, await ok());
+    assert.equal(await (await twice.web.fetch('http://a.example/')).text(), 'ok');
+    assert.deepEqual(twice.dialled, [`${A}:80`]);
+  });
+
+  it('of many addresses each that is dialled was checked, and one that is not public refuses them all', async (t) => {
+    const many = Array.from({ length: 300 }, (_, i) => ({ address: `93.184.${i >> 8}.${i & 255}`, family: 4 }));
+    systemResolver(t, (name) => (name === 'a.example' ? [...many, { address: A, family: 4 }] : [...many, { address: '10.0.0.5', family: 4 }]));
+    const { web, dialled } = await setup({ lookup: undefined }, await ok());
+    assert.equal(await (await web.fetch('http://a.example/')).text(), 'ok');
+    assert.deepEqual([dialled.length, dialled.at(-1)], [301, `${A}:80`]);
+    await assert.rejects(web.fetch('http://b.example/'), code('destination-refused', { addressClass: 'private' }));
+    assert.equal(dialled.length, 301, 'none of the others was dialled');
   });
 });
 
