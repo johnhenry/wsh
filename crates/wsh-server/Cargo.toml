@@ -46,7 +46,7 @@ subtle = "2"
 dialoguer = "0.11"
 
 [dev-dependencies]
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 socket2 = { version = "0.6", features = ["all"] }
 # #38 Phase 2 e2e test only: adds the rustls-backed client connector
 # (`Connector::Rustls`/`connect_async_tls_with_config`) so the WISP

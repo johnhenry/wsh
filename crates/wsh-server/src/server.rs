@@ -16,12 +16,15 @@ use crate::relay::{
 };
 use crate::rpc::session::{open_fail as rpc_open_fail, peek_rpc_open, RpcSessions};
 use crate::rpc::RpcSettings;
+use crate::session::output_queue::{AttachmentOutput, AttachmentQueue};
 use crate::session::{AttachError, Attachment, SessionManager};
 use crate::transport::{websocket, webtransport};
 /// Why an operator's connection was ended: its host has more waiting than the relay holds.
 const FLOODED_HOST: &str = "the host does not keep up with what this connection sends it";
 /// How long an operator that is ended has to read the reason.
 const REASON_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+/// More than the two output pipes of a command can hold when it ends (at most 1 MiB each on Linux without privileges).
+const MAX_PIPE_BYTES: usize = 2 * 1024 * 1024;
 /// The most a peer may wrap in one `RelayForward` it writes itself (the JS relay's bound).
 const MAX_RELAY_FORWARD_BYTES: usize = 8 * 1024 * 1024;
 
@@ -33,7 +36,7 @@ use futures_util::SinkExt;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{mpsc, RwLock};
@@ -1067,7 +1070,7 @@ impl WshServer {
             }))
         };
         let channel_id = self.next_channel_id.fetch_add(1, Ordering::Relaxed);
-        let (att_tx, att_rx) = mpsc::unbounded_channel();
+        let (att_tx, att_rx) = AttachmentQueue::new();
         let attachment = Attachment {
             conn_id: ctx.conn_id,
             channel_id,
@@ -1214,7 +1217,12 @@ impl WshServer {
                 return;
             };
 
+            // Bytes read from the pipes, and how many readers are waiting for a client to take them.
+            let read = Arc::new(AtomicUsize::new(0));
+            let delivering = Arc::new(AtomicUsize::new(0));
+
             let out_task = {
+                let (read, delivering) = (read.clone(), delivering.clone());
                 let sessions = sessions.clone();
                 let sid = session_id.clone();
                 let mut stdout = parts.stdout;
@@ -1224,7 +1232,11 @@ impl WshServer {
                         match stdout.read(&mut buf).await {
                             Ok(0) | Err(_) => break,
                             Ok(n) => {
-                                if !sessions.push_output(&sid, &buf[..n]).await {
+                                read.fetch_add(n, Ordering::Relaxed);
+                                delivering.fetch_add(1, Ordering::Relaxed);
+                                let goes_on = sessions.push_output(&sid, &buf[..n]).await;
+                                delivering.fetch_sub(1, Ordering::Relaxed);
+                                if !goes_on {
                                     break;
                                 }
                             }
@@ -1233,6 +1245,7 @@ impl WshServer {
                 })
             };
             let err_task = {
+                let (read, delivering) = (read.clone(), delivering.clone());
                 let sessions = sessions.clone();
                 let sid = session_id.clone();
                 let mut stderr = parts.stderr;
@@ -1242,7 +1255,11 @@ impl WshServer {
                         match stderr.read(&mut buf).await {
                             Ok(0) | Err(_) => break,
                             Ok(n) => {
-                                if !sessions.push_stderr(&sid, &buf[..n]).await {
+                                read.fetch_add(n, Ordering::Relaxed);
+                                delivering.fetch_add(1, Ordering::Relaxed);
+                                let goes_on = sessions.push_stderr(&sid, &buf[..n]).await;
+                                delivering.fetch_sub(1, Ordering::Relaxed);
+                                if !goes_on {
                                     break;
                                 }
                             }
@@ -1274,13 +1291,21 @@ impl WshServer {
                 .unwrap_or(-1);
 
             // Everything the command wrote is already in the pipes; give the
-            // readers a moment to deliver it.
+            // readers a moment to deliver it. The time a client takes to make
+            // room for it does not count.
             let drain = std::time::Duration::from_millis(1500);
-            let _ = tokio::time::timeout(drain, async {
+            let drained = async {
                 let _ = out_task.await;
                 let _ = err_task.await;
-            })
-            .await;
+            };
+            tokio::pin!(drained);
+            let before = read.load(Ordering::Relaxed);
+            while tokio::time::timeout(drain, &mut drained).await.is_err() {
+                let more = read.load(Ordering::Relaxed) - before;
+                if delivering.load(Ordering::Relaxed) == 0 || more > MAX_PIPE_BYTES {
+                    break;
+                }
+            }
 
             info!(session_id = %session_id, code, "pipes session ended");
             sessions.finish(&session_id, code).await;
@@ -1291,7 +1316,7 @@ impl WshServer {
     /// Ends (closing the queue, so the attachment is pruned on the next
     /// push) when the connection goes away.
     fn spawn_attachment_forwarder(
-        mut rx: mpsc::UnboundedReceiver<Envelope>,
+        mut rx: AttachmentOutput,
         peer_tx: mpsc::Sender<Envelope>,
     ) {
         tokio::spawn(async move {
@@ -3762,7 +3787,7 @@ impl WshServer {
                                 // (the opener sees the output from byte 0). The
                                 // pump belongs to the session, not this
                                 // connection (see `spawn_pty_output_pump`).
-                                let (att_tx, att_rx) = mpsc::unbounded_channel();
+                                let (att_tx, att_rx) = AttachmentQueue::new();
                                 let _ = att_tx.send(Envelope {
                                     msg_type: MsgType::OpenOk,
                                     payload: Payload::OpenOk(OpenOkPayload {
