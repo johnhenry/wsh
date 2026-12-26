@@ -6,6 +6,8 @@
 
 - The JavaScript client no longer loses the end of a command's output over WebTransport (#418). The host's `Close` can overtake the last data there, most often when several commands run at once, and the session ended on it. It now ends
   when all output has arrived. If the host never ends the data stream, it ends 2 s after the last data. `onExit` can still come before the last output; `onClose` comes after it.
+- `write()` calls on an end-to-end encrypted session that are not awaited are sent in the order they were made (#425). A small one could overtake a large one, and the receiver then dropped them. `close()` sends them first too.
+- `session.close()` in the JavaScript client no longer waits for a command that still runs (#426).
 - The JavaScript client keeps what arrives before a handler is set (#420). A short command could be over before `openSession()` had returned, and its output was dropped; `exec()` could lose output in the same way. Output (up to 1 MiB; if more comes, only the first part is given and `closeReason` says so), `onExit`
   and `onClose` are now given to the first handler that is set, in the order they came. **A handler that is set after the end is therefore still called.**
 - The JavaScript client says so when the end of a command's output did not arrive (#421): `session.closeReason` is then an error with `code: 'output-incomplete'`, which `onClose` is given too, and the result of `exec()` has it as `closeReason`.

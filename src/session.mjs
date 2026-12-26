@@ -187,6 +187,8 @@ export class WshSession {
   #readDirectly = false;
   /** @type {ReadableStreamDefaultReader<Uint8Array>|null} */
   #stdoutReader = null;
+  /** Done when every encrypted frame written so far has been handed on. */
+  #sealing = Promise.resolve();
 
   /** @type {AbortController} Cancels the background data pump. */
   #abort = new AbortController();
@@ -601,11 +603,20 @@ export class WshSession {
     if (this.#stdinWriter === null) {
       throw new Error('Session not yet bound — stdin writer unavailable');
     }
+    await this.#sealInTurn(bytes, ({ nonce, ciphertext }) => this.#stdinWriter.write(encodeChunk(nonce, ciphertext)));
+  }
+
+  /**
+   * Seal `bytes` and send them, in the order of the calls: a small frame is sealed before a large one that was started first, and the
+   * receiver takes a frame that is out of turn for a replay (#425). Only the start of `send` is waited for by the next one.
+   * @private
+   */
+  async #sealInTurn(bytes, send) {
     const counter = this.#e2eSendCounter++;
-    const { nonce, ciphertext } = await sealFrame(
-      this.#e2eKey, this.#sessionId, this.#e2eSendRoleTag, counter, bytes
-    );
-    await this.#stdinWriter.write(encodeChunk(nonce, ciphertext));
+    const sealed = sealFrame(this.#e2eKey, this.#sessionId, this.#e2eSendRoleTag, counter, bytes);
+    const turn = Promise.all([sealed, this.#sealing]).then(([frame]) => ({ sent: send(frame) }));
+    this.#sealing = turn.catch(() => {});
+    await (await turn).sent;
   }
 
   /**
@@ -689,11 +700,7 @@ export class WshSession {
       if (this.#capabilities.includes('stdin-eof') && (typeof data === 'string' ? data.length === 0 : data.byteLength === 0)) return;
       if (this.#e2eKey !== null) {
         const bytes = typeof data === 'string' ? textEncoder.encode(data) : data;
-        const counter = this.#e2eSendCounter++;
-        const { nonce, ciphertext } = await sealFrame(
-          this.#e2eKey, this.#sessionId, this.#e2eSendRoleTag, counter, bytes
-        );
-        await this.#virtualBackend.writeEncrypted({ nonce, ciphertext, sessionId: this.#sessionId });
+        await this.#sealInTurn(bytes, ({ nonce, ciphertext }) => this.#virtualBackend.writeEncrypted({ nonce, ciphertext, sessionId: this.#sessionId }));
         return;
       }
       await this.#virtualBackend.write(data);
@@ -842,6 +849,9 @@ export class WshSession {
     this.#abort.abort();
     this.#clearCloseGraceTimer();
 
+    // What was written before goes first.
+    await this.#sealing;
+
     // Send CLOSE to the server (best-effort).
     try {
       await this.#transport.sendControl(
@@ -869,7 +879,9 @@ export class WshSession {
         // May already be closed or errored.
       }
 
-      // Wait for the data pump to finish.
+      // Wait for the data pump to finish. The host ends the data stream only when nothing holds the output of the command any more, and
+      // nobody wants the rest of it: it is not read to its end (#426).
+      this.#stdoutReader?.cancel().catch(() => {});
       if (this.#pumpDone) {
         await this.#pumpDone.catch(() => {});
       }
