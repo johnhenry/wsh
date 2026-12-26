@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
-use wsh_core::messages::{Envelope, ErrorPayload, MsgType, Payload};
+use wsh_core::messages::{AttachmentInfo, Envelope, ErrorPayload, MsgType, Payload};
 
 /// An attachment with more than this waiting is behind: the session's output waits for it (`SessionManager::push_output`).
 pub const MAX_WAITING_BYTES: usize = 256 * 1024;
@@ -22,21 +22,46 @@ pub const MAX_LAGGING_TOTAL: usize = 256 * 1024 * 1024;
 /// What a message costs beside its data: itself, and what the allocator adds.
 const MESSAGE_COST: usize = std::mem::size_of::<Envelope>() + 32;
 
-/// One that is waited for and has taken nothing for this long is not waited for any more, if there is another to go by.
-const MAX_WITHOUT_A_SIGN: Duration = Duration::from_secs(5);
+/// The same for one who is attached, in a roster: the entry, and three strings.
+const ENTRY_COST: usize = std::mem::size_of::<AttachmentInfo>() + 3 * 32;
+
+/// One that is waited for and has taken nothing for this long is not waited for any more, if there is another to go by. A slow client
+/// shows only now and then that it reads: it gives room in steps of half its window (512 KiB), which take 30 s at 17 KB/s.
+pub const MAX_WITHOUT_A_SIGN: Duration = Duration::from_secs(30);
 
 fn cost(envelope: &Envelope) -> usize {
     MESSAGE_COST
         + match &envelope.payload {
             Payload::SessionData(d) => d.data.len(),
+            Payload::Presence(p) => p.attachments.iter().map(entry_cost).sum(),
             _ => 0,
         }
 }
 
+fn entry_cost(entry: &AttachmentInfo) -> usize {
+    let username = entry.username.as_ref().map_or(0, String::len);
+    ENTRY_COST + entry.session_id.len() + entry.mode.len() + username
+}
+
+/// Whether it says who is attached now. (The Presence that answers an Attach has a `channel_id` in it.)
+fn is_roster(envelope: &Envelope) -> bool {
+    matches!(&envelope.payload, Payload::Presence(p) if p.attachments.iter().all(|a| a.channel_id.is_none()))
+}
+
+/// What the queue holds. Only the newest roster is kept, in the place of the first one that waits.
+#[derive(Debug)]
+enum Item {
+    Message(Envelope),
+    Roster,
+}
+
+type Roster = Arc<Mutex<Option<Envelope>>>;
+
 /// The writing end, held by the session.
 #[derive(Debug, Clone)]
 pub struct AttachmentQueue {
-    tx: mpsc::UnboundedSender<Envelope>,
+    tx: mpsc::UnboundedSender<Item>,
+    roster: Roster,
     waiting: Arc<watch::Sender<usize>>,
     cut: Arc<watch::Sender<Option<Cut>>>,
     pace: Arc<Mutex<Pace>>,
@@ -79,7 +104,8 @@ struct Pace {
 /// The reading end, held by the attachment's connection.
 #[derive(Debug)]
 pub struct AttachmentOutput {
-    rx: mpsc::UnboundedReceiver<Envelope>,
+    rx: mpsc::UnboundedReceiver<Item>,
+    roster: Roster,
     waiting: Arc<watch::Sender<usize>>,
     cut: Arc<watch::Sender<Option<Cut>>>,
     pace: Arc<Mutex<Pace>>,
@@ -94,18 +120,21 @@ impl AttachmentQueue {
         let (tx, rx) = mpsc::unbounded_channel();
         let waiting = Arc::new(watch::Sender::new(0));
         let cut = Arc::new(watch::Sender::new(None));
+        let roster = Roster::default();
         let pace = Arc::new(Mutex::new(Pace {
             last_sign: Instant::now(),
             passed_over: false,
         }));
         let queue = Self {
             tx,
+            roster: roster.clone(),
             waiting: waiting.clone(),
             cut: cut.clone(),
             pace: pace.clone(),
         };
         let output = AttachmentOutput {
             rx,
+            roster,
             waiting,
             cut,
             pace,
@@ -118,8 +147,31 @@ impl AttachmentQueue {
         if self.waiting() == 0 {
             lock(&self.pace).last_sign = Instant::now();
         }
-        self.waiting.send_modify(|n| *n += cost(&envelope));
-        self.tx.send(envelope).map_err(|_| Gone)
+        let cost = cost(&envelope);
+        self.waiting.send_modify(|n| *n += cost);
+        self.push(Item::Message(envelope), cost)
+    }
+
+    /// Queue who is attached now. One that still waits is out of date and makes room for it.
+    pub fn send_roster(&self, envelope: Envelope) -> Result<(), Gone> {
+        let mut roster = lock(&self.roster);
+        let new = cost(&envelope);
+        let old = roster.replace(envelope).as_ref().map(cost);
+        self.waiting
+            .send_modify(|n| *n = (*n + new).saturating_sub(old.unwrap_or(0)));
+        match old {
+            Some(_) => Ok(()),
+            None => self.push(Item::Roster, new).inspect_err(|_| {
+                roster.take();
+            }),
+        }
+    }
+
+    fn push(&self, item: Item, cost: usize) -> Result<(), Gone> {
+        self.tx.send(item).map_err(|_| {
+            self.waiting.send_modify(|n| *n = n.saturating_sub(cost));
+            Gone
+        })
     }
 
     pub fn waiting(&self) -> usize {
@@ -185,20 +237,24 @@ impl AttachmentQueue {
 impl AttachmentOutput {
     /// The next message; `None` once the attachment is over and all was read.
     pub async fn recv(&mut self) -> Option<Envelope> {
-        let envelope = self.rx.recv().await?;
-        self.took(&envelope);
-        Some(envelope)
+        let item = self.rx.recv().await?;
+        Some(self.took(item))
     }
 
     pub fn try_recv(&mut self) -> Option<Envelope> {
-        let envelope = self.rx.try_recv().ok()?;
-        self.took(&envelope);
-        Some(envelope)
+        let item = self.rx.try_recv().ok()?;
+        Some(self.took(item))
     }
 
-    fn took(&self, envelope: &Envelope) {
-        self.waiting.send_modify(|n| *n -= cost(envelope));
+    fn took(&self, item: Item) -> Envelope {
+        let mut roster = lock(&self.roster);
+        let envelope = match item {
+            Item::Message(envelope) => envelope,
+            Item::Roster => roster.take().expect("it is there while its item waits"),
+        };
+        self.waiting.send_modify(|n| *n -= cost(&envelope));
         lock(&self.pace).last_sign = Instant::now();
+        envelope
     }
 
     /// Pass everything on to a connection, until either is over.
@@ -229,6 +285,7 @@ impl AttachmentOutput {
                 match envelope.payload {
                     Payload::SessionData(_) => {}
                     Payload::Exit(_) if why.is_some() => {}
+                    _ if is_roster(&envelope) => {}
                     _ => kept.push(envelope),
                 }
                 next = self.try_recv();
@@ -256,10 +313,11 @@ impl AttachmentOutput {
 impl Drop for AttachmentOutput {
     fn drop(&mut self) {
         self.rx.close();
+        lock(&self.roster).take();
         self.waiting.send_replace(0);
     }
 }
 
-fn lock(pace: &Mutex<Pace>) -> std::sync::MutexGuard<'_, Pace> {
-    pace.lock().unwrap_or_else(PoisonError::into_inner)
+fn lock<T>(of: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    of.lock().unwrap_or_else(PoisonError::into_inner)
 }

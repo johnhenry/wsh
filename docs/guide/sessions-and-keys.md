@@ -62,14 +62,16 @@ terminal (`kind: 'pty'`) goes on after the gap with what comes once the handler 
 `'output-incomplete'` also when `onData` is never set, unless the session is read with `read()`. For a missing `onStderr` it is only said once the handler is set.
 
 On the Rust `wsh-server` a command waits when its output is not read, as over `ssh`. When several clients are attached, one of them sets the pace: a client
-that may type, one of the user who owns the session if there is any. Among several it is the one that attached first. If it reads slowly, the command is slow. It is never detached for that.
+that may type, one of the user who owns the session if there is any. Among several it is the one that attached first. If it reads slowly, the command is slow. It is not detached for that, except in the case of two clients below.
 
 Nobody waits for the others: read-only clients, and further ones that may type. One that is more than 32 MiB behind is detached. It gets a server error that says
 why (`client.onError`), and its session closes without an exit status. It can attach again and begins with the output that the session retains. When more than
-256 MiB wait for such clients on the whole server, the one that is furthest behind is detached. With only read-only clients attached, or nobody, the command runs on.
+256 MiB of output wait for such clients and for clients of sessions that are over, on the whole server, the one that is furthest behind is detached. (That counts what waits in the server itself. What a connection
+has already taken over comes on top: up to about 10 MiB for each connection that does not read.) With only read-only clients attached, or nobody, the command runs on.
 
 A client whose machine sleeps or has lost its network is still attached. If it sets the pace, it holds a command with much output up. When it has taken nothing for
-5 s and the same user has another client attached that may type, that one sets the pace until the first has caught up. Otherwise the command waits until TCP gives up: about 15
+30 s and the same user has another client attached that may type, that one sets the pace until the first has caught up; the first is then one of those that nobody waits
+for. (A client on a link of less than about 17 KB/s can look like that too.) Otherwise the command waits until TCP gives up: about 15
 minutes on Linux when data was on its way, and about 2 hours when none was (keepalive, the system's settings). Closing the client, or detaching, lets
 the command go on at once.
 

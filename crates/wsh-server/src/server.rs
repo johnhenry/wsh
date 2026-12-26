@@ -1157,6 +1157,7 @@ impl WshServer {
             }
             Err(AttachError::NotFound) => error(3, format!("session not found: {session_id}")),
             Err(AttachError::Gap(message)) => error(4, message),
+            Err(AttachError::Full(message)) => error(3, message),
         }
     }
 
