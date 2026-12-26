@@ -4,16 +4,18 @@
 //! and garbage collection of expired/idle sessions.
 
 use super::input::{Input, InputChannel};
-use super::output_queue::{AttachmentQueue, HeldUp, MAX_WAITING_BESIDE_OTHERS, MAX_WAITING_BYTES};
+use super::output_queue::{
+    AttachmentQueue, Rest, MAX_LAGGING, MAX_LAGGING_TOTAL, MAX_WAITING_BESIDE_OTHERS,
+    MAX_WAITING_BYTES,
+};
 use super::pipes::{PipeHandle, SessionIo, TOO_MUCH_INPUT};
 use super::pty::PtyHandle;
 use super::recording::{RecordingEvent, SessionRecorder};
 use super::ring_buffer::RingBuffer;
 use crate::auth::permissions::KeyPermissions;
-use futures_util::future::select_all;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 use tokio::sync::RwLock;
 use tracing::{debug, info, warn};
@@ -26,10 +28,7 @@ const DEFAULT_RING_BUFFER_SIZE: usize = 256 * 1024;
 /// Replay is sent in chunks of at most this many bytes.
 const REPLAY_CHUNK_BYTES: usize = 16 * 1024;
 
-/// How long, all told, one attachment may hold up others that have read everything. Past it that attachment is ended.
-const MAX_HOLDING_UP: std::time::Duration = std::time::Duration::from_secs(5);
-
-/// How often a wait for an attachment looks at who else is attached.
+/// How often a wait for an attachment looks at who is attached.
 const LOOK_AGAIN: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// Writers whose input count a session remembers; beyond it the longest
@@ -112,9 +111,6 @@ pub struct Session {
     /// fanned out to all of them; the session keeps running, and keeps
     /// filling `ring_buffer`, with none.
     pub attachments: Vec<Attachment>,
-    /// How long the attachments, and those of late, have held others up, and
-    /// whose they are: who leaves and comes back starts where it was.
-    pub held_up: Vec<(String, HeldUp)>,
     /// Who has typed into this session, the longest unused first.
     pub writers: Vec<InputWriter>,
     /// Set once the process has ended while nobody was attached: the record
@@ -144,6 +140,8 @@ pub struct SessionManager {
     max_sessions: usize,
     default_ttl: u64,
     default_idle_timeout: u64,
+    /// Clients that still read output of sessions that are over.
+    rests: Mutex<Vec<Rest>>,
 }
 
 impl SessionManager {
@@ -154,6 +152,7 @@ impl SessionManager {
             max_sessions,
             default_ttl,
             default_idle_timeout,
+            rests: Mutex::default(),
         }
     }
 
@@ -215,7 +214,6 @@ impl SessionManager {
             created_at: now,
             last_activity: now,
             attachments: Vec::new(),
-            held_up: Vec::new(),
             writers: Vec::new(),
             exit_code: None,
             ttl_secs: self.default_ttl,
@@ -279,7 +277,6 @@ impl SessionManager {
             .get_mut(session_id)
             .ok_or_else(|| WshError::SessionNotFound(session_id.to_string()))?;
         take_writer(session, &mut att, writer_id);
-        keep_held_up(session, &mut att);
         session.attachments.push(att);
         session.last_activity = Instant::now();
         Ok(())
@@ -363,7 +360,6 @@ impl SessionManager {
             return Ok(from);
         }
 
-        keep_held_up(session, &mut att);
         session.attachments.push(att);
         broadcast_presence(session, session_id, Some(session.attachments.len() - 1));
         info!(
@@ -439,9 +435,9 @@ impl SessionManager {
         let session = sessions
             .get_mut(session_id)
             .ok_or_else(|| WshError::SessionNotFound(session_id.to_string()))?;
-        session
-            .attachments
-            .retain(|a| !(a.conn_id == conn_id && a.channel_id == channel_id));
+        detach(session, |a| {
+            a.conn_id == conn_id && a.channel_id == channel_id
+        });
         session.last_activity = Instant::now();
         broadcast_presence(session, session_id, None);
         info!(
@@ -460,7 +456,7 @@ impl SessionManager {
             .get_mut(session_id)
             .ok_or_else(|| WshError::SessionNotFound(session_id.to_string()))?;
         let before = session.attachments.len();
-        session.attachments.retain(|a| a.conn_id != conn_id);
+        detach(session, |a| a.conn_id == conn_id);
         let held = before - session.attachments.len();
         session.last_activity = Instant::now();
         if held > 0 {
@@ -475,7 +471,7 @@ impl SessionManager {
         let mut sessions = self.sessions.write().await;
         for (id, session) in sessions.iter_mut() {
             let before = session.attachments.len();
-            session.attachments.retain(|a| a.conn_id != Some(conn_id));
+            detach(session, |a| a.conn_id == Some(conn_id));
             if session.attachments.len() != before {
                 session.last_activity = Instant::now();
                 broadcast_presence(session, id, None);
@@ -488,9 +484,9 @@ impl SessionManager {
     /// `seq`) and delivered to every attached channel. Returns `false` once
     /// the session no longer exists.
     ///
-    /// Returns only when everyone attached has room for more, so that the
-    /// process waits for a client that does not read, as with ssh, and what
-    /// waits here is bounded. See `wait_for_room` for more than one client.
+    /// Returns only when the one who sets the pace (see `pace_setter`) has
+    /// room for more, so that the process waits for a client that does not
+    /// read, as with ssh, and what waits here is bounded.
     pub async fn push_output(&self, session_id: &str, data: &[u8]) -> bool {
         let mut sessions = self.sessions.write().await;
         let Some(session) = sessions.get_mut(session_id) else {
@@ -502,88 +498,101 @@ impl SessionManager {
         session
             .attachments
             .retain(|a| a.tx.send(session_data(a.channel_id, data)).is_ok());
+        self.cut_off_lagging(&mut sessions, session_id);
         drop(sessions);
         self.wait_for_room(session_id).await
     }
 
-    /// Wait until no attachment is behind. The time in which one is waited
-    /// for while another has nothing left to read is added up, and goes down
-    /// again in all other time; past [`MAX_HOLDING_UP`] that attachment has
-    /// not kept up and is ended: it hears `Close` after all that is queued
-    /// for it, and the others go on. One that is alone, or as slow as all
-    /// others, is waited for however long it takes. With nobody attached there
-    /// is nothing to wait for. Returns `false` once the session no longer
-    /// exists.
+    /// Wait until the one who sets the pace is not behind. That can become
+    /// another one meanwhile, or nobody. Returns `false` once the session no
+    /// longer exists.
     async fn wait_for_room(&self, session_id: &str) -> bool {
-        let mut waited: Vec<AttachmentQueue> = {
-            let sessions = self.sessions.read().await;
-            let Some(session) = sessions.get(session_id) else {
-                return false;
-            };
-            let limit = limit_of(session);
-            let queues = session.attachments.iter().map(|a| &a.tx);
-            queues.filter(|q| q.is_behind(limit)).cloned().collect()
-        };
+        let mut waited: Option<AttachmentQueue> = None;
         loop {
             let limit;
-            let others: Vec<AttachmentQueue> = {
+            let queue = {
                 let sessions = self.sessions.read().await;
                 let Some(session) = sessions.get(session_id) else {
                     return false;
                 };
                 limit = limit_of(session);
-                let queues = || session.attachments.iter().map(|a| &a.tx);
-                waited.retain(|w| !w.has_room(limit) && queues().any(|q| q.is_same(w)));
-                let others = queues().filter(|q| !q.is_closed());
-                let others = others.filter(|q| !waited.iter().any(|w| q.is_same(w)));
-                others.cloned().collect()
-            };
-            if waited.is_empty() {
-                return true;
-            }
-            let since = tokio::time::Instant::now();
-            let holding_up = others.iter().any(|q| q.is_idle());
-            let room = select_all(waited.iter().map(|w| Box::pin(w.room(limit))));
-            let idle = async {
-                if holding_up || others.is_empty() {
-                    std::future::pending().await
-                } else {
-                    select_all(others.iter().map(|q| Box::pin(q.idle()))).await
+                match pace_setter(session) {
+                    Some(a) => a.tx.clone(),
+                    None => return true,
                 }
             };
+            let goes_on = match &waited {
+                Some(w) if w.is_same(&queue) => queue.has_room(limit),
+                _ => !queue.is_behind(limit),
+            };
+            if goes_on {
+                return true;
+            }
             tokio::select! {
-                _ = room => {}
-                _ = idle => {}
+                () = queue.room(limit) => {}
                 // Who is attached is looked at again now and then.
                 () = tokio::time::sleep(LOOK_AGAIN) => {}
             }
-            if !holding_up {
-                continue;
-            }
-            for w in &waited {
-                if w.held_up(Some(since)) > MAX_HOLDING_UP && !w.has_room(limit) {
-                    self.end_slow_attachment(session_id, w).await;
-                }
-            }
+            waited = Some(queue);
         }
     }
 
-    async fn end_slow_attachment(&self, session_id: &str, queue: &AttachmentQueue) {
-        let mut sessions = self.sessions.write().await;
-        let Some(session) = sessions.get_mut(session_id) else {
+    /// Nobody waits for those who do not set the pace. Of session `id`, those
+    /// who are too far behind are cut off; and if too much waits for all of
+    /// them on the server, whoever is furthest behind, wherever it is.
+    fn cut_off_lagging(&self, sessions: &mut HashMap<String, Session>, id: &str) {
+        let Some(session) = sessions.get_mut(id) else {
             return;
         };
-        let Some(at) = session.attachments.iter().position(|a| a.tx.is_same(queue)) else {
+        let behind: usize = lagging(session).map(|a| a.tx.waiting()).sum();
+        if behind <= MAX_WAITING_BESIDE_OTHERS {
             return;
-        };
-        let ended = session.attachments.remove(at);
-        let _ = ended.tx.send(close_envelope(ended.channel_id));
-        warn!(
-            session_id,
-            conn_id = ended.conn_id,
-            "ending an attachment that has not kept up while others had"
-        );
-        broadcast_presence(session, session_id, None);
+        }
+        let too_far: Vec<AttachmentQueue> = lagging(session)
+            .filter(|a| a.tx.waiting() > MAX_LAGGING)
+            .map(|a| a.tx.clone())
+            .collect();
+        for queue in too_far {
+            cut_off(session, &queue);
+        }
+        self.keep_to_the_total(sessions);
+    }
+
+    /// `session` is over: what its clients still have to read stays in the total.
+    fn count_rests_of(&self, session: &Session) {
+        let mut rests = self.rests.lock().unwrap_or_else(PoisonError::into_inner);
+        rests.retain(|r| r.waiting() > 0);
+        let new = lagging(session).map(|a| a.tx.rest());
+        rests.extend(new.filter(|r| r.waiting() > 0));
+    }
+
+    fn keep_to_the_total(&self, sessions: &mut HashMap<String, Session>) {
+        let mut rests = self.rests.lock().unwrap_or_else(PoisonError::into_inner);
+        rests.retain(|r| r.waiting() > 0);
+        let all = sessions.values().flat_map(lagging);
+        let mut total: usize = all.map(|a| a.tx.waiting()).sum();
+        total += rests.iter().map(Rest::waiting).sum::<usize>();
+        while total > MAX_LAGGING_TOTAL {
+            let of_live = sessions
+                .iter()
+                .flat_map(|(id, s)| lagging(s).map(move |a| (a.tx.waiting(), id, &a.tx)))
+                .max_by_key(|(waiting, ..)| *waiting);
+            let of_rests = (0..rests.len()).max_by_key(|i| rests[*i].waiting());
+            match (of_live, of_rests) {
+                (live, Some(i)) if live.is_none_or(|(n, ..)| rests[i].waiting() >= n) => {
+                    let rest = rests.swap_remove(i);
+                    total = total.saturating_sub(rest.waiting());
+                    rest.cut(why_cut_off("a session that is over", rest.waiting()));
+                }
+                (Some((n, id, queue)), _) => {
+                    total = total.saturating_sub(n);
+                    let (id, queue) = (id.clone(), queue.clone());
+                    let session = sessions.get_mut(&id).expect("just found");
+                    cut_off(session, &queue);
+                }
+                (None, _) => return,
+            }
+        }
     }
 
     /// stderr of a pipes session: delivered only to the opener's connection,
@@ -604,6 +613,7 @@ impl SessionManager {
                 let _ = a.tx.send(session_data(stderr_channel, data));
             }
         }
+        self.cut_off_lagging(&mut sessions, session_id);
         drop(sessions);
         self.wait_for_room(session_id).await
     }
@@ -618,6 +628,7 @@ impl SessionManager {
         };
         session.last_activity = Instant::now();
         let mut heard = false;
+        self.count_rests_of(session);
         for a in session.attachments.drain(..) {
             heard |= a.tx.send(exit_envelope(a.channel_id, code)).is_ok();
             let _ = a.tx.send(close_envelope(a.channel_id));
@@ -650,7 +661,8 @@ impl SessionManager {
     /// Remove a session (called after process exits or forced cleanup).
     pub async fn remove(&self, session_id: &str) -> WshResult<()> {
         let mut sessions = self.sessions.write().await;
-        if sessions.remove(session_id).is_some() {
+        if let Some(session) = sessions.remove(session_id) {
+            self.count_rests_of(&session);
             info!(session_id, "session removed");
             Ok(())
         } else {
@@ -696,6 +708,7 @@ impl SessionManager {
             // TTL exceeded
             if age > session.ttl_secs {
                 warn!(session_id = %id, age_secs = age, "session expired (TTL)");
+                self.count_rests_of(session);
                 removed.push(id.clone());
                 return false;
             }
@@ -757,27 +770,56 @@ fn roster_entry(session_id: &str) -> impl Fn(&Attachment) -> AttachmentInfo + '_
     }
 }
 
-/// A user that comes back to the session goes on with the time for which its
-/// earlier attachment held others up: leaving does not make it nothing.
-fn keep_held_up(session: &mut Session, att: &mut Attachment) {
-    let live = &session.attachments;
-    let gone = |h: &HeldUp| {
-        let mut open = live.iter().filter(|a| !a.tx.is_closed());
-        !open.any(|a| a.tx.held_up_count().is_same(h))
+/// Whom the process waits for: a client that reads slowly slows the process
+/// down, as a terminal does. That is one who controls the session: of the user
+/// it belongs to, or, when none of these is attached, of another one. Among
+/// several it is the one who came first; but one that takes nothing at all for
+/// a while (its machine sleeps) is passed over until it has caught up. Nobody
+/// is waited for when only viewers are attached.
+fn pace_setter(session: &Session) -> Option<&Attachment> {
+    let limit = limit_of(session);
+    let all = session.attachments.iter();
+    let controls = all.filter(|a| a.mode == "control" && !a.tx.is_closed());
+    let (owners, guests): (Vec<_>, Vec<_>) = controls.partition(|a| a.username == session.username);
+    let ranked = if owners.is_empty() { guests } else { owners };
+    let awake = ranked.iter().find(|a| !a.tx.is_passed_over(limit));
+    awake.or(ranked.first()).copied()
+}
+
+/// Everybody else.
+fn lagging(session: &Session) -> impl Iterator<Item = &Attachment> {
+    let first = pace_setter(session).map(|a| a.tx.clone());
+    let all = session.attachments.iter();
+    all.filter(move |a| !first.as_ref().is_some_and(|f| a.tx.is_same(f)))
+}
+
+fn why_cut_off(what: &str, behind: usize) -> String {
+    let mib = behind / (1024 * 1024);
+    format!("detached from {what}: {mib} MiB of its output waited for this client, which did not keep up")
+}
+
+fn cut_off(session: &mut Session, queue: &AttachmentQueue) {
+    let mut all = session.attachments.iter();
+    let Some(at) = all.position(|a| a.tx.is_same(queue)) else {
+        return;
     };
-    session
-        .held_up
-        .retain(|(_, h)| !gone(h) || !h.left().is_zero());
-    let mine = session
-        .held_up
-        .iter()
-        .filter(|(user, _)| *user == att.username);
-    match mine.filter(|(_, h)| gone(h)).max_by_key(|(_, h)| h.left()) {
-        Some((_, held_up)) => att.tx.take_over(held_up.clone()),
-        None => session
-            .held_up
-            .push((att.username.clone(), att.tx.held_up_count().clone())),
-    }
+    let a = session.attachments.remove(at);
+    let (id, behind) = (session.id.clone(), a.tx.waiting());
+    let _ = a.tx.send(close_envelope(a.channel_id));
+    a.tx.cut(Some(why_cut_off(&format!("session {id}"), behind)));
+    warn!(session_id = %id, conn_id = a.conn_id, behind, "cutting off a client that has not kept up");
+    broadcast_presence(session, &id, None);
+}
+
+/// Remove the attachments that `leaves` picks. What still waits for them is not sent.
+fn detach(session: &mut Session, leaves: impl Fn(&Attachment) -> bool) {
+    session.attachments.retain(|a| {
+        let leaves = leaves(a);
+        if leaves {
+            a.tx.cut(None);
+        }
+        !leaves
+    });
 }
 
 /// `att` types for writer `id` from now on. If the session knows the writer,
@@ -807,6 +849,7 @@ fn take_writer(session: &mut Session, att: &mut Attachment, id: Option<&str>) ->
         let replaced = types_for(a, &writer.count);
         if replaced {
             let _ = a.tx.send(close_envelope(a.channel_id));
+            a.tx.cut(None); // the writer has said how far it got
         }
         !replaced
     });
@@ -1235,137 +1278,271 @@ mod tests {
         assert_eq!(produced(mgr, id).await, 4 * MIB);
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn one_that_does_not_read_is_ended_when_another_does() {
-        let mgr = Arc::new(SessionManager::new(8, 3600, 3600));
-        let id = session_with_output(&mgr, b"").await;
-        let (stuck, mut stuck_rx) = attachment(1, "control");
-        let (reads, mut reads_rx) = attachment(2, "readonly");
-        mgr.add_attachment(&id, stuck, None).await.unwrap();
-        mgr.add_attachment(&id, reads, None).await.unwrap();
-        let reader = tokio::spawn(async move {
-            let mut got = 0;
-            while got < 12 * MIB - 128 * 1024 {
-                if let Payload::SessionData(d) = reads_rx.recv().await.unwrap().payload {
-                    got += d.data.len();
+    /// Attach a client of `user`, to a connection that takes `rate` bytes a second (0: nothing at all). What it gets: bytes, and the other messages.
+    async fn client(
+        mgr: &SessionManager,
+        id: &str,
+        channel: u32,
+        mode: &str,
+        user: &str,
+        rate: f64,
+    ) -> Arc<Mutex<(usize, Vec<Envelope>)>> {
+        let (mut att, rx) = attachment(channel, mode);
+        att.username = user.into();
+        mgr.attach_with_replay(id, att, None, None).await.unwrap();
+        let (to, mut connection) = tokio::sync::mpsc::channel(4);
+        tokio::spawn(rx.forward(to));
+        let got = Arc::new(Mutex::new((0, Vec::new())));
+        let all = got.clone();
+        tokio::spawn(async move {
+            if rate == 0.0 {
+                return std::future::pending::<()>().await;
+            }
+            while let Some(envelope) = connection.recv().await {
+                let Payload::SessionData(d) = &envelope.payload else {
+                    all.lock().unwrap().1.push(envelope);
+                    continue;
+                };
+                all.lock().unwrap().0 += d.data.len();
+                if rate.is_finite() {
+                    let time = d.data.len() as f64 / rate;
+                    tokio::time::sleep(std::time::Duration::from_secs_f64(time)).await;
                 }
             }
-            reads_rx
         });
-        // It may be some way behind, and nobody waits for it.
-        let start = tokio::time::Instant::now();
-        pump(&mgr, &id, 4 * MIB - 128 * 1024).await;
-        assert!(start.elapsed().as_millis() < 100, "{:?}", start.elapsed());
-        assert_eq!(mgr.list().await[0].attached_count, 2);
-        // Then it is waited for, as long as the others have waited 5 s for it, and ended.
-        pump(&mgr, &id, 8 * MIB).await;
-        assert_eq!(start.elapsed().as_secs(), 5);
-        let _reads_rx = reader.await.unwrap();
-        assert_eq!(mgr.list().await[0].attached_count, 1);
-        let (_, data, rest) = drain(&mut stuck_rx);
-        assert!((3 * MIB..=4 * MIB).contains(&data.len()), "{}", data.len());
-        assert_eq!(rest, vec![MsgType::Close]);
+        got
     }
 
-    /// Take what arrives, `rate` bytes a second.
-    async fn read_at(mut rx: AttachmentOutput, rate: f64) {
-        while let Some(envelope) = rx.recv().await {
-            if let Payload::SessionData(d) = envelope.payload {
-                tokio::time::sleep(std::time::Duration::from_secs_f64(
-                    d.data.len() as f64 / rate,
-                ))
-                .await;
+    async fn attached(mgr: &SessionManager, id: &str) -> Vec<u32> {
+        let sessions = mgr.sessions.read().await;
+        sessions[id]
+            .attachments
+            .iter()
+            .map(|a| a.channel_id)
+            .collect()
+    }
+
+    /// Everything that waits for clients, of sessions that are over too.
+    async fn waiting(mgr: &SessionManager) -> usize {
+        let sessions = mgr.sessions.read().await;
+        let live = sessions.values().flat_map(|s| &s.attachments);
+        let live: usize = live.map(|a| a.tx.waiting()).sum();
+        let rests = mgr.rests.lock().unwrap();
+        live + rests.iter().map(Rest::waiting).sum::<usize>()
+    }
+
+    async fn secs_to_pump(mgr: &SessionManager, id: &str, total: usize) -> f64 {
+        let start = tokio::time::Instant::now();
+        pump(mgr, id, total).await;
+        start.elapsed().as_secs_f64()
+    }
+
+    async fn manager_with_session() -> (Arc<SessionManager>, String) {
+        let mgr = Arc::new(SessionManager::new(8, 3600, 3600));
+        let id = session_with_output(&mgr, b"").await;
+        (mgr, id)
+    }
+
+    const FAST: f64 = f64::INFINITY;
+
+    #[tokio::test(start_paused = true)]
+    async fn nobody_waits_for_a_viewer_and_it_is_cut_off_with_a_reason() {
+        for rate in [0.0, 6e3] {
+            let (mgr, id) = manager_with_session().await;
+            let owner = client(&mgr, &id, 1, "control", "alice", FAST).await;
+            let viewer = client(&mgr, &id, 2, "readonly", "bob", rate).await;
+            assert!(secs_to_pump(&mgr, &id, 30 * MIB).await < 0.1);
+            assert_eq!(attached(&mgr, &id).await, [1, 2]);
+            pump(&mgr, &id, 4 * MIB).await;
+            assert_eq!(attached(&mgr, &id).await, [1]);
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            assert!(waiting(&mgr).await == 0, "what waited for it is dropped");
+            assert_eq!(owner.lock().unwrap().0, 34 * MIB);
+            if rate > 0.0 {
+                let viewer = viewer.lock().unwrap();
+                let [.., why, close] = &viewer.1[..] else {
+                    panic!("{:?}", viewer.1)
+                };
+                assert!(matches!(&why.payload, Payload::Error(e)
+                    if e.message.contains("did not keep up") && e.message.contains(&id)));
+                assert_eq!(close.msg_type, MsgType::Close);
             }
         }
     }
 
-    /// Two clients that read `rates` bytes a second, and a program that writes `bursts` times 1 MiB, `pause` apart. Who is left?
-    async fn left_of_two(rates: [f64; 2], bursts: usize, pause: u64) -> (usize, u64) {
-        let mgr = Arc::new(SessionManager::new(8, 3600, 3600));
-        let id = session_with_output(&mgr, b"").await;
-        for (channel, rate) in (1..).zip(rates) {
-            let (att, rx) = attachment(channel, "readonly");
-            mgr.add_attachment(&id, att, None).await.unwrap();
-            tokio::spawn(read_at(rx, rate));
-        }
-        let start = tokio::time::Instant::now();
-        for _ in 0..bursts {
-            pump(&mgr, &id, MIB).await;
-            tokio::time::sleep(std::time::Duration::from_secs(pause)).await;
-        }
-        let left = mgr.list().await[0].attached_count as usize;
-        (left, start.elapsed().as_secs())
+    #[tokio::test(start_paused = true)]
+    async fn the_owner_sets_the_pace_and_stays_however_fast_a_viewer_is() {
+        let (mgr, id) = manager_with_session().await;
+        let owner = client(&mgr, &id, 1, "control", "alice", 1e5).await;
+        let viewer = client(&mgr, &id, 2, "readonly", "bob", FAST).await;
+        let secs = secs_to_pump(&mgr, &id, 20 * MIB).await;
+        assert!((150.0..220.0).contains(&secs), "{secs} s");
+        assert_eq!(attached(&mgr, &id).await, [1, 2]);
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        assert_eq!(viewer.lock().unwrap().0, 20 * MIB);
+        assert_eq!(owner.lock().unwrap().0, 20 * MIB);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn one_that_takes_little_by_little_does_not_hold_the_others_up_for_long() {
-        let (left, secs) = left_of_two([6e3, 1e9], 20, 0).await;
-        assert_eq!(left, 1);
-        assert!((5..12).contains(&secs), "{secs} s");
-        // Faster, but far slower than the other all the time.
-        assert_eq!(left_of_two([4e5, 1e9], 20, 0).await.0, 1);
+    async fn another_user_who_may_type_is_no_more_waited_for_than_a_viewer() {
+        let (mgr, id) = manager_with_session().await;
+        // It was there first, too.
+        let _guest = client(&mgr, &id, 1, "control", "bob", 0.0).await;
+        let _owner = client(&mgr, &id, 2, "control", "alice", FAST).await;
+        assert!(secs_to_pump(&mgr, &id, 40 * MIB).await < 0.1);
+        assert_eq!(attached(&mgr, &id).await, [2]);
+        // Once the owner has gone it sets the pace.
+        let guest = client(&mgr, &id, 3, "control", "bob", 1e6).await;
+        detach(mgr.sessions.write().await.get_mut(&id).unwrap(), |a| {
+            a.channel_id == 2
+        });
+        let secs = secs_to_pump(&mgr, &id, 20 * MIB).await;
+        assert!((15.0..25.0).contains(&secs), "{secs} s");
+        assert_eq!(attached(&mgr, &id).await, [3]);
+        assert!(guest.lock().unwrap().0 > 15 * MIB);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn one_that_comes_back_does_not_get_all_the_time_again() {
-        let mgr = Arc::new(SessionManager::new(8, 3600, 3600));
-        let id = session_with_output(&mgr, b"").await;
+    async fn an_owner_whose_machine_sleeps_holds_up_its_second_one_for_5_s_once() {
+        let (mgr, id) = manager_with_session().await;
+        let _asleep = client(&mgr, &id, 1, "control", "alice", 0.0).await;
+        let _here = client(&mgr, &id, 2, "control", "alice", FAST).await;
+        let secs = secs_to_pump(&mgr, &id, 20 * MIB).await;
+        assert!((5.0..8.0).contains(&secs), "{secs} s");
+        assert_eq!(attached(&mgr, &id).await, [1, 2]);
+        assert!(secs_to_pump(&mgr, &id, 20 * MIB).await < 0.1);
+        assert_eq!(attached(&mgr, &id).await, [2]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_owner_whose_machine_sleeps_is_not_cut_off_because_of_a_guest() {
+        let (mgr, id) = manager_with_session().await;
+        let _asleep = client(&mgr, &id, 1, "control", "alice", 0.0).await;
+        let _guest = client(&mgr, &id, 2, "control", "bob", FAST).await;
+        let _viewer = client(&mgr, &id, 3, "readonly", "bob", FAST).await;
+        let wait = std::time::Duration::from_secs(600);
+        let more = pump(&mgr, &id, 40 * MIB);
+        assert!(tokio::time::timeout(wait, more).await.is_err(), "it waits");
+        assert_eq!(attached(&mgr, &id).await, [1, 2, 3]);
+        assert!(waiting(&mgr).await <= 5 * MIB);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn very_many_viewers_that_are_each_a_little_behind_are_limited_too() {
+        let (mgr, id) = manager_with_session().await;
+        for channel in 1..=200 {
+            let _ = client(&mgr, &id, channel, "readonly", "bob", 0.0).await;
+        }
+        let mut most = 0;
+        for _ in 0..12 {
+            pump(&mgr, &id, MIB / 4).await;
+            most = most.max(waiting(&mgr).await);
+        }
+        assert!((200 * MIB..=265 * MIB).contains(&most), "{most}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_owner_that_was_passed_over_is_waited_for_again_when_it_has_caught_up() {
+        let (mgr, id) = manager_with_session().await;
         let (att, mut rx) = attachment(1, "control");
         mgr.add_attachment(&id, att, None).await.unwrap();
-        tokio::spawn(async move { while rx.recv().await.is_some() {} });
-        let mut gone = Vec::new();
-        // `user` comes and takes nothing. For how many ms is the program held up?
-        let mut held = async |user: &str, channel: u32| {
-            let (mut att, rx) = attachment(channel, "readonly");
-            att.username = user.into();
-            mgr.attach_with_replay(&id, att, None, None).await.unwrap();
-            gone.push(rx);
-            let start = tokio::time::Instant::now();
-            pump(&mgr, &id, 8 * MIB).await;
-            assert_eq!(mgr.list().await[0].attached_count, 1);
-            start.elapsed().as_millis()
+        let _other = client(&mgr, &id, 2, "control", "alice", FAST).await;
+        pump(&mgr, &id, 10 * MIB).await;
+        let first = async || {
+            let sessions = mgr.sessions.read().await;
+            pace_setter(&sessions[&id]).unwrap().channel_id
         };
-        assert!((5000..5500).contains(&held("bob", 2).await));
-        for channel in 3..8 {
-            assert!(held("bob", channel).await < 500);
-        }
-        assert!(held("carol", 20).await >= 5000, "another user has its own");
-        // It goes down again as for one that stays.
-        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-        assert!(held("bob", 21).await >= 5000);
-        // Nor does it help to leave before the end.
-        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-        let (mut att, rx) = attachment(22, "readonly");
-        att.username = "bob".into();
-        mgr.attach_with_replay(&id, att, None, None).await.unwrap();
-        let leaves = async {
-            tokio::time::sleep(std::time::Duration::from_secs(4)).await;
-            drop(rx);
-        };
-        tokio::join!(pump(&mgr, &id, 8 * MIB), leaves);
-        assert!((800..1600).contains(&held("bob", 23).await));
-        assert!(mgr.sessions.read().await[&id].held_up.len() < 5);
+        assert_eq!(first().await, 2);
+        rx.recv().await.unwrap();
+        assert_eq!(first().await, 2, "it is still far behind");
+        while rx.try_recv().is_some() {}
+        assert_eq!(first().await, 1);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn neither_do_two() {
-        let mgr = Arc::new(SessionManager::new(8, 3600, 3600));
+    async fn with_only_viewers_the_program_goes_on() {
+        let (mgr, id) = manager_with_session().await;
+        let _stuck = client(&mgr, &id, 1, "readonly", "bob", 0.0).await;
+        let reads = client(&mgr, &id, 2, "readonly", "carol", FAST).await;
+        for _ in 0..20 {
+            pump(&mgr, &id, 5 * MIB).await;
+            assert!(waiting(&mgr).await <= 40 * MIB);
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+        assert_eq!(attached(&mgr, &id).await, [2]);
+        assert_eq!(reads.lock().unwrap().0, 100 * MIB);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn there_is_a_limit_for_all_viewers_of_all_sessions_together() {
+        // A session whose last client was cut off is kept for one that comes back.
+        let mgr = SessionManager::new(100, 3600, 3600);
         let id = session_with_output(&mgr, b"").await;
-        for (channel, rate) in [(1, 6e3), (2, 6e3), (3, 1e9)] {
-            let (att, rx) = attachment(channel, "readonly");
-            mgr.add_attachment(&id, att, None).await.unwrap();
-            tokio::spawn(read_at(rx, rate));
+        let other = session_with_output(&mgr, b"").await;
+        for (i, id) in [&id, &other].into_iter().enumerate() {
+            let first = i as u32 * 100;
+            let _ = client(&mgr, id, first, "control", "alice", FAST).await;
+            for channel in 1..=20 {
+                let _ = client(&mgr, id, first + channel, "readonly", "bob", 0.0).await;
+            }
         }
-        pump(&mgr, &id, 20 * MIB).await;
-        assert_eq!(mgr.list().await[0].attached_count, 1);
+        let mut most = 0;
+        for _ in 0..10 {
+            pump(&mgr, &id, MIB).await;
+            pump(&mgr, &other, MIB).await;
+            most = most.max(waiting(&mgr).await);
+        }
+        assert!((200 * MIB..=265 * MIB).contains(&most), "{most}");
+        assert!(attached(&mgr, &id).await.contains(&0));
+        assert!(attached(&mgr, &other).await.contains(&100));
+        // Nor does it help to end the sessions, and to begin others.
+        for channel in 0..12 {
+            let id = session_with_output(&mgr, b"").await;
+            let _ = client(&mgr, &id, 1000 + channel, "readonly", "bob", 0.0).await;
+            pump(&mgr, &id, 30 * MIB).await;
+            match channel % 2 {
+                0 => mgr.finish(&id, 0).await,
+                _ => mgr.remove(&id).await.unwrap(),
+            }
+            assert!(waiting(&mgr).await <= 265 * MIB);
+        }
     }
 
     #[tokio::test(start_paused = true)]
-    async fn slow_links_that_keep_up_all_told_stay() {
-        // Much output at once, now and then, over 200 kB/s: 4 s behind, and time to catch up.
-        assert_eq!(left_of_two([2e5, 1e9], 20, 10).await.0, 2);
-        // Two alike: neither holds the other up.
-        assert_eq!(left_of_two([2e4, 1.8e4], 20, 0).await.0, 2);
+    async fn one_that_was_cut_off_can_attach_again_and_costs_nobody_time() {
+        let (mgr, id) = manager_with_session().await;
+        let _owner = client(&mgr, &id, 1, "control", "alice", FAST).await;
+        for channel in 2..8 {
+            // In the middle of the output it begins with what is retained.
+            let viewer = client(&mgr, &id, channel, "readonly", "bob", 1e5).await;
+            assert!(secs_to_pump(&mgr, &id, 36 * MIB).await < 0.1);
+            assert_eq!(attached(&mgr, &id).await, [1]);
+            let own = viewer.lock().unwrap().1[0].payload.clone();
+            assert!(
+                matches!(own, Payload::Presence(p) if p.attachments[0].channel_id == Some(channel))
+            );
+        }
+        assert!(waiting(&mgr).await <= MIB);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_waits_for_one_that_leaves_is_dropped() {
+        let (mgr, id) = manager_with_session().await;
+        let _owner = client(&mgr, &id, 1, "control", "alice", FAST).await;
+        let (att, rx) = attachment(2, "readonly");
+        mgr.attach_with_replay(&id, att, None, None).await.unwrap();
+        let (to, mut connection) = tokio::sync::mpsc::channel(1);
+        let forwarding = tokio::spawn(rx.forward(to));
+        pump(&mgr, &id, 20 * MIB).await;
+        mgr.detach_channel(&id, Some(7), 2).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert!(waiting(&mgr).await < MIB);
+        let mut left = 0;
+        while connection.recv().await.is_some() {
+            left += 1;
+        }
+        assert!(left < 10, "{left} messages were still sent");
+        forwarding.await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]
