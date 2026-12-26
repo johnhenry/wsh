@@ -161,6 +161,8 @@ export class WshSession {
   /** Whether the data stream is being read, and whether the host's CLOSE came while it was. */
   #pumping = false;
   #closeReceived = false;
+  /** @type {ReadableStreamDefaultReader<Uint8Array>|null} */
+  #stdoutReader = null;
 
   /** @type {AbortController} Cancels the background data pump. */
   #abort = new AbortController();
@@ -781,6 +783,13 @@ export class WshSession {
   async close() {
     if (this.#state === STATE_CLOSED) return;
 
+    // The host has closed it already, and only the rest of its data was awaited: there is nobody to tell and nothing to wait for.
+    if (this.#closeReceived) {
+      this.#clearCloseGraceTimer();
+      this.#closeNow();
+      return;
+    }
+
     // Optimistically mark closed so no further writes are accepted.
     this.#state = STATE_CLOSED;
     this.#abort.abort();
@@ -1041,6 +1050,7 @@ export class WshSession {
     if (!this.#stdoutReadable) return;
 
     const reader = this.#stdoutReadable.getReader();
+    this.#stdoutReader = reader;
     this.#pumping = true;
     try {
       while (true) {
@@ -1053,7 +1063,7 @@ export class WshSession {
           // accumulator, if any -- per the design, no partial-chunk
           // plaintext is ever released, so this is purely a diagnostic
           // (the stream is ending either way).
-          if (this.#e2eKey !== null && this.#streamAccumulator) {
+          if (this.#e2eKey !== null && this.#streamAccumulator && !this.#abort.signal.aborted) {
             try {
               this.#streamAccumulator.finish();
             } catch (err) {
@@ -1119,6 +1129,7 @@ export class WshSession {
       }
     } finally {
       this.#pumping = false;
+      this.#stdoutReader = null;
       reader.releaseLock();
     }
 
@@ -1180,6 +1191,8 @@ export class WshSession {
     this.#state = STATE_CLOSED;
     this.#abort.abort();
     this.#virtualBackend?.close();
+    // After CLOSE nothing else ends a read that waits for data which does not come.
+    if (this.#closeReceived && this.#pumping) this.#stdoutReader?.cancel().catch(() => {});
     this.#releaseStreams();
     this.#resolvePendingFileChunk(null);
     this.#emitClose();

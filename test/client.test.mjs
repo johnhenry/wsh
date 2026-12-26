@@ -1224,8 +1224,14 @@ describe('WshSession data-stream EOF vs EXIT/CLOSE control-message race (wsh #24
 
   it('after CLOSE, close() and a lost connection end the session at once', async () => {
     const one = await overtaken();
-    void one.session.close();
+    let closes = 0;
+    one.session.onClose = () => { closes++; };
+    const start = Date.now();
+    await one.session.close(); // settles although the data stream never ends
+    assert.ok(Date.now() - start < 1000);
     assert.equal(one.session.state, 'closed');
+    await one.session.close();
+    assert.equal(closes, 1);
     const two = await overtaken();
     two.session._handleControlMessage({ type: MSG.CLOSE }, { connectionLost: true });
     assert.deepEqual([two.session.state, two.seen.closedAt], ['closed', 10]);
