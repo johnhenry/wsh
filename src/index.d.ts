@@ -1753,8 +1753,8 @@ export class WshSession {
   readonly inputRecovery: WshInputRecovery | null;
 
   /**
-   * Called when stdout/stderr data arrives. What arrives before a handler is set is kept (up to 1 MiB) and given to the first one; the
-   * same holds for `onStderr`, `onExit` and `onClose`.
+   * Called when stdout/stderr data arrives. What arrives before the first handler is set is kept (up to 1 MiB; if more comes, only that first
+   * part is given, and `closeReason` says so) and given to it; the same holds for `onStderr`, `onExit` and `onClose`.
    */
   onData: ((data: Uint8Array) => void) | null;
 
@@ -1780,6 +1780,7 @@ export class WshSession {
    *
    * A torn-down session and a clean exit are otherwise indistinguishable
    * from the outside. `code: 'output-incomplete'`: the command ended, but not all of its output is here.
+   * `code: 'connection-lost'`: the connection ended while the session was open.
    */
   readonly closeReason: (Error & { code?: string }) | null;
 
@@ -2190,7 +2191,7 @@ export interface WshExecResult {
   exitCode: number;
   /** Present only when the command ran on plain pipes (`exec-pipes`). */
   stderr?: Uint8Array;
-  /** Present only when the session did not end in the ordinary way: `code: 'output-incomplete'` when part of the output is missing. */
+  /** Present only when the session did not end in the ordinary way: `code: 'output-incomplete'` when part of the output is missing, `'connection-lost'` when the connection ended first. */
   closeReason?: Error & { code?: string };
 }
 
