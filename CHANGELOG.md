@@ -8,6 +8,58 @@
   login ended in a timeout or an error, in every release up to now. Without `-t`, `wsh` tried WebTransport first and fell back to WebSocket, which hid it (#407). While a control message waits to go out, what the host sends is read, so that
   a command with much input and output (`wsh host cat < file`) does not stop with both sides waiting. A quiet connection stays: it was dropped after 30 s, and so was output whose reader pauses that long (`| less`). `wsh` stops when a new host key is not accepted, and does not ask again for WebSocket.
 
+## 0.70.2 / Rust `rust-v0.35.1` (2026-12-27)
+
+### Fixed
+
+- Node host: a command, and a `pty`, wait when their output is not read, as over `ssh`. The host kept all of it before. In a hosted session (`sessions`) only one
+  attachment is waited for: one that may type, the owner's first. Read-only clients and further ones never hold the output up. One that is more than 32 MiB behind is detached with an error that says so; it can attach again. 256 MiB of output may wait for all of them on a host; what is sent on attaching counts too. With only read-only clients attached, or nobody, the command runs on. A `pty` that has no `pause()` and `resume()` (`node-pty` has them) cannot wait: its client is ended once 32 MiB wait.
+- Node host: input that a command does not read waits, and the client is held up. A signal, a resize or a `Close` behind less than 3.5 MiB of it gets through. **What is not on a data stream of its own (a `pty`, or `dataStreams: false`)
+  holds the other sessions on the same connection up too** once about 4 MiB wait: use a second connection for a command that may leave much input unread. A client that sends on without regard to its window is ended once 32 MiB wait (over a relay bridge: the session).
+  A custom `exec` runner can take part: its `onInput` callback may return a promise. So may the `write()` of an injected `pty`.
+- Node host: many small writes that wait for a command are put together, and many small messages that wait count for more than their bytes. A client may have as much on the way on each of its data streams as the window allows, on all 64 channels at once.
+- Node host as a relay: an operator that sends faster than its host's link takes is held up at its window, like a client of the host itself. Before, the relay ended the connection of the **host** once 32 MiB waited for it, and with
+  it the bridge of every other operator. An operator that sends on without regard to its window is ended, with a reason; the host stays connected.
+- Node host: what a command started ends with its session when it writes on, as over `ssh`. Only the shell was ended; `cat /dev/zero; true` went on, and the host read its output until it was ended itself.
+- Node host: what is sent waits for the socket too, not only for the window that the client grants, and TCP keepalive is on (2 hours, as usual).
+- Rust: `wsh host command | head` ends when nobody reads its output any more, as `ssh` does (#412). It hangs up on the command and returns its exit status, or 255 when it reports none within 2 s.
+  When stdout cannot be written for another reason, such as a full disk, it ends in the same way with a message. When only stderr cannot be written, stdout is still copied to its end. After a full disk on either
+  of them, a status of 0 becomes 255. (A stdout that is closed from the start, `>&-`, is not an error, as with `ssh`.)
+- Rust: a relay (`wsh-server --enable-relay`) no longer leaves out output for an operator that reads slowly. It kept 512 messages for each connection and dropped what came after them, the end of a
+  command included, without a word to either side. It now keeps up to 32 MiB for each direction of a bridge, in order. An operator that is further behind is disconnected with a reason, and so is one that sends a host more
+  than it takes in; the host stays connected and goes on serving others. Before, a full queue ended the host's connection if the message belonged to a gateway connection.
+- Rust: a command on `wsh-server` waits when its output is not read, as over `ssh`. The server kept all of it before. When several clients are attached, only one is waited for: one that may type, the session's owner
+  first. Read-only clients and further ones never hold the output up. One that is more than 32 MiB behind is detached with an error that says so; it can attach again. 256 MiB of output may wait for all of them on a server. With
+  only read-only clients attached, or nobody, the command runs on. A client that is attached alone and may type is waited for however long it takes.
+- Rust: at most 64 clients can be attached to one session, and 8 more of the user who owns it that may type. Past that, Attach and Resume get an error. There was no limit before. (The Node host has 16.)
+- Rust: input for a command on `wsh-server` that does not read it waits, and the client is held up once about 4 MiB wait. No other client has to wait for it, and a signal, a resize or a `Close` behind less than 3.5 MiB gets through.
+  `^C` in a terminal drops the input that waits there, as the terminal itself does. **While a client is held up, the other sessions on the same connection stand still too**: use a second connection for a command that may leave much input unread.
+- Rust: `wsh` and `wsh-client` go on reading while they send, over WebSocket (#415). With much in both directions at once (`wsh host cat < large-file`, or a busy `wsh reverse`) the connection stood still for good.
+- JavaScript client: `disconnect()` waits at most 1 s for the sessions to close. It waited for ever behind input that the host had no room for.
+- JavaScript client: when nothing could be sent for longer than `pongTimeoutMs`, `onError` says so, and the keepalive goes on. It said that the host had stopped answering, which it had not been asked to.
+- Rust: a large upload to a slow place on a `wsh-server` no longer holds up the uploads of others.
+- Rust: `wsh-server` turns on TCP keepalive, as `sshd` does. A connection whose client is gone without a word ends after about 2 hours on the usual settings of the system; it stayed for good before.
+- Rust: a host that registers again with a relay (`wsh-server --enable-relay`) while its earlier connection has not ended yet can be reached, and stays in the list of peers when that one ends. Before, it could not be reached, and was missing from the list once the earlier connection had ended, until it registered once more.
+- Rust: looking up a relay's host at the moment when one registers or leaves no longer stops all registering and looking up of hosts until the server is restarted.
+- Rust: `wsh` and `wsh-client` give a host room for new data when the old has been read, not when it has arrived, over WebSocket. `wsh host command | less` no longer collects the output of the command in memory.
+
+## 0.70.1 (2026-12-25; Rust unchanged at `rust-v0.35.0`)
+
+### Fixed
+
+- The JavaScript client no longer loses the end of a command's output over WebTransport (#418). The host's `Close` can overtake the last data there, most often when several commands run at once, and the session ended on it. It now ends
+  when all output has arrived. If the host never ends the data stream, it ends 2 s after the last data. `onExit` can still come before the last output; `onClose` comes after it.
+- `write()` calls on an end-to-end encrypted session that are not awaited are sent in the order they were made (#425). A small one could overtake a large one, and the receiver then dropped them. `close()` sends them first too.
+- `session.close()` in the JavaScript client no longer waits for a command that still runs (#426).
+- The JavaScript client keeps what arrives before a handler is set (#420). A short command could be over before `openSession()` had returned, and its output was dropped; `exec()` could lose output in the same way. Output (up to 1 MiB; if more comes, only the first part is given and `closeReason` says so; a terminal then goes on with live output), `onExit`
+  and `onClose` are now given to the first handler that is set, in the order they came. **A handler that is set after the end is therefore still called.**
+- The JavaScript client says so when the end of a command's output did not arrive (#421): `session.closeReason` is then an error with `code: 'output-incomplete'`, which `onClose` is given too, and the result of `exec()` has it as `closeReason`.
+  When the connection ends while a session is open, the reason is an error with `code: 'connection-lost'`; it was `null`.
+- Output of an end-to-end encrypted session in virtual mode arrives in the order it was sent, and before `onExit` and `onClose` (#422). A small message could overtake a large one.
+- The `onClose` of an `rpc` channel gets `'stream-error'` instead of `'channel-closed'` when the connection is lost.
+
+## 0.70.0 / Rust `rust-v0.35.0` (2026-12-25)
+
 ### Added
 
 - `@johnhenry/wsh/http-fetch` (#356): `createHttpFetch()`, the asking side of `http-fetch`. A host, such as a page, asks an operator that opened the channel for an
@@ -20,13 +72,69 @@
 - Rust: `wsh_core::wisp_frames`, the frames of Wisp v1 and v2, read and written with no dependency (#368). No command uses it yet: there is still no
   `wsh wisp`. `spec/wisp-frames.vectors.json` holds for it and for `@johnhenry/wsh/wisp`.
 
+### Upgrading
+
+- **Rust: `wsh-server` no longer serves the WebSocket paths `/wisp/<name>` and `/wisp-connect/<name>` unless `[relay] wisp_tunnels = true` is in its configuration.** Without it both are answered with 404. If a guest of yours
+  uses them, set it, and read what the setting means in `docs/reference/wsh-server-config.md` first.
+- npm: a range such as `^0.69.0` does not accept 0.70.0 (below 1.0.0 the caret stays within one minor version). Change it to `^0.70.0`.
+- **Rust: `::/0` and other IPv6 blocks no longer cover IPv4-mapped addresses.** In Rust and Node they no longer cover a private IPv4 address behind NAT64 or 6to4 either. Add the IPv4 block, or a block
+  inside the prefix of the translator.
+- Rust: `10.0.0.0/8` and `127.0.0.1` in a rule also match the `::ffff:` spelling of those addresses.
+- Node: an entry such as `::ffff:10.0.0.0/8` did nothing before, in `deny` too, and now throws at start. `wsh-server` logs such a block and ignores it: look at its log after the upgrade.
+- Node and page hosts: a second `Hello` is refused, and a connection that sends more than 256 KiB, or 256 messages or streams, before its login is complete is closed. The clients of this package
+  send a few messages and a few KiB; a client of your own must keep to it.
+- Rust: `wsh-server` closes a WebSocket that sends more than 256 KiB before its login is complete.
+- A client that does not read what it is sent is disconnected, and an `rpc` request can be answered with `-32002` while earlier answers have not been read.
+- Plan about 9 MiB of memory for a Wisp connection.
+
 ### Changed
 
+- Rust: the WebSocket paths `/wisp/<name>` and `/wisp-connect/<name>` of `wsh-server` have a setting, `[relay] wisp_tunnels`, and are off by default. Where they are on, a name in use stays with its guest: another one with the same name
+  is closed with 1008. A guest that has not answered a ping for 90 s loses its name. No command and no JavaScript module of this package uses these paths.
+- Rust: `wsh-server` limits the QUIC handshakes in progress: 512 in all and 128 for one address (an IPv4 address or an IPv6 /64), 30 s each. With 64 in progress it asks a client to show that its address is its own (a QUIC
+  Retry), which costs one round trip.
+- Rust gateway rules (`wsh --relay-gateway-allow`, `--dynamic-allow`, `[gateway] allowed_destinations`) compare an IPv4-mapped address as the IPv4 address it
+  carries, in the rule and in the destination, as the Node host does. `10.0.0.0/8` matches `::ffff:10.0.0.1` (the same destination, which `wsh-server` refused before in that spelling); `::/0` no longer does, and `::ffff:0:0/96` means
+  every IPv4 address. **If you rely on an IPv6 block for IPv4-mapped addresses, add the IPv4 block.**
+- An address block that is wider than `64:ff9b::/96` (NAT64) or `2002::/16` (6to4) no longer opens an address in them that carries an IPv4 address which is not
+  public, and one wider than `64:ff9b:1::/48` (local-use NAT64) opens no address in that. This holds for those Rust rules and for `allow` (and an `allowPrivate` list) of the Node gateway and `@johnhenry/wsh/address-guard`. **To reach such
+  an address, name a block inside that prefix.** `spec/address-rules.vectors.json` has the cases, for both.
+- An IPv4-mapped address with a prefix below /96, such as `::ffff:10.0.0.0/8`, is refused as a rule, with a message that names what was probably meant (`10.0.0.0/8` or
+  `::ffff:10.0.0.0/104`). In Node it matched nothing; in Rust it was the IPv6 block around that notation (`::/8`), so `::1` was in it. **An `allow`, `deny`, `allowPrivate`
+  or `http-fetch` operator list with one now throws at start, `--relay-gateway-allow` and `--dynamic-allow` refuse it, and `wsh-server` logs and ignores it. Correct the
+  rule.** `parseCidr` gives null for it.
+- Wisp core (`createWispServer`, `createWispRelay`, `wsh-wisp`): more of what one client can make a relay hold has a limit. Clients that follow the protocol and read
+  what they are sent are served as before. Plan about 9 MiB for a connection whose destinations do not read (twice that where the carrier can pause).
+  - DATA that waits for a destination: beside `maxQueuedBytes` for the data (8 MiB, as before), each waiting frame costs 512 bytes, and data and frames together may be
+    `maxQueuedBytes` + 512 x `bufferFrames` (or 2048 frames if that is more): 9 MiB by default. Past it a carrier that can pause is paused, and ended at twice that (at least 3 MiB
+    more); one that cannot is ended (`max-queued-bytes`). Every setting 0.69.0 accepted is accepted. **A client can use its whole grant if `maxQueuedBytes` is at least `bufferFrames` x its
+    frame size, so `bufferFrames` x (512 + frame size) is what one stream can hold.** What a client has not used of its CONTINUEs adds up to as many frames as could wait (18432 by default).
+  - Data of a stream the client has closed still goes to its destination, for up to 2 s, and now counts until it is written. If it would end the connection, the oldest of it is dropped
+    instead. A relay that is killed, or a connection that is cut, drops it at once.
+  - Replies: a client that lets 16384 of them wait (CLOSE for refused CONNECTs, CONTINUE, pongs) is ended with 1008 `replies-not-read`. Messages that come before the
+    session listens may be 1 MiB; past it the carrier is closed.
+  - CONNECTs that wait for an answer of your `authorizeDestination` may be as many as `streamsPerConnection`; a further one is refused (`cap-per-connection`).
+- `rpc` channels: a peer that sends requests and reads no answers has its channel closed (`replies-not-read`) once 16384 answers and refusals wait, and while more than
+  `maxInflight` x `maxMessageBytes` bytes of answers wait (64 MiB by default) a further request is refused with `-32002`. In Rust, where answers were bounded already, the channel is closed once that much
+  input waits for a stream whose answers are not read. `createWshServer().listen()` and the pipe relay cut a WebSocket once 16384 pongs wait for it.
+- A Node or page host (`createWshServer`, `createMemoryHost`) takes in at most 256 kB and 256 messages or streams before the login is complete, and refuses a second `Hello`, as `wsh-server`
+  does; past that the connection is closed (`bad-request` for `onRefused`). A login is a few messages and a few kB. The login deadline (`loginTimeoutMs`) is as before.
+  What a peer that has logged in can make a host hold is described in `docs/reference/server.md`.
 - Rust: `wsh-core` no longer depends on `ssh-key`, which nothing used. That removes 23 crates from the lockfile, `rsa` among them.
 - The JavaScript readers of `host:port` patterns, capabilities (`gateway:tcp:HOST:PORT`) and the relay policy's `destinations` and
   `registryProxy.allow`, share one parser and one matcher (#358). What each accepts and matches is unchanged. `spec/hostport.vectors.json`
   has cases for two points it did not record: a suffix made of digits (`*.0.0.1`), which only a capability matches against an address, and an
   address in brackets with a trailing dot, which nothing matches.
+
+### Fixed
+
+- Rust: `wsh` and `wsh-client` over `ws://` hung for good when the host went away while a large input waited for room (#411). The write now fails, and `wsh` ends with 255.
+- Rust: a frame of more than 16 MiB is refused when it is announced, by `wsh-server` and the client, as in the JavaScript implementation; so is a QMux record larger than a stream's window (1 MiB).
+- Many small messages that arrive in one piece are read in one pass, in Rust and JavaScript: 1 MiB of them took a minute or more. More than about 100,000 of them no longer fail with
+  "Maximum call stack size exceeded" in JavaScript. A QMux record of more than 16 MiB is refused in JavaScript.
+- Rust: `wsh-server` holds at most 1 MiB that it has not read of a WebTransport connection before the login is complete.
+- Rust: `wsh-server` takes in at most 256 KiB on a WebSocket before the login is complete, as the Node host does. It refuses a WebSocket message of more than 1 MiB when it passes that size; before, when
+  all of it was there.
 
 ## 0.69.0 / Rust `rust-v0.34.0` (2026-12-24)
 

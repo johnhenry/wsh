@@ -338,6 +338,7 @@ export function createRelayGuard(policy, options = {}) {
       client: Object.freeze({ ...client }),
       streams: new Set(),
       opening: 0,
+      asking: 0, // authorizeDestination calls without an answer yet
       bytes: 0,
       lastFrame: clock.now(),
       ended: null,
@@ -416,8 +417,11 @@ export function createRelayGuard(policy, options = {}) {
     if (!destinationAllowed(p, host, port)) refuse('destination-refused');
     // 6. the embedder's own rule
     if (authorizeDestination) {
+      // Questions that wait for an answer hold memory like streams: no more of them at once than this connection may have streams.
+      if (c.asking >= p.caps.streamsPerConnection) refuse('cap-per-connection');
+      c.asking++;
       let verdict;
-      try { verdict = await authorizeDestination({ client: c.client, type, host, port, context }); } catch (e) { verdict = { reason: 'not-authorized', why: String(e?.message ?? e) }; }
+      try { verdict = await authorizeDestination({ client: c.client, type, host, port, context }); } catch (e) { verdict = { reason: 'not-authorized', why: String(e?.message ?? e) }; } finally { c.asking--; }
       if (killed || c.ended) refuse('killed');
       if (verdict !== true) refuse(embedderRefusal(verdict, 'not-authorized'));
     }

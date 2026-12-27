@@ -16,13 +16,14 @@ import { buildBackends } from './backends.mjs';
 import { SessionRegistry } from './sessions.mjs';
 import { RelayHub } from './relay.mjs';
 import { startWebTransport } from './webtransport.mjs';
-import { createConnectionFactory, STREAM_ANNOUNCE, DEFAULT_SEAL_TIMEOUT_MS, assertSealTimeoutMs, DEFAULT_LOGIN_TIMEOUT_MS, assertLoginTimeoutMs } from './connection.mjs';
+import { createConnectionFactory, STREAM_ANNOUNCE, DEFAULT_SEAL_TIMEOUT_MS, assertSealTimeoutMs, DEFAULT_LOGIN_TIMEOUT_MS, assertLoginTimeoutMs, MAX_LOGIN_BYTES } from './connection.mjs';
 import { validateOnShare } from '../shares.mjs';
 import { validateOnRefused } from '../refusal.mjs';
 import { normalizeGateway, createGatewaySession } from './gateway.mjs';
 import { createRpcHost, mcpServerAdapter } from './rpc.mjs';
 import { bindSocket } from './socket.mjs';
 import { resolveUsernamePattern } from './username.mjs';
+import { limitPongs } from '../wisp/replies.mjs';
 import { TLS_EXPORTER_LABEL, TLS_EXPORTER_LENGTH, CHANNEL_BINDING_KINDS } from '../channel-binding.mjs';
 
 export { parseAuthorizedKeys, parseAuthorizedKeyEntries, STREAM_ANNOUNCE, mcpServerAdapter };
@@ -37,6 +38,26 @@ function tlsChannelBinding(socket) {
     const out = socket.exportKeyingMaterial(TLS_EXPORTER_LENGTH, TLS_EXPORTER_LABEL);
     return out?.length === TLS_EXPORTER_LENGTH ? { 'tls-exporter': [new Uint8Array(out.buffer, out.byteOffset, out.byteLength).slice()] } : null;
   } catch { return null; }
+}
+
+/** Bytes a socket may hold before the host waits for it: a peer can grant room without end and still read nothing. */
+const MAX_SOCKET_BYTES = 1024 * 1024;
+
+/** When TCP begins to ask whether an idle client is still there: the usual setting of a system, as for `sshd`. */
+const KEEPALIVE_MS = 2 * 60 * 60 * 1000;
+
+/** Pending while more than `MAX_SOCKET_BYTES` wait in the socket; undefined when they do not. */
+function drainedSocket(ws, socket) {
+  let pending = null;
+  return () => {
+    if (ws.readyState !== 1 || ws.bufferedAmount <= MAX_SOCKET_BYTES) return undefined;
+    pending ??= new Promise((resolve) => {
+      const done = () => { socket.off('drain', done); ws.off('close', done); pending = null; resolve(); };
+      socket.on('drain', done);
+      ws.on('close', done);
+    });
+    return pending;
+  };
 }
 
 /**
@@ -222,7 +243,8 @@ export function createWshServer({
         const conn = attach({
           send: (b) => { if (ws.readyState === 1) ws.send(b); },
           remote: { address: req?.socket?.remoteAddress, headers: req?.headers ?? {} },
-          closeTransport: () => ws.close(1000),
+          closeTransport: (reason) => (reason ? ws.close(1008, reason) : ws.close(1000)),
+          drained: drainedSocket(ws, req.socket),
           channelBinding: tlsChannelBinding(req?.socket),
         });
         ws.on('message', (d) => {
@@ -230,6 +252,17 @@ export function createWshServer({
           conn.receive(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength));
         });
         ws.on('close', () => conn.close());
+        // `ws` keeps a message until all of it is here (up to 100 MiB): before the login, count what comes in as it comes in.
+        const sock = req.socket;
+        sock.setKeepAlive(true, KEEPALIVE_MS); // a client that is gone without a word does not stay for good
+        let early = 0;
+        const count = (d) => {
+          if (conn.loggedIn) { sock.off('data', count); return; }
+          early += d.length;
+          if (early > 2 * MAX_LOGIN_BYTES) { sock.off('data', count); ws.terminate(); }
+        };
+        sock.on('data', count);
+        limitPongs(ws, () => ws.terminate());
         ws.on('error', () => {});
       });
       await new Promise((resolve, reject) => {

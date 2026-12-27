@@ -66,6 +66,19 @@ ends every authenticated connection `n` ms after login and advertises it
 limit and sends `ttl: 0`. Before 0.36 it sent an unenforced 3600. The Rust
 `wsh-server` still sends its `session_ttl` setting unenforced.
 
+**What a peer can make the host hold.** Before the login is complete a connection may send 256 kB and 256 messages or streams, all told, and one `Hello`; past that it is closed
+(`bad-request` for `onRefused`). A login is a few messages and a few kB. This holds for `listen()`, `accept()` and WebTransport. With `accept()` a WebSocket library may keep an unfinished message before the host sees any of it: set its
+limit yourself (`maxPayload` in `ws`). The host has no limit on the number of connections: put one in front of a
+host that strangers can reach. After the login these have no limit of their own, so give an account only to those you trust with the memory of the process, and give the process a memory limit:
+
+- output for a client that granted a large flow-control window and does not read (`ws` holds it);
+- messages that wait behind one that is still being handled, for example while the client withholds the credit an answer needs;
+- one WebSocket message, up to the 100 MiB `ws` allows.
+
+The Rust `wsh-server` closes a WebSocket that sends more than 256 KiB before its login, and at any time one that sends a message, or announces a QMux record, of more than 1 MiB. It has no limit on the number of connections either. For WebTransport it has one on those whose handshake is not complete: 512 in all, 128 for one IPv4 address or IPv6 /64, 30 s each; with 64 in progress a client first has to answer a QUIC Retry. Two things follow from these limits. Four addresses that answer the Retry can hold all 512 places, for up to 30 s at a time; new WebTransport clients are refused meanwhile, and `wss://` is the way in. And clients behind one NAT address share its 128: when more than 128 of them connect at the same moment, the rest are refused and can connect again or use `wss://`.
+
+An `rpc` channel has limits once its handler has started; until then its messages wait without one ([rpc.md](rpc.md)).
+
 **Login deadline (`loginTimeoutMs`, #248).** A connection that is accepted and never completes its login (Hello and Auth) -- one that
 says nothing, or stops half way -- used to hold its connection (and, on a relay, its pipe) for as long as it liked. Every JS host
 (`createWshServer`, `createMemoryHost`, `createConnectionFactory`; a page host and a duplex host are memory hosts and take the default) now ends it

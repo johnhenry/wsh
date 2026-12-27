@@ -422,6 +422,8 @@ export class WshClient {
 
   /** @type {number|null} Timestamp of last pong received. */
   #lastPong = null;
+  /** When the ping that is still to be sent was handed over; `null` when none is. */
+  #pingWaits = null;
   #pingIntervalMs = DEFAULT_PING_INTERVAL;
   #pongTimeoutMs = DEFAULT_PONG_TIMEOUT;
 
@@ -1314,7 +1316,10 @@ export class WshClient {
     for (const session of this.#sessions.values()) {
       closePromises.push(session.close().catch(() => {}));
     }
-    await Promise.allSettled(closePromises);
+    // A `Close` waits behind input that the host has no room for, for as long as its program does not read: not for ever.
+    let timer;
+    await Promise.race([Promise.allSettled(closePromises), new Promise((r) => { timer = setTimeout(r, 1000); })]);
+    clearTimeout(timer);
     this.#sessions.clear(); this.#rpcLinks.clear();
 
     // Close the transport.
@@ -1356,8 +1361,8 @@ export class WshClient {
    *   mode; without `stdin`, the host's native mode (a PTY on the Rust server), exactly as before.
    *   `'pipes'` throws if the host does not advertise `exec-pipes`; `'pty'` never asks for pipes.
    * @param {string} [opts.target] - The host's execution target to run on (#121; needs `targets`, see `openSession`).
-   * @returns {Promise<{stdout: Uint8Array, exitCode: number, stderr?: Uint8Array}>} `stderr` is present
-   *   only when the command ran on pipes.
+   * @returns {Promise<{stdout: Uint8Array, exitCode: number, stderr?: Uint8Array, closeReason?: Error}>} `stderr` is present
+   *   only when the command ran on pipes, `closeReason` only when the session did not end in the ordinary way (part of the output is missing).
    */
   static async exec(url, command, { username, keyPair, signer, password, timeout = DEFAULT_EXEC_TIMEOUT, primer = true, stdin, stdio, target, ...hostKeyOpts } = {}) {
     if (stdin !== undefined) assertStdinSource(stdin);
@@ -1366,6 +1371,7 @@ export class WshClient {
     const chunks = [];
     const errChunks = [];
     let exitCode = -1;
+    let closeReason = null;
     let piped = false;
 
     try {
@@ -1393,8 +1399,9 @@ export class WshClient {
           exitCode = code;
         };
 
-        session.onClose = () => {
+        session.onClose = (reason) => {
           clearTimeout(timer);
+          closeReason = reason;
           resolve();
         };
 
@@ -1421,7 +1428,8 @@ export class WshClient {
     };
 
     const stdout = concat(chunks);
-    return piped ? { stdout, exitCode, stderr: concat(errChunks) } : { stdout, exitCode };
+    const result = piped ? { stdout, exitCode, stderr: concat(errChunks) } : { stdout, exitCode };
+    return closeReason ? { ...result, closeReason } : result;
   }
 
   // ── Reverse mode ────────────────────────────────────────────────────
@@ -2107,7 +2115,7 @@ export class WshClient {
     const code = await new Promise((resolve) => {
       session.onExit = (c) => { session.onExit = null; resolve(c); };
       session.onClose = () => resolve(null);
-      if (session.state === 'closed') resolve(null);
+      if (session.state === 'closed') resolve(session.exitCode);
     });
     if (code !== 0) {
       throw new Error(`Upload failed with exit code ${code ?? 'unknown'}`);
@@ -3817,7 +3825,7 @@ export class WshClient {
 
     // Close all sessions.
     for (const session of this.#sessions.values()) {
-      session._handleControlMessage({ type: MSG.CLOSE });
+      session._handleControlMessage({ type: MSG.CLOSE }, { connectionLost: true });
     }
     this.#sessions.clear(); this.#rpcLinks.clear();
 
@@ -3930,6 +3938,7 @@ export class WshClient {
    */
   #startPing() {
     this.#stopPing();
+    this.#pingWaits = null;
     this.#lastPong = Date.now();
 
     this.#pingTimer = setInterval(() => {
@@ -3954,6 +3963,16 @@ export class WshClient {
        * incapable of firing at all. (browsermesh#32 shipped exactly that.) A
        * timestamp comparison has no such failure mode.
        */
+      // A ping waits its turn behind the input that the host has no room for. Then the host was not asked, and has not failed to answer.
+      if (this.#pingWaits) {
+        const waits = Date.now() - this.#pingWaits.since;
+        if (waits > this.#pongTimeoutMs && !this.#pingWaits.told) {
+          this.#pingWaits.told = true;
+          this.#emitError(new Error(`wsh: nothing could be sent for ${waits}ms: the host has no room for more input, or is gone`));
+        }
+        return;
+      }
+
       if (this.#lastPong !== null && Date.now() - this.#lastPong > this.#pongTimeoutMs) {
         const silentFor = Date.now() - this.#lastPong;
         this.#stopPing();
@@ -3963,10 +3982,16 @@ export class WshClient {
         return;
       }
 
+      const waits = { since: Date.now(), told: false };
+      this.#pingWaits = waits;
       this.#transport?.sendControl(
         pingMsg({ id: ++this.#pingId })
       ).catch((err) => {
         console.warn('[wsh:client] Failed to send ping:', err.message);
+      }).then(() => {
+        if (this.#pingWaits !== waits) return;
+        this.#pingWaits = null;
+        if (Date.now() - waits.since > this.#pingIntervalMs) this.#lastPong = Date.now(); // the time to answer begins now
       });
     }, this.#pingIntervalMs);
 

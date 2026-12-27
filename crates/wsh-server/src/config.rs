@@ -47,6 +47,11 @@ pub struct RelaySection {
     /// host's own policy decides.
     #[serde(default = "default_relay_carry_gateway")]
     pub carry_gateway: bool,
+    /// Serve the WebSocket paths `/wisp/<name>` (the tunnel of a guest) and `/wisp-connect/<name>` (a connection to it).
+    /// Default `false`: both are answered with 404. They ask for no login, whoever reaches the port may use them; the
+    /// guest has to ask for its own.
+    #[serde(default)]
+    pub wisp_tunnels: bool,
 }
 
 fn default_relay_max_operators() -> usize {
@@ -62,6 +67,7 @@ impl Default for RelaySection {
         Self {
             max_operators_per_peer: default_relay_max_operators(),
             carry_gateway: default_relay_carry_gateway(),
+            wisp_tunnels: false,
         }
     }
 }
@@ -678,6 +684,8 @@ pub struct ServerConfig {
     pub relay_max_operators_per_peer: usize,
     /// See [`RelaySection::carry_gateway`].
     pub relay_carry_gateway: bool,
+    /// See [`RelaySection::wisp_tunnels`].
+    pub relay_wisp_tunnels: bool,
     /// Whether public-key authentication is accepted.
     pub allow_pubkey: bool,
     /// Whether password authentication is accepted.
@@ -913,6 +921,7 @@ impl ServerConfig {
             enable_relay: cli_enable_relay,
             relay_max_operators_per_peer: file_config.relay.max_operators_per_peer,
             relay_carry_gateway: file_config.relay.carry_gateway,
+            relay_wisp_tunnels: file_config.relay.wisp_tunnels,
             allow_pubkey: file_config.auth.allow_pubkey,
             allow_password: file_config.auth.allow_password,
             gateway_enabled: file_config.gateway.enabled,
@@ -1268,6 +1277,13 @@ reverse_bind_addr = "0.0.0.0"
                 "{bad} is refused: {err}"
             );
         }
+    }
+
+    #[test]
+    fn wisp_tunnels_are_served_only_when_the_config_says_so() {
+        assert!(!load_defaults().relay_wisp_tunnels);
+        assert!(!load("[relay]\n").relay_wisp_tunnels);
+        assert!(load("[relay]\nwisp_tunnels = true\n").relay_wisp_tunnels);
     }
 
     #[test]

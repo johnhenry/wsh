@@ -85,10 +85,10 @@ export interface WshExecIo {
   rows: number;
   /** Aborts on client Close, disconnect, timeout, or a terminating signal nothing handled. */
   signal: AbortSignal;
-  /** Send output; resolves when flow control has accepted it. */
+  /** Send output; resolves when flow control has accepted it. Wait for it: output that is not waited for collects in memory. */
   write(data: Uint8Array | string): Promise<void>;
-  /** Client stdin. */
-  onInput(cb: (bytes: Uint8Array) => void): void;
+  /** Client stdin. A callback may return a promise that settles when it has used the bytes: the client is held up while too many wait. */
+  onInput(cb: (bytes: Uint8Array) => unknown): void;
   /** Client closed stdin. */
   onInputEnd(cb: () => void): void;
   /** Named signal from the client (`INT`, `TERM`, ...). */
@@ -121,9 +121,13 @@ export interface WshServerExecOptions {
 export interface WshPtyProcess {
   onData(cb: (data: string | Uint8Array) => void): unknown;
   onExit(cb: (e: { exitCode: number; signal?: number }) => void): unknown;
-  write(data: string | Uint8Array): void;
+  /** May return a promise that settles when the pty has taken the data: the client is held up while too much waits. (`node-pty` returns nothing; the host looks at what it has queued.) */
+  write(data: string | Uint8Array): unknown;
   resize(cols: number, rows: number): void;
   kill(signal?: string): void;
+  /** Stop and go on reading the pty's output: while a client does not read, the program waits. Without them the client is ended once 32 MiB wait. */
+  pause?(): void;
+  resume?(): void;
 }
 
 /** Who is calling a named endpoint: the authenticated identity of the connection. */

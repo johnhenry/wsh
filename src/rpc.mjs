@@ -267,6 +267,10 @@ function prune(v) {
   return v;
 }
 
+/** Replies that may wait for the peer to read before the channel is closed. A peer that reads never has more than its requests in flight. */
+const MAX_WAITING_REPLIES = 16384;
+const REPLIES_NOT_READ = 'replies-not-read';
+
 const isId = (id) => typeof id === 'string' || (typeof id === 'number' && Number.isFinite(id));
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v) && !ArrayBuffer.isView(v);
 
@@ -288,7 +292,16 @@ export class RpcChannel {
   #fallbackRequest = null;
   #fallbackNotification = null;
   #decoder;
-  #writes = Promise.resolve();
+  /** Messages not yet handed to the transport, in order: { bytes, resolve, reject }. */
+  #queue = [];
+  /** The first of them still to go; those before it are done with. */
+  #head = 0;
+  #writing = false;
+  /** Called when everything queued has been written (or let go). */
+  #idle = [];
+  /** Replies among them, and their bytes: nothing else bounds what a peer that sends requests and reads no answer leaves here. */
+  #waitingReplies = 0;
+  #waitingBytes = 0;
   #closed = false;
   #closeReason = null;
   #closing = null;
@@ -478,9 +491,14 @@ export class RpcChannel {
     if (this.#closing) return this.#closing;
     if (this.#closed) return;
     this.#closing = (async () => {
-      const flush = this.#writes;
       this.#teardown(reason);
-      await Promise.race([flush, new Promise((r) => setTimeout(r, 1000))]);
+      if (reason !== REPLIES_NOT_READ) {
+        const flush = new Promise((r) => { if (this.#writing) this.#idle.push(r); else r(); });
+        await Promise.race([flush, new Promise((r) => setTimeout(r, 1000))]);
+      }
+      const rest = this.#queue.splice(0).slice(this.#head);
+      this.#head = 0;
+      for (const m of rest) m.reject(closedError(reason));
       try { await this.#closeFn(); } catch { /* already gone */ }
     })();
     return this.#closing;
@@ -584,6 +602,9 @@ export class RpcChannel {
     const params = m.params ?? undefined;
     const respond = (msg) => this.#sendRaw(msg);
     if (this.#inflight.has(id)) return respond({ jsonrpc: '2.0', id, error: { code: RPC_ERROR.INVALID_REQUEST, message: `request id ${id} is already in flight` } });
+    if (this.#waitingBytes > this.#maxInflight * this.#max) {
+      return respond({ jsonrpc: '2.0', id, error: { code: RPC_ERROR.STREAM_LIMIT, message: 'earlier answers have not been read', data: { reason: 'stream-limit' } } });
+    }
     if (this.#inflight.size >= this.#maxInflight) {
       return respond({ jsonrpc: '2.0', id, error: { code: RPC_ERROR.STREAM_LIMIT, message: `more than ${this.#maxInflight} requests in flight`, data: { reason: 'stream-limit' } } });
     }
@@ -611,7 +632,7 @@ export class RpcChannel {
       rec.done = true;
       this.#inflight.delete(id);
       try {
-        this.#enqueue(this.#encode(msg)).catch(() => {});
+        this.#reply(this.#encode(msg));
       } catch (e) {
         if (!(e instanceof RpcError)) throw e;
         this.#sendRaw({ jsonrpc: '2.0', id, error: { code: RPC_ERROR.INTERNAL, message: e.message, data: { reason: e.reason } } });
@@ -638,12 +659,36 @@ export class RpcChannel {
   /** Best-effort send of a small control message (errors, never throws). */
   #sendRaw(msg) {
     if (this.#closed && msg.error?.code !== RPC_ERROR.PARSE && msg.error?.code !== RPC_ERROR.INVALID_REQUEST) return;
-    try { this.#enqueue(cborEncode(prune(msg))).catch(() => {}); } catch { /* nothing to be done */ }
+    try { this.#reply(cborEncode(prune(msg))); } catch { /* nothing to be done */ }
+  }
+
+  /** Send an answer, a refusal or not. A peer that lets `MAX_WAITING_REPLIES` of them wait does not read, and its channel is closed. */
+  #reply(bytes) {
+    this.#waitingReplies++;
+    this.#waitingBytes += bytes.length;
+    const out = () => { this.#waitingReplies--; this.#waitingBytes -= bytes.length; };
+    this.#enqueue(bytes).then(out, out);
+    if (this.#waitingReplies > MAX_WAITING_REPLIES) void this.close(REPLIES_NOT_READ);
   }
 
   #enqueue(bytes) {
-    const p = this.#writes.then(() => this.#write(bytes));
-    this.#writes = p.catch(() => {});
-    return p;
+    return new Promise((resolve, reject) => {
+      this.#queue.push({ bytes, resolve, reject });
+      if (!this.#writing) { this.#writing = true; void this.#pump(); }
+    });
+  }
+
+  async #pump() {
+    await null; // never inside the call that queued the message
+    while (this.#head < this.#queue.length) {
+      const m = this.#queue[this.#head];
+      this.#queue[this.#head++] = null;
+      if (this.#head === 256) { this.#queue.splice(0, 256); this.#head = 0; } // not one by one: a long queue would be moved for each message
+      try { m.resolve(await this.#write(m.bytes)); } catch (e) { m.reject(e); }
+    }
+    this.#queue.length = 0;
+    this.#head = 0;
+    this.#writing = false;
+    for (const r of this.#idle.splice(0)) r();
   }
 }

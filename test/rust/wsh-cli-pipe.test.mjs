@@ -13,7 +13,7 @@ import { describe, it, before, after } from 'node:test';
 import './helpers/guard.mjs';
 import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, readFileSync, existsSync } from 'node:fs';
+import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -49,17 +49,17 @@ function makeHome() {
   return { home, pub, knownHosts: () => { try { return readFileSync(path.join(home, '.wsh', 'known_hosts'), 'utf8'); } catch { return ''; } } };
 }
 
-function wsh(args, { home, timeoutMs = 20_000 } = {}) {
+function wsh(args, { home, timeoutMs = 20_000, stderr = 'pipe' } = {}) {
   return new Promise((resolve) => {
-    const proc = spawn(WSH_BIN, ['--accept-new-host-key', ...args], { env: cleanEnv(home), stdio: ['pipe', 'pipe', 'pipe'] });
+    const proc = spawn(WSH_BIN, ['--accept-new-host-key', ...args], { env: cleanEnv(home), stdio: ['pipe', 'pipe', stderr] });
     const out = [];
     const err = [];
     proc.stdout.on('data', (d) => out.push(d));
-    proc.stderr.on('data', (d) => err.push(d));
+    proc.stderr?.on('data', (d) => err.push(d));
     proc.stdin.on('error', () => {});
     proc.stdin.end();
     const timer = setTimeout(() => proc.kill('SIGKILL'), timeoutMs);
-    proc.once('close', (code) => { clearTimeout(timer); resolve({ code, stdout: Buffer.concat(out).toString(), stderr: Buffer.concat(err).toString() }); });
+    proc.once('close', (code, signal) => { clearTimeout(timer); resolve({ code, signal, stdout: Buffer.concat(out).toString(), stderr: Buffer.concat(err).toString() }); });
   });
 }
 
@@ -122,6 +122,21 @@ describe('wsh --via: through a pipe relay to a Node host', () => {
     const known = h.knownHosts();
     assert.match(known, /^build\.example\.com:4422 /m, known);
     assert.doesNotMatch(known, new RegExp(`127\\.0\\.0\\.1:${relay.port}`), 'the relay is not the host');
+  });
+
+  it('a stderr that cannot be written does not abort it', { skip: !existsSync('/dev/full') && 'no /dev/full here' }, async () => {
+    const h = makeHome();
+    const relay = await startRelay();
+    const host = nodeHost(h);
+    const id = newRendezvousId();
+    await dialHost(relay.url, id, host.serve);
+    const full = openSync('/dev/full', 'w');
+    try {
+      const r = await wsh(['--via', via(relay, id), 'alice@build.example.com', 'nope'], { home: h.home, stderr: full });
+      assert.deepEqual([r.code, r.signal, r.stdout], [127, null, 'unknown: nope\n']);
+    } finally {
+      closeSync(full);
+    }
   });
 
   it('keeps the user of user@host as the login name', async () => {

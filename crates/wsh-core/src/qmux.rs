@@ -337,6 +337,9 @@ pub fn encode_record(frames_bytes: &[u8]) -> Result<Vec<u8>, QMuxError> {
     Ok(out)
 }
 
+/// The largest record read: a STREAM frame that fills a stream's window (1 MiB) and its header.
+pub const MAX_RECORD_SIZE: u64 = 1024 * 1024 + 64;
+
 /// Incrementally accumulates bytes from the underlying transport and
 /// yields complete QMux Records (the raw Frames bytes, not yet parsed
 /// into individual frames).
@@ -353,19 +356,29 @@ impl RecordDecoder {
     pub fn feed(&mut self, chunk: &[u8]) -> Result<Vec<Vec<u8>>, QMuxError> {
         self.buffer.extend_from_slice(chunk);
         let mut records = Vec::new();
+        let mut at = 0; // where the next record starts: what was read is let go once, at the end
 
         loop {
-            let (size, size_len) = match decode_varint(&self.buffer, 0) {
+            let (size, size_len) = match decode_varint(&self.buffer, at) {
                 Ok(v) => v,
                 Err(_) => break, // not enough bytes yet for the Size varint
             };
-            let total = size_len + size as usize;
-            if self.buffer.len() < total {
+            if size > MAX_RECORD_SIZE {
+                self.buffer = Vec::new();
+                return Err(QMuxError::new(
+                    ErrorCode::FrameEncodingError,
+                    format!("a record of {size} bytes exceeds the maximum of {MAX_RECORD_SIZE}"),
+                ));
+            }
+            let start = at + size_len;
+            let end = start + size as usize;
+            if self.buffer.len() < end {
                 break;
             }
-            records.push(self.buffer[size_len..total].to_vec());
-            self.buffer.drain(..total);
+            records.push(self.buffer[start..end].to_vec());
+            at = end;
         }
+        self.buffer.drain(..at);
         Ok(records)
     }
 
@@ -839,6 +852,29 @@ pub fn next_bidi_stream_id(id: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_record_past_the_limit_is_refused_and_nothing_of_it_is_kept() {
+        for size in [MAX_RECORD_SIZE + 1, 1 << 40] {
+            let mut decoder = RecordDecoder::new();
+            let mut chunk = encode_varint(size).unwrap();
+            chunk.extend_from_slice(&[0; 1000]);
+            assert!(decoder.feed(&chunk).is_err());
+            assert!(decoder.buffer.is_empty());
+        }
+    }
+
+    /// The largest record a peer of this protocol sends: all of a stream's window in one frame, with the longest header.
+    #[test]
+    fn a_record_that_fills_a_window_is_read() {
+        let data = vec![7u8; crate::qmux_connection::DEFAULT_INITIAL_MAX_STREAM_DATA as usize];
+        let frame = encode_stream((1 << 62) - 4, (1 << 62) - 1, &data, true).unwrap();
+        assert!(frame.len() as u64 <= MAX_RECORD_SIZE);
+        let records = RecordDecoder::new()
+            .feed(&encode_record(&frame).unwrap())
+            .unwrap();
+        assert_eq!(records, vec![frame]);
+    }
 
     #[test]
     fn varint_matches_rfc9000_appendix_a1_worked_examples_byte_for_byte() {

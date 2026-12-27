@@ -83,6 +83,8 @@ struct StreamState {
     recv_window: u64,
     /// The window value last announced via MAX_STREAM_DATA.
     recv_window_granted: u64,
+    /// What the caller has taken (only with `grant_consumed`).
+    recv_consumed: u64,
     reliable_size: Option<u64>,
     reset_error_code: Option<ErrorCode>,
 }
@@ -98,6 +100,7 @@ impl StreamState {
             recv_buffered_up_to: 0,
             recv_window,
             recv_window_granted: recv_window,
+            recv_consumed: 0,
             reliable_size: None,
             reset_error_code: None,
         }
@@ -200,6 +203,17 @@ struct Inner {
     peer_streams_granted: u64,
 
     initial_max_stream_data: u64,
+    grant_consumed: bool,
+    grant_consumed_on: Option<(u64, u64)>,
+}
+
+impl Inner {
+    fn is_metered(&self, stream_id: u64) -> bool {
+        self.grant_consumed
+            || self
+                .grant_consumed_on
+                .is_some_and(|(id, _)| id == stream_id)
+    }
 }
 
 pub struct QMuxConnectionConfig {
@@ -207,6 +221,13 @@ pub struct QMuxConnectionConfig {
     pub initial_max_data: u64,
     pub initial_max_stream_data: u64,
     pub initial_max_streams_bidi: u64,
+    /// Whether the caller says what it has taken, with [`QMuxConnection::consumed`]. The peer then gets room on a stream
+    /// only for that, may not send past it, and gets no more streams for those that ended: what waits in the events
+    /// channel is bounded, however slowly it is read. Without it the peer gets new room as soon as its data arrives.
+    pub grant_consumed: bool,
+    /// The same for one stream that the peer opens: its id, and how much the peer may be ahead of what was taken (granted
+    /// with the first [`QMuxConnection::consumed`]).
+    pub grant_consumed_on: Option<(u64, u64)>,
 }
 
 impl Default for QMuxConnectionConfig {
@@ -216,6 +237,8 @@ impl Default for QMuxConnectionConfig {
             initial_max_data: DEFAULT_INITIAL_MAX_DATA,
             initial_max_stream_data: DEFAULT_INITIAL_MAX_STREAM_DATA,
             initial_max_streams_bidi: DEFAULT_INITIAL_MAX_STREAMS_BIDI,
+            grant_consumed: false,
+            grant_consumed_on: None,
         }
     }
 }
@@ -257,6 +280,8 @@ impl QMuxConnection {
             peer_streams_opened: 0,
             peer_streams_granted: config.initial_max_streams_bidi,
             initial_max_stream_data: config.initial_max_stream_data,
+            grant_consumed: config.grant_consumed,
+            grant_consumed_on: config.grant_consumed_on,
         };
         Self {
             inner: Mutex::new(inner),
@@ -305,6 +330,9 @@ impl QMuxConnection {
                 }
             };
             if let Some(limit) = blocked_limit {
+                if self.is_closed() {
+                    return Err(closed_while_waiting());
+                }
                 let frame = encode_streams_blocked(false, limit)?;
                 (self.send)(&encode_record(&frame)?);
                 notified.await;
@@ -459,6 +487,9 @@ impl QMuxConnection {
             match outcome {
                 (Some(available), _) => return Ok(available),
                 (None, blocked_frames) => {
+                    if self.is_closed() {
+                        return Err(closed_while_waiting());
+                    }
                     for frame in blocked_frames {
                         (self.send)(&encode_record(&frame)?);
                     }
@@ -625,8 +656,7 @@ impl QMuxConnection {
             inner.streams.clear();
             ids
         };
-        self.send_notify.notify_waiters();
-        self.stream_open_notify.notify_waiters();
+        self.wake_waiting();
         for stream_id in stream_ids {
             let _ = self.events.send(QMuxEvent::StreamDestroyed { stream_id });
         }
@@ -638,10 +668,14 @@ impl QMuxConnection {
     pub fn receive_bytes(&self, chunk: &[u8]) {
         let records = {
             let mut inner = self.inner.lock().unwrap();
+            if inner.closed {
+                return;
+            }
             match inner.decoder.feed(chunk) {
                 Ok(r) => r,
                 Err(err) => {
                     drop(inner);
+                    self.close_locally(err.error_code, &err.message);
                     self.emit_error(err.to_string());
                     return;
                 }
@@ -652,6 +686,40 @@ impl QMuxConnection {
                 break;
             }
             self.handle_record(&record);
+        }
+    }
+
+    /// `bytes` of what arrived on a stream have been taken (see [`QMuxConnectionConfig::grant_consumed`]).
+    pub fn consumed(&self, stream_id: u64, bytes: usize) {
+        let new_limit = {
+            let mut inner = self.inner.lock().unwrap();
+            if !inner.is_metered(stream_id) || inner.closed {
+                return;
+            }
+            // Where one stream carries input that may wait for long, nearly the whole window has to be there when it begins to wait:
+            // the room is topped up as soon as an eighth of it is used. Elsewhere half is enough.
+            let parts = if inner.grant_consumed_on.is_some() {
+                8
+            } else {
+                2
+            };
+            let Some(stream) = inner.streams.get_mut(&stream_id) else {
+                return;
+            };
+            stream.recv_consumed += bytes as u64;
+            let remaining = stream
+                .recv_window_granted
+                .saturating_sub(stream.recv_consumed);
+            if stream.recv_window.saturating_sub(remaining) < stream.recv_window / parts {
+                return;
+            }
+            stream.recv_window_granted = stream.recv_consumed + stream.recv_window;
+            stream.recv_window_granted
+        };
+        if let Ok(record) =
+            encode_max_stream_data(stream_id, new_limit).and_then(|f| encode_record(&f))
+        {
+            (self.send)(&record);
         }
     }
 
@@ -772,13 +840,17 @@ impl QMuxConnection {
                     let mut inner = self.inner.lock().unwrap();
                     inner.closed = true;
                 }
+                self.wake_waiting();
                 let _ = self.events.send(QMuxEvent::ConnectionClosed {
                     error_code: ErrorCode::from_code(error_code),
                     reason,
                 });
             }
             Frame::Datagram { data } => {
-                let _ = self.events.send(QMuxEvent::Datagram { data });
+                // Outside flow control, and nobody can say that it was taken.
+                if !self.inner.lock().unwrap().grant_consumed {
+                    let _ = self.events.send(QMuxEvent::Datagram { data });
+                }
             }
             Frame::Padding => {}
         }
@@ -816,9 +888,11 @@ impl QMuxConnection {
         }
         inner.peer_streams_opened = inner.peer_streams_opened.max(stream_ordinal);
         let stream_data = inner.initial_max_stream_data;
-        inner
-            .streams
-            .insert(stream_id, StreamState::new(stream_data, stream_data));
+        let mut stream = StreamState::new(stream_data, stream_data);
+        if let Some((_, window)) = inner.grant_consumed_on.filter(|(id, _)| *id == stream_id) {
+            stream.recv_window = window;
+        }
+        inner.streams.insert(stream_id, stream);
         Ok(PeerStreamLookup::Created)
     }
 
@@ -842,6 +916,7 @@ impl QMuxConnection {
 
         let outcome = {
             let mut inner = self.inner.lock().unwrap();
+            let grant_consumed = inner.is_metered(stream_id);
             let lookup = self.get_or_create_peer_stream(&mut inner, stream_id)?;
             if matches!(lookup, PeerStreamLookup::NotOurs) {
                 Outcome::Skip
@@ -860,6 +935,21 @@ impl QMuxConnection {
                             stream.recv_buffered_up_to
                         ),
                     ));
+                }
+
+                if grant_consumed {
+                    if matches!(stream.recv_state, RecvState::DataRecvd) {
+                        return Err(QMuxError::new(
+                            ErrorCode::StreamStateError,
+                            format!("stream {stream_id}: STREAM frame after its end"),
+                        ));
+                    }
+                    if stream.recv_buffered_up_to + data.len() as u64 > stream.recv_window_granted {
+                        return Err(QMuxError::new(
+                            ErrorCode::FlowControlError,
+                            format!("stream {stream_id}: more data than the window allows"),
+                        ));
+                    }
                 }
 
                 if matches!(stream.recv_state, RecvState::ResetRecvd) {
@@ -888,7 +978,9 @@ impl QMuxConnection {
                         // lifetime) has been consumed.
                         let remaining =
                             stream.recv_window_granted as i64 - stream.recv_buffered_up_to as i64;
-                        if remaining.saturating_mul(2) <= stream.recv_window as i64 {
+                        if !grant_consumed
+                            && remaining.saturating_mul(2) <= stream.recv_window as i64
+                        {
                             let new_limit = stream.recv_buffered_up_to + stream.recv_window;
                             stream.recv_window_granted = new_limit;
                             window_update = Some(new_limit);
@@ -1035,7 +1127,7 @@ impl QMuxConnection {
             }
             inner.streams.remove(&stream_id);
 
-            if is_client_initiated(stream_id) != inner.is_client {
+            if is_client_initiated(stream_id) != inner.is_client && !inner.grant_consumed {
                 let headroom = inner.peer_streams_granted as i64 - inner.peer_streams_opened as i64;
                 if headroom.saturating_mul(2) <= inner.max_streams_bidi as i64 {
                     let new_granted = inner.peer_streams_opened + inner.max_streams_bidi;
@@ -1070,6 +1162,7 @@ impl QMuxConnection {
         if already {
             return;
         }
+        self.wake_waiting();
         if let Ok(frame) = encode_connection_close(false, error_code.code(), None, reason) {
             if let Ok(record) = encode_record(&frame) {
                 (self.send)(&record);
@@ -1077,9 +1170,24 @@ impl QMuxConnection {
         }
     }
 
+    fn is_closed(&self) -> bool {
+        self.inner.lock().unwrap().closed
+    }
+
+    /// Wake whoever waits for the peer to grant room, to find the connection closed.
+    fn wake_waiting(&self) {
+        self.send_notify.notify_waiters();
+        self.stream_open_notify.notify_waiters();
+    }
+
     fn emit_error(&self, message: String) {
         let _ = self.events.send(QMuxEvent::Error { message });
     }
+}
+
+/// What a caller gets that waited for room the peer can no longer grant.
+fn closed_while_waiting() -> QMuxError {
+    QMuxError::new(ErrorCode::NoError, "the connection closed".to_string())
 }
 
 #[cfg(test)]
@@ -1087,6 +1195,135 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use tokio::sync::mpsc;
+
+    /// A record that is refused ends the connection, and nothing is taken in after it.
+    #[test]
+    fn a_refused_record_closes_the_connection() {
+        let (events, mut seen) = mpsc::unbounded_channel();
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let out = sent.clone();
+        let q = QMuxConnection::new(
+            QMuxConnectionConfig::default(),
+            move |b: &[u8]| out.lock().unwrap().push(b.to_vec()),
+            events,
+        );
+        let announced = (0xc000_0000_0000_0000u64 | 1 << 40).to_be_bytes();
+        for _ in 0..100 {
+            q.receive_bytes(&announced);
+        }
+        assert!(q.is_closed());
+        assert_eq!(sent.lock().unwrap().len(), 1, "one CONNECTION_CLOSE");
+        let mut errors = 0;
+        while let Ok(event) = seen.try_recv() {
+            errors += matches!(event, QMuxEvent::Error { .. }) as usize;
+        }
+        assert_eq!(errors, 1);
+    }
+
+    /// Of one stream only what was taken makes room; the others are served as before.
+    #[test]
+    fn one_stream_gets_room_for_what_was_taken_only() {
+        let (events, mut seen) = mpsc::unbounded_channel();
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let out = sent.clone();
+        let q = QMuxConnection::new(
+            QMuxConnectionConfig {
+                is_client: false,
+                initial_max_stream_data: 1000,
+                grant_consumed_on: Some((0, 4000)),
+                ..Default::default()
+            },
+            move |b: &[u8]| out.lock().unwrap().push(b.to_vec()),
+            events,
+        );
+        let send = |id: u64, offset: u64, n: usize| {
+            let frame = encode_stream(id, offset, &vec![0; n], false).unwrap();
+            q.receive_bytes(&encode_record(&frame).unwrap());
+        };
+        let granted = || {
+            let mut limits = Vec::new();
+            for record in sent.lock().unwrap().drain(..) {
+                for body in RecordDecoder::new().feed(&record).unwrap() {
+                    for frame in decode_frames(&body).unwrap() {
+                        if let Frame::MaxStreamData {
+                            stream_id,
+                            max_stream_data,
+                        } = frame
+                        {
+                            limits.push((stream_id, max_stream_data));
+                        }
+                    }
+                }
+            }
+            limits
+        };
+        send(4, 0, 600);
+        assert_eq!(granted(), [(4, 1600)]);
+        send(0, 0, 600);
+        assert_eq!(granted(), [], "nothing was taken yet");
+        q.consumed(0, 100);
+        assert_eq!(granted(), [(0, 4100)]);
+        q.consumed(0, 499);
+        assert_eq!(granted(), [], "less than an eighth of the window");
+        q.consumed(0, 1);
+        assert_eq!(granted(), [(0, 4600)]);
+        send(0, 600, 4000);
+        assert!(!q.is_closed() && granted().is_empty());
+        send(0, 4600, 1);
+        assert!(q.is_closed(), "past what it was given");
+        let mut why = None;
+        while let Ok(event) = seen.try_recv() {
+            if let QMuxEvent::Error { message } = event {
+                why = Some(message);
+            }
+        }
+        assert!(why.unwrap().contains("more data than the window allows"));
+    }
+
+    /// Nobody answers: a write past the window, or a stream past the limit, waits for the peer.
+    #[tokio::test]
+    async fn whoever_waits_for_the_peer_is_told_that_the_connection_closed() {
+        type End = fn(&QMuxConnection);
+        let ends: [(&str, End); 3] = [
+            ("destroy", |q| q.destroy()),
+            ("CONNECTION_CLOSE", |q| {
+                let frame = encode_connection_close(true, 0, None, "bye").unwrap();
+                q.receive_bytes(&encode_record(&frame).unwrap());
+            }),
+            ("a protocol error", |q| {
+                q.receive_bytes(&encode_record(&[0x3f; 8]).unwrap());
+            }),
+        ];
+        for (what, end) in ends {
+            let (events, _keep) = mpsc::unbounded_channel();
+            let q = Arc::new(QMuxConnection::new(
+                QMuxConnectionConfig::default(),
+                |_| {},
+                events,
+            ));
+            let params = TransportParameters {
+                initial_max_streams_bidi: Some(1),
+                ..Default::default()
+            };
+            let params = encode_transport_parameters(&params).unwrap();
+            q.receive_bytes(&encode_record(&params).unwrap());
+            let id = q.open_stream().await.unwrap();
+            let (writer, opener) = (q.clone(), q.clone());
+            let write = tokio::spawn(async move {
+                let data = vec![0u8; DEFAULT_INITIAL_MAX_STREAM_DATA as usize + 1];
+                writer.write_stream(id, &data).await
+            });
+            let open = tokio::spawn(async move { opener.open_stream().await });
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            assert!(!write.is_finished() && !open.is_finished(), "{what}");
+            end(&q);
+            let both = async { (write.await.unwrap(), open.await.unwrap()) };
+            let (write, open) = tokio::time::timeout(std::time::Duration::from_secs(5), both)
+                .await
+                .unwrap_or_else(|_| panic!("{what}: still waiting"));
+            assert!(write.is_err() && open.is_err(), "{what}");
+        }
+    }
 
     /// Wire two connections together via unbounded channels, pumped by
     /// background tasks that `yield_now()` before delivering -- a

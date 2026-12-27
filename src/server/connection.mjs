@@ -45,6 +45,8 @@ import { HOST_KEY_PREFIX, HOST_KEY_SIG_PREFIX, findClientNonce, hostKeyProofMess
 import { checkKeyRequest } from '../key-options.mjs';
 import { resolveUsernamePattern, usernameAllowed } from './username.mjs';
 import { SHARES_FEATURE, createShareSession } from '../shares.mjs';
+import { allTaken, Fifo, InputGate, InputShare, INPUT_WINDOW, MAX_ON_ITS_WAY, MAX_WAITING_INPUT, NOT_KEPT_UP, OutputQueue, QUEUED_MESSAGE_COST, STREAM_WINDOW, TOO_MUCH_INPUT } from './flow.mjs';
+import { ptyInput, ptyOutput } from './pty-io.mjs';
 
 export const STREAM_ANNOUNCE = 'stream-announce';
 export { SESSION_SEAL_FEATURE, SESSION_SEAL_REQUIRED_FEATURE };
@@ -121,9 +123,60 @@ export function assertLoginTimeoutMs(v, where) {
   if (typeof v !== 'number' || !Number.isFinite(v) || v < 0) throw new TypeError(`${where}: loginTimeoutMs must be a non-negative number of milliseconds (0 = no deadline)`);
 }
 
+/**
+ * What a peer may send before it has logged in, all told: a login is a few messages and a few kB, and whoever sends more is not logging in.
+ * It bounds what waits for the login in both directions (each of the few messages gets at most a short answer).
+ */
+export const MAX_LOGIN_BYTES = 256 * 1024;
+/** Control messages and streams a peer may send and open before it has logged in. */
+const MAX_LOGIN_ITEMS = 256;
+
 const MAX_PENDING_WRITES = 8;
 const MAX_RENAME_PATH_BYTES = 4096;
 const WRITE_IDLE_MS = 30_000;
+
+/**
+ * The open channels of a connection. Input that waits for the program of a channel counts for the connection until the channel is over: the
+ * session may go on without it, and what waits there counts there (`HostedSession.input`), but it does not take the room of the others.
+ */
+class Channels extends Map {
+  /** channel -> stream -> what it brought. @type {Map<number, Map<object | null, InputShare>>} */
+  #shares = new Map();
+  #closed = new Set();
+  #count;
+
+  /** @param {(bytes: number, stream: object | null) => void} count - told how much more input waits, or (negative) less */
+  constructor(count) { super(); this.#count = count; }
+
+  /** The input that comes for an open channel on `stream` (null: in messages of a transport without one); undefined once the channel is gone. */
+  share(id, stream) {
+    if (!this.has(id) || this.#closed.has(id)) return undefined;
+    let shares = this.#shares.get(id);
+    if (!shares) this.#shares.set(id, shares = new Map());
+    let share = shares.get(stream);
+    if (!share) shares.set(stream, share = new InputShare((n) => this.#count(n, stream)));
+    return share;
+  }
+
+  /** The client has closed it. Its program may take a while to end; no more input goes to it. */
+  close(id) {
+    this.#closed.add(id);
+    for (const share of this.#shares.get(id)?.values() ?? []) share.end();
+    this.#shares.delete(id);
+  }
+
+  isClosed(id) { return this.#closed.has(id); }
+
+  delete(id) {
+    this.close(id);
+    this.#closed.delete(id);
+    return super.delete(id);
+  }
+
+  clear() {
+    for (const id of [...this.keys()]) this.delete(id);
+  }
+}
 
 const MAX_CHANNELS = 64;
 const REPLAY_CHUNK_BYTES = 32 * 1024;
@@ -213,18 +266,21 @@ export function createConnectionFactory(cfg) {
    * `waitForPeer: true` (#253) says the far side is not there yet (the half a page dialled to a pipe relay, before any operator has): the login clock
    * (`loginTimeoutMs`) does not start at `attach()` but at the first byte or message the far side sends, or at `startLoginClock()` (a pairing signal), whichever
    * comes first. Default `false`: the connection is the far side arriving, so the clock starts now. No effect on an `authenticated` connection.
+   *
+   * `drained()` (bytes): a promise while more waits in the transport than it should, else undefined; what is sent waits for it. `closeTransport(reason?)`
+   * is given a reason when the peer broke a rule it can be told of.
    */
-  return function attach({ send: sendBytes, sendMessage = null, remote = {}, authenticated = null, dataStreams = true, closeTransport = null, e2e: e2eOverride, channelBinding = null, datagrams = null, sealSession: sealOverride, waitForPeer = false }) {
+  return function attach({ send: sendBytes, sendMessage = null, remote = {}, authenticated = null, dataStreams = true, closeTransport = null, e2e: e2eOverride, channelBinding = null, datagrams = null, sealSession: sealOverride, waitForPeer = false, drained = null }) {
     const cid = ++counter;
     const log = (m) => cfg.log(`[conn ${cid}] ${m}`);
     const state = {
       sessionId: randomUUID(), nonce: null, username: authenticated?.username ?? null, authed: !!authenticated,
-      closed: false, nextChannel: 0, fingerprint: authenticated?.fingerprint ?? null,
+      closed: false, nextChannel: 0, onItsWay: 0, fingerprint: authenticated?.fingerprint ?? null,
       /** What `authorize()` granted, when it returned a capability set instead of `true` (#122). */
       grant: authenticated?.grant ?? null,
     };
     /** @type {Map<number, any>} */
-    const channels = new Map();
+    const channels = new Channels((n, stream) => countInput(n, stream));
     const live = { channels, fingerprint: () => state.fingerprint };
     liveConnections.add(live);
 
@@ -344,7 +400,6 @@ export function createConnectionFactory(cfg) {
     const decoder = new FrameDecoder();
     const pendingSends = [];
     let control = null;
-    let chain = Promise.resolve();
     /** This connection as the relay hub sees it (created on first need). */
     let relayHandle = null;
     /** Ends the connection at `connectionTtlMs` after authentication (#125). */
@@ -355,6 +410,24 @@ export function createConnectionFactory(cfg) {
     let loginTimer = null;
     /** Set when the login deadline has passed: nothing the peer sends after that is handled, and a login still in flight does not complete. */
     let loginExpired = false;
+    /** Set when the login was refused: the peer is being told, and nothing more of it is handled. */
+    let loginRefused = false;
+    let loginBytes = 0;
+    let loginItems = 0;
+
+    /**
+     * Whether `bytes` more bytes and `items` more messages or streams of the peer are taken in: always after login; before it, up to the
+     * limits, past which the connection is closed at once (a peer that floods is not told why: it may not be reading).
+     */
+    function admit(bytes, items = 0) {
+      if (state.closed) return false;
+      if (state.authed) return true;
+      loginBytes += bytes; loginItems += items;
+      if (loginBytes <= MAX_LOGIN_BYTES && loginItems <= MAX_LOGIN_ITEMS) return true;
+      reportRefused('bad-request', 'too much was sent before the login');
+      shutdown('too much was sent before the login');
+      return false;
+    }
 
     // A sealed session (#155): after login, a signed KeyExchange for this connection's session id seals everything
     // that follows (control messages, gateway and endpoint data included) as EncryptedFrames on channel 0.
@@ -445,7 +518,7 @@ export function createConnectionFactory(cfg) {
         try { return Promise.resolve(sendMessage(msg)).catch(() => {}); } catch { return Promise.resolve(); }
       }
       const bytes = frameEncode(msg);
-      if (control) return control.write(bytes).catch(() => {});
+      if (control) return control.write(bytes).then(() => drained?.(), () => {});
       pendingSends.push(bytes);
       return Promise.resolve();
     };
@@ -460,9 +533,10 @@ export function createConnectionFactory(cfg) {
       return Promise.race([Promise.resolve(sent).catch(() => {}), new Promise((r) => { timer = setTimeout(r, FINAL_MESSAGE_DRAIN_MS); })]).finally(() => clearTimeout(timer));
     }
 
-    function shutdown(why) {
+    function shutdown(why, tell) {
       if (state.closed) return;
       state.closed = true;
+      for (const go of roomWaiters.splice(0)) go();
       liveConnections.delete(live);
       clearTimeout(ttlTimer);
       clearTimeout(sealTimer);
@@ -483,7 +557,7 @@ export function createConnectionFactory(cfg) {
       fileWrites.clear();
       try { qmux?.destroy(new Error(why)); } catch { /* already gone */ }
       // The host ending the connection (a relay bridge ending, a refused login) must end the socket too.
-      try { closeTransport?.(); } catch { /* already gone */ }
+      try { closeTransport?.(tell); } catch { /* already gone */ }
       relayHandle && cfg.relay?.drop(relayHandle);
       log(`closed (${why})`);
     }
@@ -493,7 +567,81 @@ export function createConnectionFactory(cfg) {
     // first, then the connection is torn down.
     // The messages already queued are still served first (the last ones of a peer that is closing are not lost), but a gateway request the network is still working
     // on is told at once: its peer is gone, and the queue would otherwise wait for the network until its own timeout.
-    const shutdownAfterQueue = (why) => { gateway?.abortPending?.(); chain = chain.then(() => shutdown(why)); };
+    const shutdownAfterQueue = (why, tell) => { gateway?.abortPending?.(); inTurn(() => shutdown(why, tell)); };
+
+    // ── Input that waits ──────────────────────────────────────────────
+    // What the peer sent counts against its window until it was handled and, for input, until the program has taken it. So a program that
+    // does not read holds its client up, and nobody else; up to `INPUT_WINDOW` of it may wait while a Signal, a Resize or a Close that
+    // comes after it still gets through.
+    let inputHeld = 0;
+    /** The part of it that is messages which are not handled yet. */
+    let inboxHeld = 0;
+    const roomWaiters = [];
+    /** `n` more bytes that came on `stream` wait, or (negative) no longer do: then the peer gets room for as many. */
+    function countInput(n, stream) {
+      inputHeld += n;
+      if (n > 0) { stream?.hold?.(n); return; }
+      stream?.release?.(-n);
+      if (inputHeld <= INPUT_WINDOW / 2) for (const go of roomWaiters.splice(0)) go();
+    }
+    /** After `size` more bytes: is this more than a peer that keeps to its windows can have waiting? There is one window for each data stream. */
+    function isFlooded(size) {
+      const streams = dataStreams ? channels.size * STREAM_WINDOW : 0;
+      // Over a relay bridge there is no transport of its own to end: `channelInput` ends the session, and only a flood that nobody handles ends more.
+      return inputHeld > MAX_WAITING_INPUT * (closeTransport ? 1 : 2) + streams && inputHeld > size;
+    }
+    /** The peer sends without regard to its window, or a session has too much waiting: it is told why, and ended. */
+    function refuseInput() {
+      if (state.closed) return;
+      reportRefused('bad-request', TOO_MUCH_INPUT);
+      shutdown(TOO_MUCH_INPUT, TOO_MUCH_INPUT);
+    }
+    /** Pass input that came in a message to a channel. */
+    function channelInput(channelId, data) {
+      const ch = channels.get(channelId);
+      if (!ch?.input || !data?.byteLength || channels.isClosed(channelId)) return;
+      const refused = ch.input(data, channels.share(channelId, control)) === false;
+      if (closeTransport) {
+        if (refused) refuseInput();
+        return;
+      }
+      const waiting = inputHeld - inboxHeld;
+      if (refused || (waiting > MAX_WAITING_INPUT && waiting > data.byteLength)) {
+        log(`channel ${channelId} ended: ${TOO_MUCH_INPUT}`);
+        ch.kill?.();
+        if (channels.delete(channelId)) void send(closeMsg({ channelId }));
+      }
+    }
+
+    /** What is to be done in turn: messages that are not handled yet (`m`, with what each costs), and what the host does between them (`run`). */
+    const inbox = new Fifo();
+    let serving = false;
+    async function serve() {
+      serving = true;
+      for (let next; (next = inbox.shift());) {
+        const { m, cost, run } = next;
+        try { await (run ? run() : handle(m)); } catch (e) { log(`handler error: ${e.message}`); }
+        if (run) continue;
+        inboxHeld -= cost;
+        countInput(-cost, control);
+      }
+      serving = false;
+    }
+    function inTurn(run) {
+      inbox.push({ run });
+      if (!serving) void Promise.resolve().then(serve);
+      serving = true;
+    }
+    /** Queue one message; `size` is what it took on the wire. */
+    function queueMessage(m, size) {
+      const cost = size + QUEUED_MESSAGE_COST;
+      inboxHeld += cost;
+      countInput(cost, control);
+      if (isFlooded(cost)) refuseInput();
+      inbox.push({ m, cost });
+      if (!serving) void Promise.resolve().then(serve);
+      serving = true;
+    }
 
     if (qmux) {
     qmux.onError = (e) => log(`qmux error: ${e.message}`);
@@ -501,12 +649,13 @@ export function createConnectionFactory(cfg) {
     qmux.onStreamOpen = (s) => {
       if (s.id !== 0) { bindDataStream(s); return; }
       control = s;
+      s.setReceiveWindow(INPUT_WINDOW, 8); // nearly all of it has to be there when input begins to wait
       s.onData = (d) => {
         // a frame that does not decode is logged and dropped; the good frames around it are handled (COMPATIBILITY.md rule 7)
-        const { messages: msgs, errors, fatal } = decoder.feedAll(d);
+        const { messages: msgs, sizes, errors, fatal } = decoder.feedAll(d);
         for (const e of errors) log(`frame decode error: ${e.message}`);
         if (fatal) log(`frame decode error: ${fatal.message}`);
-        for (const m of msgs) chain = chain.then(() => handle(m)).catch((e) => log(`handler error: ${e.message}`));
+        msgs.forEach((m, i) => { if (admit(0, 1)) queueMessage(m, sizes[i]); });
       };
       s.onEnd = () => shutdownAfterQueue('control stream FIN');
       s.onReset = () => shutdownAfterQueue('control stream reset');
@@ -516,6 +665,7 @@ export function createConnectionFactory(cfg) {
     }
 
     function bindDataStream(s) {
+      if (!admit(0, 1)) return;
       const channelId = pendingStreams.shift();
       const ch = channelId !== undefined ? channels.get(channelId) : undefined;
       if (!ch?.bind) { s.close().catch(() => {}); return; }
@@ -525,7 +675,7 @@ export function createConnectionFactory(cfg) {
     // ── Auth ──────────────────────────────────────────────────────────
 
     async function handle(m) {
-      if (state.closed || loginExpired) return;
+      if (state.closed || loginExpired || loginRefused) return;
       if (!state.authed) return handleAuth(m);
       if (sealOn) {
         const inner = await sealedInput(m);
@@ -550,13 +700,13 @@ export function createConnectionFactory(cfg) {
         case MSG.OPEN: return handleOpen(m);
         case MSG.SESSION_DATA:
           if (e2eFor(m.channel_id)) { log(`ignored plaintext SessionData on E2E channel ${m.channel_id}`); return; }
-          channels.get(m.channel_id)?.input?.(m.data);
+          channelInput(m.channel_id, m.data);
           return;
         case MSG.KEY_EXCHANGE: return handleKeyExchange(m);
         case MSG.ENCRYPTED_FRAME: return handleEncryptedFrame(m);
         case MSG.RESIZE: channels.get(m.channel_id)?.resize?.(m.cols, m.rows); return;
         case MSG.SIGNAL: channels.get(m.channel_id)?.signal?.(String(m.signal ?? '')); return;
-        case MSG.CLOSE: { const ch = channels.get(m.channel_id); if (ch) { ch.kill?.(); } return; }
+        case MSG.CLOSE: { const ch = channels.get(m.channel_id); if (ch) { channels.close(m.channel_id); ch.kill?.(); } return; }
         case MSG.FILE_OP: return handleFileOp(m);
         case MSG.FILE_CHUNK: return (fileWrites.has(m.channel_id) ? handleWriteChunk(m) : channels.get(m.channel_id)?.chunk?.(m));
         case MSG.ATTACH: return handleAttach(m, false);
@@ -606,7 +756,7 @@ export function createConnectionFactory(cfg) {
         return;
       }
       st.recvCounter += 1;
-      channels.get(m.channel_id)?.input?.(plain);
+      channelInput(m.channel_id, plain);
     }
 
     /**
@@ -670,6 +820,7 @@ export function createConnectionFactory(cfg) {
     }
 
     async function refuse(reason, code = 'bad-request', who) {
+      loginRefused = true;
       log(`AUTH_FAIL: ${reason}`);
       reportRefused(code, reason, who);
       await boundedFinal(send(authFail({ reason })));
@@ -678,6 +829,7 @@ export function createConnectionFactory(cfg) {
 
     async function handleAuth(m) {
       if (m.type === MSG.HELLO) {
+        if (state.method !== undefined) return refuse('a second Hello');
         const user = String(m.username ?? '');
         if (!usernameAllowed(cfg.usernamePattern, user)) return refuse(`bad username ${JSON.stringify(user)}`);
         const method = m.auth_method || 'pubkey';
@@ -869,7 +1021,9 @@ export function createConnectionFactory(cfg) {
     function hubHandle() {
       relayHandle ??= {
         send, fingerprint: state.fingerprint, username: state.username,
-        close: () => shutdownAfterQueue('relay bridge ended'),
+        close: (why) => shutdownAfterQueue(why ?? 'relay bridge ended', why),
+        // What this connection sends over a bridge waits until its peer has taken it, and holds this one up meanwhile.
+        count: (n) => countInput(n, control),
       };
       return relayHandle;
     }
@@ -1074,9 +1228,25 @@ export function createConnectionFactory(cfg) {
     function virtualAttachment(hosted, channelId, mode) {
       let out = Promise.resolve();
       const enqueue = (fn) => { out = out.then(fn).catch(() => {}); return out; };
+      const queue = new OutputQueue();
+      // Pieces whose turn has not come. They let go of their bytes when the client has left: the chain itself may stand still.
+      const held = new Set();
+      queue.onDropped = () => { for (const piece of held) piece.bytes = null; held.clear(); };
       return {
-        connId: cid, channelId, mode, username: state.username, principal: principalKey(),
-        write: (bytes) => enqueue(() => send(sessionData({ channelId, data: bytes }))),
+        connId: cid, channelId, mode, username: state.username, principal: principalKey(), queue,
+        write(bytes) {
+          const piece = { bytes };
+          held.add(piece);
+          return enqueue(async () => {
+            held.delete(piece);
+            const data = piece.bytes;
+            piece.bytes = null;
+            if (!data) return;
+            const n = data.byteLength;
+            state.onItsWay += n;
+            try { await send(sessionData({ channelId, data })); } finally { state.onItsWay -= n; }
+          });
+        },
         notify: (msg) => enqueue(() => send(presenceMsg(msg))),
         exit: (code) => enqueue(async () => {
           channels.delete(channelId);
@@ -1088,6 +1258,10 @@ export function createConnectionFactory(cfg) {
           channels.get(channelId)?.detach?.();
           void enqueue(() => send(closeMsg({ channelId })));
         },
+        tooSlow(why) {
+          void enqueue(() => send(errorMsg({ code: NOT_KEPT_UP, message: why })));
+          this.replaced();
+        },
       };
     }
 
@@ -1096,7 +1270,7 @@ export function createConnectionFactory(cfg) {
       const control = () => att.mode === 'control';
       const ch = {
         session: hosted, attachment: att,
-        input: (d) => { if (control()) hosted.input(att, d); },
+        input: (d, share) => (control() ? hosted.input(att, d, share) : undefined),
         resize: (c, r) => { if (control()) hosted.handlers.resize?.(c, r); },
         signal: (name) => { if (control()) hosted.handlers.signal?.(name); },
         // The client closed the channel: the session's owner ends it, anyone else just leaves it.
@@ -1129,6 +1303,7 @@ export function createConnectionFactory(cfg) {
       const writerId = mode === 'control' ? m.writer_id : undefined;
       if (s.attachments.size - (s.replacesAttachment(att, writerId) ? 1 : 0) >= MAX_ATTACHMENTS) return fail(3, 'too many attachments to this session');
       if (channels.size >= MAX_CHANNELS) return fail(3, 'too many open channels');
+      if (state.onItsWay > MAX_ON_ITS_WAY) return fail(3, 'too much output waits for this connection');
 
       let from = s.ring.start;
       if (isResume) {
@@ -1148,11 +1323,20 @@ export function createConnectionFactory(cfg) {
       // Reply, replay, then (if the process is already over) its exit -- all before any live output,
       // which only reaches `att` once `s.attach(att)` registers it, after these are queued.
       const self = { session_id: s.id, mode, username: state.username, channel_id: channelId, seq: from, ...(inputSeq !== undefined ? { input_seq: inputSeq } : {}) };
-      att.notify({ attachments: [self, ...s.roster(previous)] });
+      const reply = { attachments: [self, ...s.roster(previous)] };
+      att.queue.add(0, () => att.notify(reply));
       const replay = s.ring.read(from);
-      for (let off = 0; off < replay.byteLength; off += REPLAY_CHUNK_BYTES) att.write(replay.subarray(off, off + REPLAY_CHUNK_BYTES));
-      if (s.state === 'exited') att.exit(s.exitCode ?? 0);
-      else s.attach(att);
+      for (let off = 0; off < replay.byteLength; off += REPLAY_CHUNK_BYTES) {
+        const chunk = replay.slice(off, off + REPLAY_CHUNK_BYTES); // of its own: a part would keep the whole
+        att.queue.add(chunk.byteLength, () => att.write(chunk));
+      }
+      if (s.state === 'exited') {
+        att.queue.add(0, () => att.exit(s.exitCode ?? 0));
+        reg._keepRests(s, [att], mode === 'control' ? att : undefined);
+      } else {
+        s.attach(att);
+        reg._keepToTheTotal();
+      }
       previous?.replaced?.(); // after `att` is attached, so the session is never unattended in between
       log(`${isResume ? 'resumed' : `attached (${mode})`} session ${s.id.slice(0, 8)} on channel ${channelId} from seq ${from}`);
     }
@@ -1196,12 +1380,25 @@ export function createConnectionFactory(cfg) {
       let wq = Promise.resolve();
       const buffered = [];
       const boundWaiters = [];
+      // A client that cannot open streams at all does not hold its program up for good: after this long its output is dropped, as it is
+      // when the program ends first (`closeStream`), and the program goes on.
+      let noStream = false;
+      let streamTimer = null;
+      const dropBuffered = () => { clearTimeout(streamTimer); for (const b of buffered.splice(0)) b.done(); };
+      const giveUpStream = () => {
+        noStream = true;
+        dropBuffered();
+        log(`exec channel ${channelId}: no data stream; output is dropped`);
+      };
       const inputCbs = [];
       const endCbs = [];
       const signalCbs = [];
       /** Hosted: this connection's attachment (set below). */
       let att = null;
-      const input = (d) => { if (hosted) hosted.input(att, d); else for (const cb of inputCbs) cb(d); };
+      const toProgram = (d) => allTaken(inputCbs.map((cb) => cb(d)));
+      const programEnd = () => { for (const cb of endCbs) cb(); };
+      const stdin = hosted ? null : new InputGate(toProgram);
+      const input = (d, share) => (hosted ? hosted.input(att, d, share) : stdin.write(d, share));
 
       const signalTo = (name) => {
         const n = name.replace(/^SIG/, '').toUpperCase();
@@ -1210,24 +1407,28 @@ export function createConnectionFactory(cfg) {
       };
       const ch = {
         keyed: !hosted, // counts toward the key's `max-sessions` (a hosted session is counted by the registry)
-        kill: () => abort.abort(),
+        kill: () => { stdin?.clear(); abort.abort(); },
         signal: signalTo,
         bind(s) {
           stream = s;
+          clearTimeout(streamTimer);
           s.onData = (d) => {
             // A client that primes (see header) sends one lone 0x00 first.
             if (!primerChecked) {
               primerChecked = true;
-              if (d.byteLength === 1 && d[0] === 0) { hosted?.countInput(att, 1); return; }
+              if (d.byteLength === 1 && d[0] === 0) { hosted?.countInput(att, 1); return undefined; }
             }
-            if (d.byteLength) input(d);
+            if (!d.byteLength || channels.isClosed(channelId)) return undefined;
+            const share = channels.share(channelId, s);
+            if (input(d, share) === false || isFlooded(d.byteLength)) refuseInput();
+            return s.hold ? undefined : share?.room(); // a transport that reads for itself waits for it
           };
           // The end of a stream whose writer has moved on is not the end of that writer's input.
-          s.onEnd = () => { if (!att?.fenced) for (const cb of endCbs) cb(); };
+          s.onEnd = () => { if (hosted) hosted.endInput(att); else stdin.end(programEnd); };
           // A hosted session outlives its stream; an unhosted one dies with it.
           s.onReset = () => { if (!hosted) abort.abort(); };
           const pending = buffered.splice(0);
-          wq = wq.then(async () => { for (const b of pending) await s.write(b).catch(() => {}); });
+          wq = wq.then(async () => { for (const b of pending) { await s.write(b.bytes).then(() => drained?.(), () => {}); b.done(); } });
           for (const r of boundWaiters.splice(0)) r();
         },
       };
@@ -1239,23 +1440,31 @@ export function createConnectionFactory(cfg) {
       let timer = null;
       if (b.execOptions.timeoutMs > 0) timer = setTimeout(() => abort.abort(), b.execOptions.timeoutMs);
 
+      // Stopped before the client had opened its stream: nobody waits for that any more.
+      abort.signal.addEventListener('abort', dropBuffered, { once: true });
+
       // Output to the opening connection's data stream (held until the client has opened it).
       const toStream = (bytes) => {
         if (!dataStreams) {
           wq = wq.then(() => send(sessionData({ channelId, data: bytes })));
           return wq;
         }
-        if (!stream) { buffered.push(bytes); return Promise.resolve(); }
+        if (noStream) return Promise.resolve(); // not later either: it would be output with a hole in it
+        if (!stream) {
+          if (abort.signal.aborted) return Promise.resolve();
+          streamTimer ??= setTimeout(giveUpStream, cfg.bindTimeoutMs * 3);
+          return new Promise((done) => { buffered.push({ bytes, done }); });
+        }
         const s = stream;
-        wq = wq.then(() => s.write(bytes).catch(() => {}));
+        wq = wq.then(() => s.write(bytes).then(() => drained?.(), () => {}));
         return wq;
       };
       // Output is ready but the client's stream may not have been bound yet (a host without
       // announce support waits for the first byte): give it a bounded chance rather than
       // dropping the output or hanging forever.
       const closeStream = async (code) => {
-        if (dataStreams && !stream) await Promise.race([new Promise((r) => boundWaiters.push(r)), new Promise((r) => setTimeout(r, cfg.bindTimeoutMs))]);
-        if (dataStreams && !stream) log(`exec channel ${channelId}: data stream never appeared; output dropped`);
+        if (dataStreams && !stream && !noStream) await Promise.race([new Promise((r) => boundWaiters.push(r)), new Promise((r) => setTimeout(r, cfg.bindTimeoutMs))]);
+        if (dataStreams && !stream) { dropBuffered(); log(`exec channel ${channelId}: data stream never appeared; output dropped`); }
         await wq;
         try { await stream?.close(); } catch { /* peer gone */ }
         await finishChannel(channelId, Number.isInteger(code) ? code : 0);
@@ -1269,11 +1478,17 @@ export function createConnectionFactory(cfg) {
           exit: (code) => closeStream(code),
           flush: () => wq,
           replaced() { ch.detach(); void send(closeMsg({ channelId })); },
+          tooSlow(why) {
+            channels.delete(channelId);
+            void send(errorMsg({ code: NOT_KEPT_UP, message: why }));
+            const s = stream;
+            void wq.then(() => s?.close()).catch(() => {}).then(() => send(closeMsg({ channelId })));
+          },
         };
         hosted.takeWriter(att, m.writer_id);
         hosted.handlers = {
-          input: (d) => { for (const cb of inputCbs) cb(d); },
-          inputEnd: () => { for (const cb of endCbs) cb(); },
+          input: toProgram,
+          inputEnd: programEnd,
           signal: signalTo,
           resize: () => {},
           kill: () => abort.abort(),
@@ -1298,9 +1513,7 @@ export function createConnectionFactory(cfg) {
         signal: abort.signal,
         write(data) {
           const bytes = toBytes(data);
-          if (!hosted) return toStream(bytes);
-          hosted.push(bytes);
-          return wq;
+          return hosted ? hosted.push(bytes) ?? Promise.resolve() : toStream(bytes);
         },
         onInput: (cb) => inputCbs.push(cb),
         onInputEnd: (cb) => endCbs.push(cb),
@@ -1445,13 +1658,11 @@ export function createConnectionFactory(cfg) {
       } catch (e) {
         return send(openFail({ reason: `pty spawn failed: ${e.message}` }));
       }
+      const stdin = ptyInput(proc, (why) => log(`pty channel ${channelId}: ${why}`));
       const ctl = {
         keyed: !cfg.sessions, // counts toward the key's `max-sessions` (a hosted session is counted by the registry)
         // Bytes, not a `Buffer`: there is none in a browser (#133), and node-pty's streams take a Uint8Array as is.
-        // A write to a process that has exited throws; that is expected and dropped, anything else is logged.
-        input: (data) => {
-          try { proc.write(Uint8Array.from(data)); } catch (e) { log(`pty channel ${channelId}: input not written: ${e?.message ?? e}`); }
-        },
+        input: (data) => stdin.write(data),
         resize: (c, r) => { try { proc.resize(c || cols, r || rows); } catch { /* exited */ } },
         signal: (name) => { try { proc.kill(`SIG${name.replace(/^SIG/, '').toUpperCase()}`); } catch { /* exited */ } },
         kill: () => { try { proc.kill(); } catch { /* exited */ } },
@@ -1463,8 +1674,9 @@ export function createConnectionFactory(cfg) {
         const att = virtualAttachment(hosted, channelId, 'control');
         attachedChannel(hosted, att);
         hosted.takeWriter(att, m.writer_id);
-        proc.onData((d) => hosted.push(Uint8Array.from(toBytes(d))));
-        proc.onExit(({ exitCode }) => hosted.finish(exitCode ?? 0));
+        const output = ptyOutput(proc, { write: (bytes) => hosted.push(bytes), onTooMuch: () => hosted.endBehind() });
+        proc.onData((d) => output(Uint8Array.from(toBytes(d))));
+        proc.onExit(({ exitCode }) => { stdin.end(); hosted.finish(exitCode ?? 0); });
         const opened = send(openOk({
           channelId, dataMode: 'virtual', capabilities: ['resize', 'signal'],
           sessionId: hosted.id, token: hosted.token,
@@ -1475,10 +1687,23 @@ export function createConnectionFactory(cfg) {
         return;
       }
 
-      channels.set(channelId, ctl);
+      const typed = new InputGate(ctl.input);
+      channels.set(channelId, { ...ctl, input: (data, share) => typed.write(data, share), kill: () => { typed.clear(); ctl.kill(); } });
       let out = Promise.resolve();
-      proc.onData((d) => { out = out.then(() => send(sessionData({ channelId, data: toBytes(d) }))); });
-      proc.onExit(({ exitCode }) => { out.then(() => finishChannel(channelId, exitCode ?? 0)); });
+      let over = false;
+      const output = ptyOutput(proc, {
+        write: (bytes) => (out = out.then(() => send(sessionData({ channelId, data: bytes })))),
+        // It cannot be paused, and its one client does not keep up: it ends, and says why after what is already on its way.
+        onTooMuch: () => {
+          over = true;
+          log(`pty channel ${channelId}: ended: the client has not kept up with the output, and this pty cannot be paused`);
+          ctl.kill();
+          out = out.then(() => send(sessionData({ channelId, data: enc.encode('\r\nwsh: ended: the client has not kept up with the output\r\n') })))
+            .then(() => { if (channels.delete(channelId)) return send(closeMsg({ channelId })); return undefined; });
+        },
+      });
+      proc.onData((d) => { if (!over) output(toBytes(d)); });
+      proc.onExit(({ exitCode }) => { stdin.end(); out.then(() => finishChannel(channelId, exitCode ?? 0)); });
       await send(openOk({
         channelId, dataMode: 'virtual', capabilities: ['resize', 'signal'],
         sessionId: randomUUID(), token: randomBytes(16),
@@ -1615,14 +1840,21 @@ export function createConnectionFactory(cfg) {
       receive(bytes) {
         if (state.closed) return;
         if (waitForPeer && bytes?.length) armLoginDeadline(); // the far side is there: the first byte starts its login clock (#253)
+        if (!admit(bytes?.length ?? 0)) return;
         qmux?.receiveBytes(bytes);
       },
       /** The far side of a `waitForPeer` connection is there (a relay said its partner arrived): start the login clock, once. Nothing otherwise. */
       startLoginClock() { if (waitForPeer) armLoginDeadline(); },
       /** A transport datagram (WebTransport) arrived: only the gateway's UDP flows use them. */
       receiveDatagram(bytes) { if (!state.closed && state.authed) gateway?.handleDatagram?.(bytes); },
-      receiveMessage(msg) { if (!state.closed && waitForPeer) armLoginDeadline(); if (!state.closed) chain = chain.then(() => handle(msg)).catch((e) => log(`handler error: ${e.message}`)); },
+      /** `size`: what the message took on the wire (default: its data). */
+      receiveMessage(msg, size = msg?.data?.byteLength ?? msg?.ciphertext?.byteLength ?? 0) { if (!state.closed && waitForPeer) armLoginDeadline(); if (admit(0, 1)) queueMessage(msg, size); },
+      /** For a transport that reads for itself: a promise while so much waits that it should read nothing more, else undefined. */
+      room: () => (state.closed || inputHeld <= INPUT_WINDOW ? undefined : new Promise((go) => { roomWaiters.push(go); })),
       bindStream: bindDataStream,
+      /** For a transport that decodes messages itself (`receiveMessage`): count bytes it is about to take in. False: the connection is closed. */
+      admit: (bytes) => admit(bytes),
+      get loggedIn() { return state.authed; },
       close() { shutdownAfterQueue('transport closed'); },
       /**
        * #349: the EMBEDDER ends this connection on purpose. A logged-in client that stated `shutdown-reason` is told why (a `Shutdown` with `reason`, best
@@ -1634,13 +1866,13 @@ export function createConnectionFactory(cfg) {
         const why = String(reason ?? '').slice(0, 200) || 'the host ended the session';
         // Behind what is queued, but not for ever: a handler that is stuck does not hold the embedder's close.
         let timer;
-        const queued = Promise.race([chain.catch(() => {}), new Promise((r) => { timer = setTimeout(r, FINAL_MESSAGE_DRAIN_MS); })]).finally(() => clearTimeout(timer));
+        const turn = new Promise((r) => { inTurn(() => { r(); return done; }); }); // what comes after it waits, and is not handled then
+        const queued = Promise.race([turn, new Promise((r) => { timer = setTimeout(r, FINAL_MESSAGE_DRAIN_MS); })]).finally(() => clearTimeout(timer));
         const done = queued.then(async () => {
           if (state.closed) return;
           if (state.authed && state.peerShutdownReason) await boundedFinal(send(shutdownMsg({ reason: why })));
           shutdown(`ended by the host: ${why}`);
         });
-        chain = done.catch(() => {});
         return done.catch(() => {});
       },
     };

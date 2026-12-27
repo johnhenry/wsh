@@ -98,7 +98,7 @@ export interface RelayGuardOptions {
   dialHost?: HostDialer;
   /** The same for a datagram socket, instead of `dialUdp`. */
   dialHostUdp?: HostDialer;
-  /** An embedder's own rule; it can only narrow. */
+  /** An embedder's own rule; it can only narrow. At most `streamsPerConnection` calls of a connection wait for an answer; a further stream is refused (`cap-per-connection`). */
   authorizeDestination?: (d: StreamRequest) => boolean | StreamVeto | Promise<boolean | StreamVeto>;
   /**
    * An embedder's own count of one more stream (a cap over several guards, a budget), asked after the guard's caps and before the
@@ -261,7 +261,7 @@ export interface WispServerOptions {
   guard: RelayGuard;
   /** DATA frames a client may send per TCP stream before the next CONTINUE. Default 32. */
   bufferFrames?: number;
-  /** Bytes waiting for destinations over a connection. Default 8 MiB. */
+  /** Bytes waiting for destinations over a connection. Default 8 MiB. Beside it, a waiting DATA frame costs 512 bytes, and data and frames together may be `maxQueuedBytes` + 512 x max(`bufferFrames`, 2048). */
   maxQueuedBytes?: number;
   /** Default 10000. */
   handshakeTimeoutMs?: number;

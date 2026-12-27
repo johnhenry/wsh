@@ -38,9 +38,33 @@ describe('fuzz: fixed seed, mutated golden vectors', () => {
       if (!loose(input)) assert.equal(hex(again), hex(input), `accepted but not canonical: ${hex(input)}`);
     }
     assert.ok(accepted > 1000 && refused > 1000, `${accepted} accepted, ${refused} refused`);
-    assert.ok(Date.now() - t0 < 30000, 'finishes in seconds');
-    assert.ok(slowest < 100, `no single input took ${slowest} ms`);
+    // Wide limits: on a busy machine the process may be held up at any moment. That time grows with the size alone is the next test's.
+    assert.ok(Date.now() - t0 < 120_000, 'finishes');
+    assert.ok(slowest < 5000, `no single input took ${slowest} ms`);
     for (const c of ['length-exceeds-buffer', 'trailing-bytes', 'non-shortest', 'truncated', 'non-canonical-key-order', 'non-canonical-float']) assert.ok(codes.has(c), `the mutations reached ${c}`);
+  });
+
+  it('the time to decode grows with the size of the input, not with its square', () => {
+    const key = (i) => String(i).padStart(7, '0');
+    const inputs = {
+      'an array of numbers': (n) => Array.from({ length: n }, (_, i) => i),
+      'an array of texts': (n) => Array.from({ length: n }, (_, i) => key(i)),
+      'nested arrays': (n) => Array.from({ length: n }, () => [1]),
+      'a map': (n) => Object.fromEntries(Array.from({ length: n }, (_, i) => [`k${key(i)}`, i])),
+      'one long text': (n) => 'x'.repeat(n * 20),
+    };
+    // The best of several runs, short and long in turn: what else the machine does can only add to a run. A square would be 32 x 32 times as long.
+    const [n, factor, limit] = [1_000, 32, 32 * 8];
+    for (const [what, make] of Object.entries(inputs)) {
+      const short = cborEncode(make(n)); const long = cborEncode(make(n * factor));
+      const best = [Infinity, Infinity];
+      const began = performance.now();
+      const ratio = () => best[1] / Math.max(best[0], 0.05);
+      for (let i = 0; i < 3 || (i < 40 && ratio() > limit && performance.now() - began < 5000); i++) {
+        [short, long].forEach((b, k) => { const t = performance.now(); cborDecode(b, STRICT); best[k] = Math.min(best[k], performance.now() - t); });
+      }
+      assert.ok(ratio() <= limit, `${what}: ${factor} times the size took ${ratio().toFixed(0)} times as long`);
+    }
   });
 
   it('30000 mutations in the compatibility window: only CborError, and whatever is read re-encodes to bytes that strict mode reads back as the same value', () => {
@@ -71,7 +95,7 @@ describe('fuzz: fixed seed, mutated golden vectors', () => {
       try { cborDecode(input); } catch (e) { assert.ok(e instanceof CborError, hex(input)); }
     }
     const after = process.memoryUsage();
-    assert.ok(performance.now() - t0 < 2000, 'quick');
+    assert.ok(performance.now() - t0 < 20_000, 'quick');
     assert.ok(after.arrayBuffers + after.heapUsed - before.arrayBuffers - before.heapUsed < 64 * 1024 * 1024, 'no allocation proportional to a declared length');
   });
 

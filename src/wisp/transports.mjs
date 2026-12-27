@@ -12,11 +12,17 @@
  *   }
  *
  * Every message is exactly one Wisp frame. A byte stream gets a 4-byte big-endian length before each frame, because Wisp
- * frames carry no length of their own. Messages that arrive before the session listens are kept and handed over in order.
+ * frames carry no length of their own. Messages that arrive before the session listens are kept (up to 1 MiB, each counted as its
+ * bytes and 512 more) and handed over in order.
  * Nothing here imports Node: the WebSocket adapter takes a `ws` socket the embedder already has.
  */
 
+import { limitPongs } from './replies.mjs';
+
 const KiB = 1024;
+/** What may wait for a session that does not listen yet, each message counted as its bytes and `MESSAGE_COST` more. */
+const MAX_EARLY_BYTES = 1024 * KiB;
+const MESSAGE_COST = 512;
 export const DEFAULT_MAX_MESSAGE_BYTES = 64 * KiB;
 export const DEFAULT_HIGH_WATER = 1024 * KiB;
 
@@ -49,8 +55,9 @@ const toBytes = (data) => {
 };
 
 /** The parts every adapter shares: handlers that may be set late, drain after high water, close once. */
-function base(sizes) {
+function base(sizes, close) {
   const pending = [];
+  let early = 0;
   let onMessage = null;
   const drainCbs = [];
   const closeCbs = [];
@@ -60,7 +67,11 @@ function base(sizes) {
     sizes,
     deliver(frame) {
       if (closedInfo) return;
-      if (onMessage) onMessage(frame); else pending.push(frame);
+      if (onMessage) { onMessage(frame); return; }
+      if (early > MAX_EARLY_BYTES) return;
+      early += frame.byteLength + MESSAGE_COST;
+      if (early > MAX_EARLY_BYTES) { pending.length = 0; close({ code: 1008, reason: 'too much before the session started' }); return; }
+      pending.push(frame);
     },
     setOnMessage(cb) {
       onMessage = cb;
@@ -105,7 +116,7 @@ export function websocketTransport(ws, options = {}) {
     origin: typeof req?.headers?.origin === 'string' ? req.headers.origin : undefined,
     remoteAddress: req?.socket?.remoteAddress,
   });
-  const b = base(sizes);
+  const b = base(sizes, (info) => transport.close(info));
   ws.binaryType = 'nodebuffer';
   const check = () => b.level(ws.bufferedAmount ?? 0);
   ws.on('message', (data, isBinary) => {
@@ -115,6 +126,7 @@ export function websocketTransport(ws, options = {}) {
   });
   ws.on('close', (code, reason) => b.closed({ code, reason: String(reason ?? '') }));
   ws.on('error', () => { /* 'close' follows */ });
+  limitPongs(ws, () => transport.close({ code: 1008, reason: 'replies-not-read' }));
   let killTimer = null;
   const transport = {
     client,
@@ -158,7 +170,7 @@ export function dataChannelTransport(dc, options = {}) {
   const client = checkClient(who, options.client);
   const sctp = options.maxMessageSize;
   const sizes = checkSizes(who, { ...options, maxMessageBytes: Math.min(options.maxMessageBytes ?? DEFAULT_MAX_MESSAGE_BYTES, Number.isInteger(sctp) && sctp > 0 ? sctp : Infinity) });
-  const b = base(sizes);
+  const b = base(sizes, (info) => transport.close(info));
   const listen = (type, fn) => {
     if (typeof dc.addEventListener === 'function') dc.addEventListener(type, fn);
     else dc[`on${type}`] = fn;
@@ -211,7 +223,7 @@ export function framedStreamTransport(stream, options = {}) {
   const who = 'framedStreamTransport';
   const client = checkClient(who, options.client);
   const sizes = checkSizes(who, options);
-  const b = base(sizes);
+  const b = base(sizes, (info) => transport.close(info));
   const web = stream && typeof stream.readable?.getReader === 'function' && typeof stream.writable?.getWriter === 'function';
   const node = !web && stream && typeof stream.write === 'function' && typeof stream.on === 'function';
   if (!web && !node) throw new TypeError(`${who}: a { readable, writable } pair of web streams or a Node duplex is required`);
