@@ -47,13 +47,15 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 2 } else
 /// `quinn` keeps a connection that failed while it winds down, for three probe timeouts: this long when no round trip was measured.
 /// `wtransport` gives no handle for it, so its place is kept for the time it should take ([`winding_down`]).
 const WINDING_DOWN: Duration = Duration::from_secs(3);
+/// A place is kept no longer than this after a handshake failed, whatever its round trips were.
+const WINDING_DOWN_AT_MOST: Duration = Duration::from_secs(30);
 /// Connections at once that are not a session, however long their peers make them wind down: past it a new one is refused.
 const MAX_UNFINISHED: usize = 2 * MAX_HANDSHAKES;
 
 /// How long a connection stays after its handshake failed, `elapsed` after its start. A round trip that took all of that time makes a
 /// probe timeout of three times as much.
 fn winding_down(elapsed: Duration) -> Duration {
-    (elapsed * 9).min(HANDSHAKE_TIMEOUT).max(WINDING_DOWN)
+    (elapsed * 9).clamp(WINDING_DOWN, WINDING_DOWN_AT_MOST)
 }
 
 /// The handshakes in progress, by address.
@@ -445,8 +447,13 @@ mod tests {
         })
         .await
         .expect("the unfinished ones end");
-        // Their places are free a moment later.
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        assert_eq!(unfinished(server, 10).await, 0);
+        // Their places are free some time later.
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while unfinished(server, 1).await > 0 {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        })
+        .await
+        .expect("their places are free");
     }
 }
