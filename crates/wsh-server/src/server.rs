@@ -326,6 +326,18 @@ struct FileUploadState {
     path: PathBuf,
 }
 
+/// Which session a connection is in is kept only while the connection is there.
+async fn forget_the_gone(
+    peer_senders: &RwLock<HashMap<u64, Outbox>>,
+    conn_session_map: &RwLock<HashMap<u64, String>>,
+) {
+    let senders = peer_senders.read().await;
+    conn_session_map
+        .write()
+        .await
+        .retain(|cid, _| senders.contains_key(cid));
+}
+
 impl WshServer {
     /// Does `password` match the configured hash for `username`?
     ///
@@ -718,13 +730,7 @@ impl WshServer {
                 }
 
                 // GC conn_session_map entries for connections no longer in peer_senders
-                {
-                    let senders = gc_peer_senders.read().await;
-                    gc_conn_session_map
-                        .write()
-                        .await
-                        .retain(|cid, _| senders.contains_key(cid));
-                }
+                forget_the_gone(&gc_peer_senders, &gc_conn_session_map).await;
 
                 // GC relay bridges of connections no longer in peer_senders
                 {
@@ -2919,6 +2925,31 @@ impl WshServer {
         false
     }
 
+    /// Give `message` to every connection of a session but the one it comes from.
+    async fn send_to_session(&self, session_id: &str, from: Option<u64>, message: &Envelope) {
+        let size = wire_size(message);
+        // In this order everywhere: in the other one they can wait for each other for good.
+        let senders = self.peer_senders.read().await;
+        let conn_map = self.conn_session_map.read().await;
+        for (&conn_id, its_session) in conn_map.iter() {
+            if its_session != session_id || Some(conn_id) == from {
+                continue;
+            }
+            let Some(sender) = senders.get(&conn_id) else {
+                continue;
+            };
+            if sender
+                .push(from.unwrap_or(SERVER), message.clone(), size)
+                .is_err()
+            {
+                warn!(
+                    conn_id,
+                    "a message for a client that has not kept up was left out"
+                );
+            }
+        }
+    }
+
     /// Sanitize a session_id to prevent path traversal attacks.
     /// Returns None if the session_id contains dangerous characters.
     fn sanitize_session_id(session_id: &str) -> Option<&str> {
@@ -4906,8 +4937,6 @@ impl WshServer {
                 }
                 debug!(session_id = %p.session_id, "copilot suggestion");
                 // Forward suggestion only to connections attached to this session (not globally)
-                let conn_map = self.conn_session_map.read().await;
-                let senders = self.peer_senders.read().await;
                 let suggestion = Envelope {
                     msg_type: MsgType::CopilotSuggest,
                     payload: Payload::CopilotSuggest(CopilotSuggestPayload {
@@ -4916,21 +4945,8 @@ impl WshServer {
                         confidence: p.confidence,
                     }),
                 };
-                let size = wire_size(&suggestion);
-                let sender_conn_id = ctx.conn_id;
-                for (&conn_id, session_id) in conn_map.iter() {
-                    if session_id == &p.session_id && Some(conn_id) != sender_conn_id {
-                        if let Some(sender) = senders.get(&conn_id) {
-                            let from = sender_conn_id.unwrap_or(SERVER);
-                            if sender.push(from, suggestion.clone(), size).is_err() {
-                                warn!(
-                                    conn_id,
-                                    "a message for a client that has not kept up was left out"
-                                );
-                            }
-                        }
-                    }
-                }
+                self.send_to_session(&p.session_id, ctx.conn_id, &suggestion)
+                    .await;
                 Ok(None)
             }
 
@@ -4979,23 +4995,7 @@ impl WshServer {
                     msg_type: MsgType::KeyExchange,
                     payload: Payload::KeyExchange(p.clone()),
                 };
-                let conn_map = self.conn_session_map.read().await;
-                let senders = self.peer_senders.read().await;
-                let size = wire_size(&fwd);
-                let sender_conn_id = ctx.conn_id;
-                for (&conn_id, session_id) in conn_map.iter() {
-                    if session_id == &p.session_id && Some(conn_id) != sender_conn_id {
-                        if let Some(sender) = senders.get(&conn_id) {
-                            let from = sender_conn_id.unwrap_or(SERVER);
-                            if sender.push(from, fwd.clone(), size).is_err() {
-                                warn!(
-                                    conn_id,
-                                    "a message for a client that has not kept up was left out"
-                                );
-                            }
-                        }
-                    }
-                }
+                self.send_to_session(&p.session_id, ctx.conn_id, &fwd).await;
                 Ok(None)
             }
 
@@ -5024,23 +5024,7 @@ impl WshServer {
                         ciphertext: p.ciphertext.clone(),
                     }),
                 };
-                let conn_map = self.conn_session_map.read().await;
-                let senders = self.peer_senders.read().await;
-                let size = wire_size(&fwd);
-                let sender_conn_id = ctx.conn_id;
-                for (&conn_id, session_id) in conn_map.iter() {
-                    if session_id == &p.session_id && Some(conn_id) != sender_conn_id {
-                        if let Some(sender) = senders.get(&conn_id) {
-                            let from = sender_conn_id.unwrap_or(SERVER);
-                            if sender.push(from, fwd.clone(), size).is_err() {
-                                warn!(
-                                    conn_id,
-                                    "a message for a client that has not kept up was left out"
-                                );
-                            }
-                        }
-                    }
-                }
+                self.send_to_session(&p.session_id, ctx.conn_id, &fwd).await;
                 Ok(None)
             }
 
@@ -6129,6 +6113,41 @@ mod wisp_reverse_connect_e2e_tests {
             std::mem::forget(guest(addr.port()).await); // open, and nobody reads it
             tokio::time::sleep(WISP_GUEST_PING / 2).await;
             assert!(server.wisp_registry().get("a-name").await.is_some());
+        }
+    }
+
+    /// What takes the list of connections and the list of their sessions goes on while connections come and go.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn messages_for_a_session_and_the_cleaning_do_not_wait_for_each_other() {
+        let server = Arc::new(WshServer::new(test_server_config(0)).unwrap());
+        let message = Envelope {
+            msg_type: MsgType::IdleWarning,
+            payload: Payload::IdleWarning(IdleWarningPayload { expires_in: 1 }),
+        };
+        let mut tasks = Vec::new();
+        for n in 0..3u64 {
+            let (server, message) = (server.clone(), message.clone());
+            tasks.push(tokio::spawn(async move {
+                for i in 0..20_000 {
+                    match n {
+                        0 => server.send_to_session("s", None, &message).await,
+                        1 => forget_the_gone(&server.peer_senders, &server.conn_session_map).await,
+                        _ if i % 2 == 0 => {
+                            let (outbox, _queue, _end) = Outbox::new();
+                            server.peer_senders.write().await.insert(n, outbox);
+                        }
+                        _ => {
+                            server.peer_senders.write().await.remove(&n);
+                        }
+                    }
+                }
+            }));
+        }
+        for task in tasks {
+            tokio::time::timeout(std::time::Duration::from_secs(20), task)
+                .await
+                .expect("they wait for each other")
+                .unwrap();
         }
     }
 

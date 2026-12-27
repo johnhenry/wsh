@@ -236,15 +236,15 @@ impl WispGuestSession {
         match route_frame(&frame, &known_reverse) {
             RouteTarget::ReverseBridge(stream_id) => match frame.frame_type {
                 WISP_DATA => {
-                    let streams = self.reverse_streams.read().await;
-                    if let Some(tx) = streams.get(&stream_id) {
+                    let tx = self.reverse_streams.read().await.get(&stream_id).cloned();
+                    if let Some(tx) = tx {
                         let _ = tx.send(ReverseEvent::Data(frame.payload)).await;
                     }
                 }
                 WISP_CLOSE => {
-                    let mut streams = self.reverse_streams.write().await;
-                    if let Some(tx) = streams.remove(&stream_id) {
-                        let _ = tx.send(ReverseEvent::Closed).await;
+                    if let Some(tx) = self.reverse_streams.write().await.remove(&stream_id) {
+                        // With no room for it the end of the queue says the same.
+                        let _ = tx.try_send(ReverseEvent::Closed);
                     }
                 }
                 WISP_CONTINUE => {
@@ -278,12 +278,9 @@ impl WispGuestSession {
     }
 
     /// Close every open reverse stream (called when the guest's WebSocket
-    /// itself disconnects).
+    /// itself disconnects). A reader still gets what waits for it, and then the end of the queue.
     pub async fn close_all(&self) {
-        let mut streams = self.reverse_streams.write().await;
-        for (_, tx) in streams.drain() {
-            let _ = tx.send(ReverseEvent::Closed).await;
-        }
+        self.reverse_streams.write().await.clear();
     }
 }
 
@@ -323,7 +320,8 @@ impl WispRegistry {
     }
 
     pub async fn unregister(&self, fingerprint: &str) {
-        if let Some(session) = self.sessions.write().await.remove(fingerprint) {
+        let session = self.sessions.write().await.remove(fingerprint);
+        if let Some(session) = session {
             session.close_all().await;
         }
     }
@@ -480,5 +478,47 @@ mod tests {
 
         registry.unregister("fp-guest-1").await;
         assert_eq!(registry.count().await, 0);
+    }
+
+    /// A guest that leaves while somebody does not read what it sent holds up nobody else.
+    #[tokio::test]
+    async fn a_guest_leaves_although_what_it_sent_is_not_read() {
+        let registry = WispRegistry::new();
+        let (to_guest, _frames) = mpsc::channel(4);
+        let session = WispGuestSession::new("one".into(), to_guest.clone());
+        assert!(registry.register(session.clone()).await);
+        assert!(
+            registry
+                .register(WispGuestSession::new("other".into(), to_guest))
+                .await
+        );
+        let (stream_id, mut events) = session.open_reverse(80).await;
+        for _ in 0..64 {
+            let data = encode_frame(WISP_DATA, stream_id, b"x");
+            session.handle_incoming(decode_frame(&data).unwrap()).await;
+        }
+
+        let registry = Arc::new(registry);
+        let leaving = registry.clone();
+        let left = tokio::spawn(async move { leaving.unregister("one").await });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let within = std::time::Duration::from_secs(5);
+        tokio::time::timeout(within, registry.get("other"))
+            .await
+            .expect("the other guest cannot be reached")
+            .unwrap();
+        tokio::time::timeout(within, left)
+            .await
+            .expect("still leaving")
+            .unwrap();
+
+        // All of it is there for a reader that comes late, and then the end.
+        for _ in 0..64 {
+            assert!(matches!(events.recv().await, Some(ReverseEvent::Data(d)) if d == b"x"));
+        }
+        assert!(matches!(
+            events.recv().await,
+            None | Some(ReverseEvent::Closed)
+        ));
     }
 }
