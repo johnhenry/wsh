@@ -133,7 +133,7 @@ Every message of the protocol, in opcode order. A message being defined does not
 | session | Resume | 0x31 | `resume` | `client.resumeSession()` | yes | yes | yes | yes | Resume a session from a specific sequence number. |
 | session | Rename | 0x32 | `rename` | - | - | - | yes | - | Rename a session. |
 | session | IdleWarning | 0x33 | `idleWarning` | - | - | yes | yes | - | Sent by the server when a session is approaching its idle timeout. |
-| session | Shutdown | 0x34 | `shutdown` | - | yes | yes | yes | yes | Sent by the server on graceful shutdown (SIGTERM). |
+| session | Shutdown | 0x34 | `shutdown` | - | yes | yes | yes | yes | Sent by the server on graceful shutdown (SIGTERM), to a client that states the feature shutdown-reason. |
 | session | Snapshot | 0x35 | `snapshot` | - | - | - | yes | - | EXPERIMENTAL, not yet functional: intended to mark a named position in the session recording for time-travel. |
 | session | Presence | 0x36 | `presence` | - | yes | yes | yes | yes | Broadcast to all attached clients when attachments change. |
 | session | ControlChanged | 0x37 | `controlChanged` | - | - | yes | yes | - | Broadcast when the controlling client of a session changes. |

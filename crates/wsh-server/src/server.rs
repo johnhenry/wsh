@@ -157,6 +157,14 @@ struct ConnectionContext {
     /// Its uploads under way: opened by `Open { kind: File, command: "upload:<path>" }`, over with the last chunk, a Close, or
     /// the connection.
     file_uploads: HashMap<u32, Arc<Mutex<Upload>>>,
+    /// It takes a `Shutdown` for the host ending the connection. JS clients before 0.65.0 take it for a disconnect of their own, and a reverse host
+    /// then does not dial again.
+    hears_shutdown: bool,
+}
+
+fn hears_shutdown(hello: &HelloPayload) -> bool {
+    let feature = wsh_core::SHUTDOWN_REASON_FEATURE;
+    hello.features.iter().any(|stated| stated == feature)
 }
 
 /// A share link entry for session sharing.
@@ -509,7 +517,7 @@ impl WshServer {
         })
     }
 
-    /// Sends every client a `Shutdown` and closes its connection; whether there was one.
+    /// Closes the connection of every client, after a `Shutdown` where the client states that it knows what that means; whether there was one.
     pub fn goodbye(&self) -> impl Fn() -> bool {
         let shutdown_tx = self.shutdown_tx.clone();
         move || shutdown_tx.send(()).is_ok()
@@ -1025,6 +1033,7 @@ impl WshServer {
                     input: InputMeter::new(|_| {}),
                     channel_sessions: HashMap::new(),
                     file_uploads: HashMap::new(),
+                    hears_shutdown: hears_shutdown(&hello),
                 };
 
                 // The client's datagrams (UDP flows on `gateway-datagram`) go to its gateway session
@@ -1833,7 +1842,7 @@ impl WshServer {
             tokio::select! {
                 _ = shutdown_rx.recv() => {
                     debug!("shutdown signal received, notifying WebSocket client");
-                    if matches!(state, ConnState::Authenticated) {
+                    if ctx.as_ref().is_some_and(|ctx| ctx.hears_shutdown) {
                         let shutdown_msg = Envelope {
                             msg_type: MsgType::Shutdown,
                             payload: Payload::Shutdown(ShutdownPayload {
@@ -2290,6 +2299,7 @@ impl WshServer {
                                                     input: input.clone(),
                                                     channel_sessions: HashMap::new(),
                                                     file_uploads: HashMap::new(),
+                                                    hears_shutdown: hears_shutdown(&hello),
                                                 });
                                                 rpc_sessions.set_user(&result.username);
                                                 // A sealed session (#155): from here the key exchange for this connection's
@@ -2685,8 +2695,10 @@ impl WshServer {
                             retry_after: None,
                         }),
                     };
-                    if let Ok(frame) = frame_encode(&shutdown_msg) {
-                        let _ = send.write_all(&frame).await;
+                    if ctx.hears_shutdown {
+                        if let Ok(frame) = frame_encode(&shutdown_msg) {
+                            let _ = send.write_all(&frame).await;
+                        }
                     }
                     break;
                 }

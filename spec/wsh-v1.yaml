@@ -599,8 +599,8 @@ messages:
     Shutdown:
       code: 0x34
       description: >
-        Sent by the server on graceful shutdown (SIGTERM).  Clients
-        should save state and optionally retry after retry_after seconds.
+        Sent by the server on graceful shutdown (SIGTERM), to a client
+        that states the feature shutdown-reason.  Clients should save state and optionally retry after retry_after seconds.
         Also sent by a host whose embedder ended the session on purpose
         (wsh #349: a memory or page host closed with a reason), just
         before the connection closes: reason is the embedder's, and a

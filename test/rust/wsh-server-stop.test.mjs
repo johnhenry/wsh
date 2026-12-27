@@ -14,7 +14,7 @@ const SERVER_BIN = process.env.WSH_SERVER_BIN ?? path.resolve(import.meta.dirnam
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let keyPair;
 
-async function withServer(body) {
+async function withServer(body, { hello = (m) => m } = {}) {
   const home = mkdtempSync(path.join(tmpdir(), 'wsh-stop-'));
   mkdirSync(path.join(home, '.wsh'));
   writeFileSync(path.join(home, '.wsh', 'authorized_keys'), `${await exportPublicKeySSH(keyPair.publicKey)}\n`, { mode: 0o600 });
@@ -25,6 +25,8 @@ async function withServer(body) {
   let log = '';
   for (const s of [proc.stdout, proc.stderr]) s.on('data', (d) => { log += d; });
   const transport = new WebSocketTransport();
+  const send = transport.sendControl.bind(transport);
+  transport.sendControl = (m) => send(m.features && m.username ? hello(m) : m);
   const client = new WshClient({ transportFactories: { ws: () => transport } });
   client.transport = transport;
   try {
@@ -148,5 +150,20 @@ describe('wsh-server ends when it is asked to', () => {
         assert.equal(isThere(pid), true);
       });
     } finally { if (pid) { try { process.kill(pid, 'SIGKILL'); } catch { /* it ended */ } } }
+  });
+
+  // Clients before 0.65.0 take a `Shutdown` for a disconnect of their own: a reverse host did not dial again.
+  it('a client that does not state `shutdown-reason` sees its connection end, without a Shutdown', async () => {
+    let stated = 0;
+    const hello = (m) => { stated++; return { ...m, features: m.features.filter((f) => f !== 'shutdown-reason') }; };
+    await withServer(async ({ client, stop }) => {
+      assert.equal(stated, 1);
+      const closed = new Promise((r) => { client.onClose = r; });
+      assert.equal((await stop('SIGTERM')).how, 0);
+      const info = await Promise.race([closed, sleep(3000)]);
+      assert.ok(info, 'onClose is called');
+      assert.notEqual(info.source, 'shutdown');
+      assert.equal(client.shutdownReason, null);
+    }, { hello });
   });
 });
