@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Fixed
+
+- In WebKit on Linux, which refuses a single Ed25519 or X25519 key now and then ([WebKit bug 307095](https://bugs.webkit.org/show_bug.cgi?id=307095)), a key is tried up to five times (#435): in `generateKeyPair()`, `isEd25519Supported()`, `initiateE2E()` and the
+  host's side of an end-to-end encrypted session. `isEd25519Supported()` no longer keeps a `false` that comes only from such refusals.
+
 ## 0.70.2 / Rust `rust-v0.35.1` (2026-12-27)
 
 ### Fixed

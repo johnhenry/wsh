@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { WshTransport } from '../src/transport.mjs';
 import { MSG, keyExchange } from '../src/messages.gen.mjs';
 import { generateMlKemKeyPair, mlKemEncapsulate, mlKemDecapsulate } from '../src/mlkem.mjs';
+import { E2EResponder } from '../src/e2e-exchange.mjs';
 
 // Note: Web Crypto API (crypto.subtle) with Ed25519 requires Node 20+ or a browser.
 // These tests will skip gracefully if Ed25519 is not available.
@@ -588,6 +589,29 @@ describe('WshClient initiateE2E', { skip: !hasEd25519 && 'Ed25519 not available 
 
     assert.equal(result.hybrid, false);
     await assertSameAesKey(result.sharedSecret, transport.peerCombinedSecret);
+  });
+
+  it('an X25519 key that is refused is tried again, on both sides of the exchange', async (t) => {
+    const transport = new E2EMockTransport('sess-e2e-refused');
+    const client = await connectedClient(transport);
+    const original = crypto.subtle.generateKey;
+    let refused = 0;
+    t.mock.method(crypto.subtle, 'generateKey', function (...args) {
+      if (refused === 4) return original.apply(this, args);
+      refused += 1;
+      return Promise.reject(new DOMException('refused', 'OperationError'));
+    });
+
+    const result = await client.initiateE2E('session-refused', 'X25519');
+    assert.equal(refused, 4);
+    await assertSameAesKey(result.sharedSecret, transport.peerCombinedSecret);
+
+    refused = 0;
+    const responder = new E2EResponder();
+    const { key } = await responder.respond({ session_id: 's', algorithm: 'X25519', public_key: new Uint8Array(32).fill(9) });
+    responder.close();
+    assert.equal(refused, 4);
+    assert.ok(key);
   });
 
   it('hybrid X25519+ML-KEM-768 mode: client and peer derive the same combined AES-256-GCM key, and both mark it hybrid', async () => {

@@ -21,6 +21,7 @@
 import { sign as signBytes, verify as verifyBytes, importPublicKeyRaw } from './auth.mjs';
 import { keyExchange } from './messages.gen.mjs';
 import { generateMlKemKeyPair, mlKemEncapsulate, mlKemDecapsulate, MLKEM768_PUBLIC_KEY_LENGTH } from './mlkem.mjs';
+import { generateCurveKey } from './generate-key.mjs';
 
 export const E2E_ALGORITHM_CLASSICAL = 'X25519';
 export const E2E_ALGORITHM_HYBRID = 'X25519+ML-KEM-768';
@@ -219,7 +220,7 @@ export class E2EResponder {
     // A fresh exchange for this session replaces an unfinished one.
     this.#drop(sessionId);
 
-    const ephemeral = await crypto.subtle.generateKey({ name: 'X25519' }, false, ['deriveBits']);
+    const ephemeral = await generateCurveKey({ name: 'X25519' }, false, ['deriveBits']);
     const localPub = new Uint8Array(await crypto.subtle.exportKey('raw', ephemeral.publicKey));
     let localKem = null;
     if (wantHybrid) {
