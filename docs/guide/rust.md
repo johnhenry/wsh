@@ -125,6 +125,11 @@ It has a login deadline (`[server] login_timeout_secs`, default 60) and a seal
 deadline (`seal_timeout_secs`, default 30) like the JS hosts, and stores
 passwords as Argon2id (`wsh-server hash-password`).
 
+**Stopping it.** On `SIGTERM` or `SIGINT` (Ctrl-C) the server takes no new connections, sends every program a hangup (`SIGHUP`) and
+gives them up to 2 s to end. Clients get the last output, the exit code and, if they state `shutdown-reason`, a `Shutdown`; then the server ends with status 0, after
+about 3 s at the latest. A second signal ends it within half a second. A program on a terminal that ignores the hangup goes on without the
+server; a command on pipes is ended with it, and its background jobs go on.
+
 ## Where Rust and JS differ
 
 Both sides implement one spec, and the repo's

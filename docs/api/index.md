@@ -221,7 +221,7 @@ Every runtime export of `@johnhenry/wsh`: 234 names (231 with a doc comment, 3 w
 | `shareRevoke` | function | `shareRevoke({ shareId, reason } = {})` | Sent by the session owner to revoke an active share link. | `src/messages.gen.mjs` |
 | `shareSession` | function | `shareSession({ sessionId, mode = "read", ttl } = {})` | Sent by the session owner to create a shareable read-only link. | `src/messages.gen.mjs` |
 | `shortFingerprint` | function | `shortFingerprint(fp, allFingerprints = [], minLen = 4)` | Get the shortest unique prefix of a fingerprint within a set. | `src/auth.mjs` |
-| `shutdown` | function | `shutdown({ reason, retryAfter } = {})` | Sent by the server on graceful shutdown (SIGTERM). | `src/messages.gen.mjs` |
+| `shutdown` | function | `shutdown({ reason, retryAfter } = {})` | Sent by the server on graceful shutdown (SIGTERM), to a client that states the feature shutdown-reason. | `src/messages.gen.mjs` |
 | `sign` | function | `async sign(privateKey, data)` | Sign data with an Ed25519 private key. | `src/auth.mjs` |
 | `signChallenge` | function | `async signChallenge(privateKey, publicKey, sessionId, nonce, opts)` | Perform the full client-side auth signing: 1. | `src/auth.mjs` |
 | `signChallengeWith` | function | `async signChallengeWith(signer, sessionId, nonce, opts)` | `signChallenge` for a resolved signer (see `resolveSigner`). | `src/auth.mjs` |

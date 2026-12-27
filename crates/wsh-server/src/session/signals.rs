@@ -52,6 +52,28 @@ pub fn kill_group(_pgid: i32, _pid: i32, _sig: i32) -> bool {
     false
 }
 
+/// Whether the child process `pid` is there and has not ended. One that ended and was not waited for has; a stopped one has not.
+#[cfg(unix)]
+pub fn is_running(pid: i32) -> bool {
+    let Ok(id) = libc::id_t::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: `info` is plain data that waitid fills in; WNOWAIT leaves the child for whoever waits for it.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+        libc::waitid(libc::P_PID, id, &mut info, flags) == 0
+            // macOS also tells of a child that is stopped.
+            && (info.si_pid() == 0
+                || ![libc::CLD_EXITED, libc::CLD_KILLED, libc::CLD_DUMPED].contains(&info.si_code))
+    }
+}
+
+#[cfg(not(unix))]
+pub fn is_running(_pid: i32) -> bool {
+    false
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -62,6 +84,30 @@ mod tests {
         assert_eq!(parse_signal("SIGINT"), Some(libc::SIGINT));
         assert_eq!(parse_signal("sigterm"), Some(libc::SIGTERM));
         assert_eq!(parse_signal(" HUP "), Some(libc::SIGHUP));
+    }
+
+    #[test]
+    fn a_child_is_running_until_it_ends_not_until_it_is_waited_for() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        assert!(is_running(pid));
+        assert!(kill_group(0, pid, libc::SIGSTOP));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(is_running(pid), "stopped");
+        child.kill().unwrap();
+        for _ in 0..500 {
+            if !is_running(pid) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!is_running(pid));
+        child.wait().unwrap();
+        assert!(!is_running(pid));
+        assert!(!is_running(std::process::id() as i32), "no child");
     }
 
     #[test]

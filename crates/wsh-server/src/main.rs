@@ -24,6 +24,7 @@ use rustls::crypto::ring;
 use server::WshServer;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use tracing::{error, info};
 
 /// wsh-server — Web Shell server
@@ -128,8 +129,21 @@ fn hash_password_from_stdin() -> i32 {
     }
 }
 
-#[tokio::main]
-async fn main() {
+/// How long the programs have to end after their hangup before the server ends without them.
+const PROGRAMS_END: Duration = Duration::from_secs(2);
+/// How long the last output and exit codes have to get to the clients, and after that the `Shutdown`.
+const LAST_MESSAGES: Duration = Duration::from_millis(100);
+/// How long the tasks have to end after that. A thread that reads a terminal is left behind: something can keep the terminal open for as long as
+/// it likes (#457).
+const TASKS_END: Duration = Duration::from_millis(500);
+
+fn main() {
+    let runtime = tokio::runtime::Runtime::new().expect("failed to start the runtime");
+    runtime.block_on(serve());
+    runtime.shutdown_timeout(TASKS_END);
+}
+
+async fn serve() {
     install_rustls_crypto_provider();
 
     let cli = Cli::parse();
@@ -211,6 +225,9 @@ async fn main() {
 
     // Run until shutdown signal
     let tls_arc = Arc::new(tls_config);
+    let sessions = wsh_server.sessions();
+    let say_goodbye = wsh_server.goodbye();
+    let mut signals = StopSignals::new();
 
     tokio::select! {
         result = wsh_server.run(tls_arc) => {
@@ -219,9 +236,24 @@ async fn main() {
                 std::process::exit(1);
             }
         }
-        _ = shutdown_signal() => {
+        _ = signals.next() => {
             info!("received shutdown signal");
         }
+    }
+
+    let ending = async {
+        let ended = tokio::time::timeout(PROGRAMS_END, sessions.hang_up()).await;
+        if ended.is_err() {
+            info!("some programs did not end after their hangup");
+        }
+        tokio::time::sleep(LAST_MESSAGES).await;
+        if say_goodbye() {
+            tokio::time::sleep(LAST_MESSAGES).await;
+        }
+    };
+    tokio::select! {
+        _ = ending => {}
+        _ = signals.next() => info!("received a second shutdown signal"),
     }
 
     info!("wsh-server stopped");
@@ -353,23 +385,42 @@ fn generate_self_signed_cert_in(
     Ok((cert_path, key_path))
 }
 
-/// Wait for SIGTERM or SIGINT (Ctrl+C).
-async fn shutdown_signal() {
-    let ctrl_c = tokio::signal::ctrl_c();
+/// SIGTERM and SIGINT (Ctrl+C), one after the other.
+#[cfg(unix)]
+struct StopSignals {
+    interrupt: tokio::signal::unix::Signal,
+    terminate: tokio::signal::unix::Signal,
+}
 
-    #[cfg(unix)]
-    {
-        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("failed to install SIGTERM handler");
-        tokio::select! {
-            _ = ctrl_c => {}
-            _ = sigterm.recv() => {}
+#[cfg(unix)]
+impl StopSignals {
+    fn new() -> Self {
+        use tokio::signal::unix::{signal, SignalKind};
+        Self {
+            interrupt: signal(SignalKind::interrupt()).expect("failed to install SIGINT handler"),
+            terminate: signal(SignalKind::terminate()).expect("failed to install SIGTERM handler"),
         }
     }
 
-    #[cfg(not(unix))]
-    {
-        ctrl_c.await.ok();
+    async fn next(&mut self) {
+        tokio::select! {
+            _ = self.interrupt.recv() => {}
+            _ = self.terminate.recv() => {}
+        }
+    }
+}
+
+#[cfg(not(unix))]
+struct StopSignals;
+
+#[cfg(not(unix))]
+impl StopSignals {
+    fn new() -> Self {
+        Self
+    }
+
+    async fn next(&mut self) {
+        tokio::signal::ctrl_c().await.ok();
     }
 }
 

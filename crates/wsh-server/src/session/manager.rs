@@ -13,6 +13,7 @@ use super::pipes::{PipeHandle, SessionIo, TOO_MUCH_INPUT};
 use super::pty::PtyHandle;
 use super::recording::{RecordingEvent, SessionRecorder};
 use super::ring_buffer::RingBuffer;
+use super::signals;
 use crate::auth::permissions::{KeyPermissions, KeyRequest};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -1007,6 +1008,17 @@ impl SessionManager {
             .get(session_id)
             .ok_or_else(|| WshError::SessionNotFound(session_id.to_string()))?;
         f(session)
+    }
+
+    /// The server ends: every program gets its hangup. Returns when all have ended.
+    pub async fn hang_up(&self) {
+        let programs: Vec<i32> = {
+            let sessions = self.sessions.read().await;
+            sessions.values().filter_map(|s| s.io.hang_up()).collect()
+        };
+        while programs.iter().any(|pid| signals::is_running(*pid)) {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
     }
 
     /// Garbage-collect expired and idle sessions.
