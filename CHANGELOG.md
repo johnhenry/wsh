@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.70.2 / Rust `rust-v0.35.1` (2026-12-27)
+
 ### Fixed
 
 - Node host: a command, and a `pty`, wait when their output is not read, as over `ssh`. The host kept all of it before. In a hosted session (`sessions`) only one
