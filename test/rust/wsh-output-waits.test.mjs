@@ -109,15 +109,19 @@ describe('a command on wsh-server whose output is read slowly', { timeout: 150_0
   });
 
   it('what is still in the pipe when the command ends arrives, however late it is read', async () => {
-    // One byte of `marks` for each 4 KiB written. The command is ended while its output stands still, and nobody reads for 6 s more.
+    // Blocks of 4 KiB, each its own number, and one byte of `marks` after each. The command is ended while its output stands still, and
+    // nobody reads for 6 s more. It can be ended between a block and its mark: then there is one block more than marks.
     const marks = path.join(home, 'marks');
-    const command = `trap 'exit 9' TERM; (sleep 4; kill -TERM $$) & while :; do printf '%04096d' 1; printf x >> ${marks}; done`;
+    const command = `trap 'exit 9' TERM; (sleep 4; kill -TERM $$) & i=0; while :; do printf '%04096d' $i && printf x >> ${marks}; i=$((i+1)); done`;
     const proc = spawn(WSH_BIN, [...base, command], { env, stdio: ['ignore', 'pipe', 'pipe'] });
     const ended = new Promise((r) => proc.once('exit', (code) => r(code)));
     await sleep(10_000);
-    let bytes = 0;
-    for await (const d of proc.stdout) bytes += d.length;
+    const parts = [];
+    for await (const d of proc.stdout) parts.push(d);
     assert.equal(await ended, 9);
-    assert.equal(bytes, statSync(marks).size * 4096);
+    const out = Buffer.concat(parts).toString('latin1');
+    const blocks = out.length / 4096; const marked = statSync(marks).size;
+    for (let i = 0; i < blocks; i++) assert.equal(out.slice(i * 4096, (i + 1) * 4096), String(i).padStart(4096, '0'), `block ${i} of ${blocks}`);
+    assert.ok(marked > 0 && (blocks === marked || blocks === marked + 1), `${blocks} blocks arrived, ${marked} were marked`);
   });
 });
