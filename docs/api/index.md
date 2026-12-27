@@ -138,7 +138,7 @@ Every runtime export of `@johnhenry/wsh`: 234 names (231 with a doc comment, 3 w
 | `generateNonce` | function | `generateNonce()` | Generate a random 32-byte nonce. | `src/auth.mjs` |
 | `guestInvite` | function | `guestInvite({ sessionId, ttl, permissions = ["read"] } = {})` | Sent by the session owner to create an ephemeral guest token. | `src/messages.gen.mjs` |
 | `guestJoin` | function | `guestJoin({ token, deviceLabel } = {})` | Sent by a guest to join a session using an ephemeral token. | `src/messages.gen.mjs` |
-| `guestRevoke` | function | `guestRevoke({ token, reason } = {})` | Sent by the session owner to revoke an outstanding guest token. | `src/messages.gen.mjs` |
+| `guestRevoke` | function | `guestRevoke({ token, reason } = {})` | Sent by the session owner to revoke a guest token, used or not. | `src/messages.gen.mjs` |
 | `hello` | function | `hello({ username, features = [], authMethod = AUTH_METHOD.PUBKEY } = {})` | First message sent by the client to initiate a connection. | `src/messages.gen.mjs` |
 | `idleWarning` | function | `idleWarning({ expiresIn } = {})` | Sent by the server when a session is approaching its idle timeout. | `src/messages.gen.mjs` |
 | `importPrivateKeyPKCS8` | function | `async importPrivateKeyPKCS8(pkcs8, extractable = false)` | Import a PKCS8-encoded Ed25519 private key. | `src/auth.mjs` |

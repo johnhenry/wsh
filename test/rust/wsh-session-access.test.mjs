@@ -259,7 +259,7 @@ describe('Rust wsh-server: who may do what with a session', () => {
       const alice = await login('owner', 'alice');
       const s = await alice.openSession({ type: 'exec', command: HOLD });
       await alice.grantSessionAccess(s.sessionId, 'reader', ['read']);
-      await alice.sendControl(messages.detach({ sessionId: s.sessionId })); // on 0.36.0 it took effect only with nobody attached
+      await alice.sendControl(messages.detach({ sessionId: s.sessionId }));
       await settled(alice);
       const c = await login(key, name);
       const m = mark();
