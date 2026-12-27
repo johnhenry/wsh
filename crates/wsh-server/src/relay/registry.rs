@@ -165,6 +165,7 @@ impl PeerRegistry {
         peers.insert(fingerprint.clone(), entry);
 
         let mut index = self.index.write().await;
+        index.remove(&fingerprint); // twice, it would be ambiguous
         index.insert(fingerprint.clone(), username.clone());
 
         info!(fingerprint = %&fingerprint[..8.min(fingerprint.len())], username = %username, "peer registered");
@@ -172,10 +173,14 @@ impl PeerRegistry {
         conn_id
     }
 
-    /// Unregister a peer by fingerprint.
-    pub async fn unregister(&self, fingerprint: &str) {
+    /// The connection `conn_id` has ended: its registration goes, but not one that the same peer has made on another connection since.
+    pub async fn unregister(&self, fingerprint: &str, conn_id: u64) {
         let mut peers = self.peers.write().await;
-        if peers.remove(fingerprint).is_some() {
+        if peers
+            .get(fingerprint)
+            .is_some_and(|p| p.connection_id == conn_id)
+        {
+            peers.remove(fingerprint);
             let mut index = self.index.write().await;
             index.remove(fingerprint);
             debug!(fingerprint = %&fingerprint[..8.min(fingerprint.len())], "peer unregistered");
@@ -242,5 +247,33 @@ impl PeerRegistry {
     /// Number of registered peers.
     pub async fn count(&self) -> usize {
         self.peers.read().await.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_peer_that_registers_again_is_listed_and_found_whenever_its_old_connection_ends() {
+        for old_ends in ["before", "after", "never"] {
+            let registry = PeerRegistry::new();
+            let register = || registry.register("fp1".into(), "host".into(), vec![]);
+            let old = register().await;
+            if old_ends == "before" {
+                registry.unregister("fp1", old).await;
+                assert!(registry.resolve("fp").await.is_none());
+            }
+            let new = register().await;
+            if old_ends == "after" {
+                registry.unregister("fp1", old).await;
+            }
+            assert_eq!(registry.list().await.len(), 1, "{old_ends}");
+            let found = registry.resolve("fp").await.map(|p| p.connection_id);
+            assert_eq!(found, Some(new), "{old_ends}");
+            registry.unregister("fp1", new).await;
+            assert_eq!(registry.count().await, 0, "{old_ends}");
+            assert!(registry.resolve("fp").await.is_none(), "{old_ends}");
+        }
     }
 }
