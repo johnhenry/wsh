@@ -18,9 +18,12 @@ use crate::rpc::session::{open_fail as rpc_open_fail, peek_rpc_open, RpcSessions
 use crate::rpc::RpcSettings;
 use crate::session::access::{rule, session_of, Rule};
 use crate::session::input::{Input, InputMeter, MAX_WAITING_PER_CONNECTION};
+use crate::session::manager::Change;
 use crate::session::output_queue::{AttachmentOutput, AttachmentQueue};
 use crate::session::pipes::TOO_MUCH_INPUT;
-use crate::session::{Access, AttachError, Attachment, Caller, Proof, SessionManager};
+use crate::session::{
+    Access, AttachError, Attachment, Caller, Invitation, Principal, Proof, SessionManager,
+};
 use crate::transport::{websocket, webtransport};
 /// Why an operator's connection was ended: its host has more waiting than the relay holds.
 const FLOODED_HOST: &str = "the host does not keep up with what this connection sends it";
@@ -171,31 +174,22 @@ struct ShareEntry {
     created: std::time::Instant,
 }
 
-/// An ephemeral guest invite token with metadata.
-#[derive(Clone, Debug)]
-struct GuestToken {
-    /// The opaque token string.
-    token: String,
-    /// Session this token grants access to.
-    session_id: String,
-    /// Granted permissions (e.g. ["read"]).
-    permissions: Vec<String>,
-    /// When this token was created.
-    created: std::time::Instant,
-    /// Time-to-live in seconds.
-    ttl: u64,
-    /// Whether the token has been revoked.
-    revoked: bool,
+const NO_PRINCIPAL: &str =
+    "principal must be a user name, or a key's full fingerprint (64 hex digits)";
+
+fn error_reply(code: u32, message: &str) -> WshResult<Option<Envelope>> {
+    let message = message.to_string();
+    Ok(Some(Envelope {
+        msg_type: MsgType::Error,
+        payload: Payload::Error(ErrorPayload { code, message }),
+    }))
 }
 
-impl GuestToken {
-    fn is_expired(&self) -> bool {
-        self.created.elapsed().as_secs() >= self.ttl
-    }
-
-    fn is_valid(&self) -> bool {
-        !self.revoked && !self.is_expired()
-    }
+/// How often what is over is cleaned up: once a minute. The tests ask for more often (`WSH_TEST_CLEANING_MS`), never less.
+fn cleaning_interval() -> std::time::Duration {
+    let asked = std::env::var("WSH_TEST_CLEANING_MS").ok();
+    let ms = asked.and_then(|v| v.parse().ok()).unwrap_or(60_000u64);
+    std::time::Duration::from_millis(ms.clamp(50, 60_000))
 }
 
 /// Per-session rate control state.
@@ -283,8 +277,6 @@ pub struct WshServer {
     rate_limits: Arc<tokio::sync::Mutex<crate::auth::ServerRateLimits>>,
     /// Broadcast sender for server shutdown notification.
     shutdown_tx: tokio::sync::broadcast::Sender<()>,
-    /// Guest token store: token string → GuestToken.
-    guest_tokens: Arc<RwLock<HashMap<String, GuestToken>>>,
     /// Per-session rate control state: session_id → RateControlState.
     rate_control_state: Arc<RwLock<HashMap<String, RateControlState>>>,
     /// Per-session copilot attachments: session_id → Vec<CopilotSession>.
@@ -507,7 +499,6 @@ impl WshServer {
                 crate::auth::ServerRateLimits::default(),
             )),
             shutdown_tx: tokio::sync::broadcast::channel(1).0,
-            guest_tokens: Arc::new(RwLock::new(HashMap::new())),
             rate_control_state: Arc::new(RwLock::new(HashMap::new())),
             copilot_sessions: Arc::new(RwLock::new(HashMap::new())),
             cluster_nodes: Arc::new(RwLock::new(HashMap::new())),
@@ -612,7 +603,6 @@ impl WshServer {
         let gc_registry = server.peer_registry.clone();
         let gc_peer_senders = server.peer_senders.clone();
         let gc_rate_limits = server.rate_limits.clone();
-        let gc_guest_tokens = server.guest_tokens.clone();
         let gc_cluster_nodes = server.cluster_nodes.clone();
         let gc_share_entries = server.share_entries.clone();
         let gc_conn_session_map = server.conn_session_map.clone();
@@ -623,7 +613,7 @@ impl WshServer {
         let gc_bridges = server.bridges.clone();
         let idle_warning_grace: u64 = 300; // Warn 5 minutes before idle timeout
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+            let mut interval = tokio::time::interval(cleaning_interval());
             loop {
                 interval.tick().await;
 
@@ -668,12 +658,6 @@ impl WshServer {
                 {
                     let senders = gc_peer_senders.read().await;
                     gc_registry.retain(|id| senders.contains_key(&id)).await;
-                }
-
-                // GC expired guest tokens
-                {
-                    let mut tokens = gc_guest_tokens.write().await;
-                    tokens.retain(|_, t| t.is_valid());
                 }
 
                 // GC stale cluster nodes (>5 min since last announce)
@@ -1140,10 +1124,11 @@ impl WshServer {
                 // new channel route; conn_session_map so E2E relay is session-scoped.
                 self.add_channel(ctx, channel_id, session_id).await;
                 if let Some(cid) = ctx.conn_id {
-                    self.conn_session_map
-                        .write()
-                        .await
-                        .insert(cid, session_id.to_string());
+                    // Not if it was taken away again already: see `forget_the_unattached`.
+                    let mut map = self.conn_session_map.write().await;
+                    if self.sessions.is_attached(session_id, channel_id).await {
+                        map.insert(cid, session_id.to_string());
+                    }
                 }
                 // Only now can the client learn the channel id (the Presence is
                 // still queued, undelivered), so everything is routable by then.
@@ -1164,6 +1149,12 @@ impl WshServer {
             Err(AttachError::NotFound | AttachError::Refused) => {
                 error(2, "not authorized to attach to this session".into())
             }
+            Err(AttachError::Invitation) => Ok(Some(Envelope {
+                msg_type: MsgType::AuthFail,
+                payload: Payload::AuthFail(AuthFailPayload {
+                    reason: "guest token expired or revoked".into(),
+                }),
+            })),
             Err(AttachError::Gap(message)) => error(4, message),
             Err(AttachError::Full(message)) => error(3, message),
         }
@@ -2987,6 +2978,8 @@ impl WshServer {
 
     /// Connections whose attachment was taken away hear nothing more of that session.
     async fn forget_the_unattached(&self, session_id: &str) {
+        // Held while the sessions are asked, here and in `attach_to_session`: who attaches meanwhile is neither lost nor kept.
+        let mut map = self.conn_session_map.write().await;
         let attached = self
             .sessions
             .with_session(session_id, |s| {
@@ -2994,10 +2987,7 @@ impl WshServer {
             })
             .await
             .unwrap_or_else(|_| std::collections::HashSet::new());
-        self.conn_session_map
-            .write()
-            .await
-            .retain(|conn_id, its| its != session_id || attached.contains(conn_id));
+        map.retain(|conn_id, its| its != session_id || attached.contains(conn_id));
     }
 
     /// Give `message` to every connection of a session but the one it comes from.
@@ -4504,15 +4494,22 @@ impl WshServer {
                 let token = format!("guest-{}-{:032x}", sid_prefix, rand::random::<u128>());
                 // Cap TTL at 24 hours to prevent effectively-permanent tokens
                 let ttl = p.ttl.min(86400);
-                let guest = GuestToken {
-                    token: token.clone(),
-                    session_id: p.session_id.clone(),
-                    permissions: p.permissions.clone(),
-                    created: std::time::Instant::now(),
-                    ttl,
-                    revoked: false,
+                let invitation = Invitation {
+                    control: p.permissions.iter().any(|p| p == "control"),
+                    until: std::time::Instant::now() + std::time::Duration::from_secs(ttl),
+                    used: false,
                 };
-                self.guest_tokens.write().await.insert(token.clone(), guest);
+                let caller = self.caller(ctx);
+                if !self
+                    .sessions
+                    .invite(&p.session_id, &caller, &token, invitation)
+                    .await
+                {
+                    return error_reply(
+                        2,
+                        "not authorized to create guest tokens for this session",
+                    );
+                }
                 info!(session_id = %p.session_id, ttl, "guest token created");
                 // Return the token to the session owner via GuestInvite echo
                 // Note: the token is embedded in the session_id field for transport
@@ -4529,41 +4526,13 @@ impl WshServer {
 
             (MsgType::GuestJoin, Payload::GuestJoin(p)) => {
                 debug!(token = %p.token, "guest join attempt");
-                // Validate and consume the token (single-use)
-                let mut tokens = self.guest_tokens.write().await;
-                match tokens.get(&p.token) {
-                    Some(guest) if guest.is_valid() => {
-                        let session_id = guest.session_id.clone();
-                        let permissions = guest.permissions.clone();
-                        // Consume the token — mark as revoked after use (single-use)
-                        if let Some(g) = tokens.get_mut(&p.token) {
-                            g.revoked = true;
-                        }
-                        drop(tokens);
-                        // Attach the guest like any other attachment: it gets its
-                        // own channel, the retained output and the live stream,
-                        // read-only unless the invite granted "control".
-                        let mode = if permissions.contains(&"control".to_string()) {
-                            "control"
-                        } else {
-                            "readonly"
-                        };
-                        info!(session_id = %session_id, mode, "guest joins session");
-                        let proof = Proof::Guest {
-                            token: &p.token,
-                            control: mode == "control",
-                        };
-                        self.attach_to_session(ctx, &session_id, mode, proof, None, None)
+                match self.sessions.invited_to(&p.token).await {
+                    // Attached like anybody else: its own channel, the retained output and the live stream. The invitation is
+                    // used up in the same step, and says whether to read only.
+                    Some(session_id) => {
+                        let proof = Proof::Guest(&p.token);
+                        self.attach_to_session(ctx, &session_id, "control", proof, None, None)
                             .await
-                    }
-                    Some(_) => {
-                        // Token exists but expired or revoked
-                        Ok(Some(Envelope {
-                            msg_type: MsgType::AuthFail,
-                            payload: Payload::AuthFail(AuthFailPayload {
-                                reason: "guest token expired or revoked".into(),
-                            }),
-                        }))
                     }
                     None => Ok(Some(Envelope {
                         msg_type: MsgType::AuthFail,
@@ -4575,47 +4544,27 @@ impl WshServer {
             }
 
             (MsgType::GuestRevoke, Payload::GuestRevoke(p)) => {
-                debug!(token = %p.token, "guest token revoke attempt");
-                // Verify caller owns the session the token belongs to
-                let tokens = self.guest_tokens.read().await;
-                if let Some(guest) = tokens.get(&p.token) {
-                    let session_id = guest.session_id.clone();
-                    drop(tokens);
-                    if !self.may(ctx, &session_id, Access::Own).await {
-                        return Ok(Some(Envelope {
-                            msg_type: MsgType::Error,
-                            payload: Payload::Error(ErrorPayload {
-                                code: 2,
-                                message: "not authorized to revoke this token".into(),
-                            }),
-                        }));
+                let caller = self.caller(ctx);
+                let its = self.sessions.invited_to(&p.token).await;
+                match self.sessions.take_invitation_back(&p.token, &caller).await {
+                    Change::Done => {}
+                    Change::Nothing => return error_reply(4, "guest token not found"),
+                    Change::Refused => {
+                        return error_reply(2, "not authorized to revoke this token")
                     }
-                    let mut tokens = self.guest_tokens.write().await;
-                    if let Some(guest) = tokens.get_mut(&p.token) {
-                        guest.revoked = true;
-                        info!(token = %p.token, session_id = %session_id, "guest token revoked");
-                    }
-                    drop(tokens);
-                    self.sessions.end_guest(&session_id, &p.token).await;
-                    self.forget_the_unattached(&session_id).await;
-                    // Confirm revocation to client
-                    Ok(Some(Envelope {
-                        msg_type: MsgType::GuestRevoke,
-                        payload: Payload::GuestRevoke(GuestRevokePayload {
-                            token: p.token.clone(),
-                            reason: Some("revoked by owner".into()),
-                        }),
-                    }))
-                } else {
-                    drop(tokens);
-                    Ok(Some(Envelope {
-                        msg_type: MsgType::Error,
-                        payload: Payload::Error(ErrorPayload {
-                            code: 4,
-                            message: "guest token not found".into(),
-                        }),
-                    }))
                 }
+                if let Some(session_id) = its {
+                    self.forget_the_unattached(&session_id).await;
+                    info!(session_id = %session_id, "guest token revoked");
+                }
+                // Confirm revocation to client
+                Ok(Some(Envelope {
+                    msg_type: MsgType::GuestRevoke,
+                    payload: Payload::GuestRevoke(GuestRevokePayload {
+                        token: p.token.clone(),
+                        reason: Some("revoked by owner".into()),
+                    }),
+                }))
             }
 
             // ── Session sharing ───────────────────────────────────────
@@ -4940,49 +4889,51 @@ impl WshServer {
 
             // ── Cross-principal session sharing ─────────────────────
             (MsgType::SessionGrant, Payload::SessionGrant(p)) => {
-                let error = |code: u32, message: &str| {
-                    Ok(Some(Envelope {
-                        msg_type: MsgType::Error,
-                        payload: Payload::Error(ErrorPayload {
-                            code,
-                            message: message.into(),
-                        }),
-                    }))
-                };
                 let Some(access) = Access::of_grant(&p.permissions) else {
-                    return error(
+                    return error_reply(
                         4,
                         "permissions must name \"read\", \"write\" or \"control\"",
                     );
                 };
+                let Some(principal) = Principal::parse(&p.principal) else {
+                    return error_reply(4, NO_PRINCIPAL);
+                };
                 // Only the owner lets others in.
-                if !self
+                let caller = self.caller(ctx);
+                let given = self
                     .sessions
-                    .grant(&p.session_id, &self.caller(ctx), &p.principal, Some(access))
-                    .await
-                {
-                    return error(2, "not authorized to grant access to this session");
+                    .grant(&p.session_id, &caller, &principal, Some(access))
+                    .await;
+                if given != Change::Done {
+                    return error_reply(2, "not authorized to grant access to this session");
                 }
-                info!(session_id = %p.session_id, principal = %p.principal, ?access, "session access granted");
+                info!(session_id = %p.session_id, ?principal, ?access, "session access granted");
                 Ok(None)
             }
 
             (MsgType::SessionRevoke, Payload::SessionRevoke(p)) => {
-                if !self
+                let Some(principal) = Principal::parse(&p.principal) else {
+                    return error_reply(4, NO_PRINCIPAL);
+                };
+                let caller = self.caller(ctx);
+                match self
                     .sessions
-                    .grant(&p.session_id, &self.caller(ctx), &p.principal, None)
+                    .grant(&p.session_id, &caller, &principal, None)
                     .await
                 {
-                    return Ok(Some(Envelope {
-                        msg_type: MsgType::Error,
-                        payload: Payload::Error(ErrorPayload {
-                            code: 2,
-                            message: "not authorized to revoke access to this session".into(),
-                        }),
-                    }));
+                    Change::Done => {}
+                    Change::Nothing => {
+                        return error_reply(
+                            4,
+                            "nothing to revoke: this session has no grant to that principal",
+                        )
+                    }
+                    Change::Refused => {
+                        return error_reply(2, "not authorized to revoke access to this session")
+                    }
                 }
                 self.forget_the_unattached(&p.session_id).await;
-                info!(session_id = %p.session_id, principal = %p.principal, "session access revoked");
+                info!(session_id = %p.session_id, ?principal, "session access revoked");
                 Ok(None)
             }
 

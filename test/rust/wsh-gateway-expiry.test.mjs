@@ -38,8 +38,9 @@ after(() => {
 
 describe('the Rust server ends the gateway connections of a key that expires (#297)', () => {
   let home; let proc; let url; let echo; let echoPort; const keys = {}; const clients = []; const logs = [];
-  const at = (Math.floor(Date.now() / 1000) + 4) * 1000; // whole seconds; far enough for a login and two connections
+  let at;
   before(async () => {
+    at = (Math.floor(Date.now() / 1000) + 10) * 1000; // whole seconds; far enough for a login and two connections
     echo = net.createServer((c) => { c.on('data', (d) => c.write(Buffer.concat([Buffer.from('echo:'), d]))); c.on('error', () => {}); });
     await new Promise((r) => echo.listen(0, '127.0.0.1', r));
     echoPort = echo.address().port;

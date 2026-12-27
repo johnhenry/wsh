@@ -16,6 +16,7 @@
 
 use super::manager::Session;
 use crate::auth::permissions::{KeyPermissions, KeyRequest};
+use std::time::Instant;
 use wsh_core::messages::{MsgType, Payload};
 
 /// What somebody may do with a session. Each includes the ones before it.
@@ -48,6 +49,54 @@ impl Access {
             "readonly"
         }
     }
+}
+
+/// Who a grant is for. Made in one way only (`Principal::parse`), so that what grants, what asks and what takes back agree.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Principal {
+    /// A key's fingerprint, in small letters. 64 hex digits are always one, never a name.
+    Key(String),
+    /// A user name, letter for letter: "Bob" and "bob" are two.
+    Name(String),
+}
+
+impl Principal {
+    /// `None` for what is nobody: empty, with spaces around it, or a fingerprint that is cut off or written in another way.
+    pub fn parse(text: &str) -> Option<Self> {
+        let digits = text.replace(':', "");
+        let hex = digits.bytes().all(|b| b.is_ascii_hexdigit());
+        if hex && text.len() == 64 {
+            return Some(Principal::Key(text.to_ascii_lowercase()));
+        }
+        let other_form = text.to_ascii_lowercase().starts_with("sha256:");
+        let nobody = text.is_empty() || text.trim() != text;
+        // An id of 32 hex digits may well be a user name.
+        let part = hex && digits.len() > 32;
+        (!nobody && !other_form && !part).then(|| Principal::Name(text.to_string()))
+    }
+}
+
+/// An invitation for one guest. It stays with its session, also when it was used: who takes it back ends what came from it.
+#[derive(Debug, Clone)]
+pub struct Invitation {
+    pub control: bool,
+    /// It can be used until then.
+    pub until: Instant,
+    pub used: bool,
+}
+
+impl Invitation {
+    pub fn is_open(&self) -> bool {
+        !self.used && Instant::now() < self.until
+    }
+}
+
+/// What an attachment rests on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Basis {
+    Grant(Principal),
+    /// The token of an invitation.
+    Guest(String),
 }
 
 /// A connection that asks for something.
@@ -98,18 +147,15 @@ pub enum Proof<'a> {
     None,
     /// The token of this session.
     Token,
-    /// An invitation to this session.
-    Guest {
-        token: &'a str,
-        control: bool,
-    },
+    /// The token of an invitation: it counts if the session has it and it is open.
+    Guest(&'a str),
 }
 
-/// What was decided, and the grant or invitation it rests on: who takes that back ends what came from it.
+/// What was decided, and what it rests on: who takes that back ends what came from it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Allowed {
     pub access: Access,
-    pub basis: Option<String>,
+    pub basis: Option<Basis>,
 }
 
 /// What `caller` may do with `session`. Nothing at all: `None`.
@@ -124,10 +170,10 @@ pub fn decide(session: &Session, caller: &Caller, proof: Proof<'_>) -> Option<Al
     }
     let most = caller.most();
     let mut found: Vec<Allowed> = Vec::new();
-    let mut gives = |access: Access, basis: Option<&str>| {
+    let mut gives = |access: Access, basis: Option<Basis>| {
         found.push(Allowed {
             access: access.min(most),
-            basis: basis.map(str::to_string),
+            basis,
         });
     };
     if caller.name_counts() && caller.username == session.username {
@@ -136,20 +182,24 @@ pub fn decide(session: &Session, caller: &Caller, proof: Proof<'_>) -> Option<Al
     match proof {
         Proof::None => {}
         Proof::Token => gives(Access::Control, None),
-        Proof::Guest { token, control } => {
-            let access = if control {
-                Access::Control
-            } else {
-                Access::View
-            };
-            gives(access, Some(token));
+        Proof::Guest(token) => {
+            if let Some(it) = session.invitations.get(token).filter(|i| i.is_open()) {
+                let access = if it.control {
+                    Access::Control
+                } else {
+                    Access::View
+                };
+                gives(access, Some(Basis::Guest(token.to_string())));
+            }
         }
     }
     for (principal, access) in &session.grants {
-        let is_its_key =
-            !caller.fingerprint.is_empty() && principal.eq_ignore_ascii_case(&caller.fingerprint);
-        if is_its_key || (caller.name_counts() && *principal == caller.username) {
-            gives(*access, Some(principal));
+        let is_it = match principal {
+            Principal::Key(key) => *key == caller.fingerprint,
+            Principal::Name(name) => caller.name_counts() && *name == caller.username,
+        };
+        if is_it {
+            gives(*access, Some(Basis::Grant(principal.clone())));
         }
     }
     // Among equals the first: one that does not rest on a grant.

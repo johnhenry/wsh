@@ -187,7 +187,14 @@ Nobody gets more than their own key allows: see
 
 `listRemoteSessions()` asks the server which sessions your key owns or has
 been granted (distinct from the purely local `listSessions()`), and
-`revokeSessionAccess()` undoes a grant, and ends what is attached by it.
+`revokeSessionAccess()` undoes a grant, and ends what is attached by it. If
+there is no such grant, the server sends an error (`onError`). User names are
+compared letter for letter; a fingerprint may be in capitals.
+
+`inviteGuest(sessionId, ttl, permissions)` lets one guest in, who only watches.
+With `['control']` the guest may also type, rename and restart, as far as their
+own key allows. `revokeGuest(token)` takes the invitation back at any time: a
+guest who came with it leaves.
 
 ## One-shot exec
 

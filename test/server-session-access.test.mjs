@@ -86,6 +86,25 @@ describe('server sessions: who may do what', () => {
     }
   });
 
+  it('a key past its `expires` attaches to nothing any more, also with a login from before', async () => {
+    const at = (Math.floor(Date.now() / 1000) + 4) * 1000;
+    const keyPair = await generateKeyPair(true);
+    const own = createWshServer({
+      auth: { authorizedKeys: `expires="${new Date(at).toISOString().replace('.000Z', 'Z')}" ${await exportPublicKeySSH(keyPair.publicKey)}` },
+      pty: { spawn: () => ({ onData() {}, onExit() {}, write() {}, resize() {}, kill() {} }), shell: '/bin/sh' }, sessions: {},
+    });
+    try {
+      const to = `ws://127.0.0.1:${(await own.listen()).port}`;
+      const [a, b] = [new WshClient(), new WshClient()];
+      clients.push(a, b);
+      for (const c of [a, b]) await c.connect(to, { username: 'x', keyPair, transport: 'ws' });
+      const s = await a.openSession({ type: 'pty' });
+      await sleep(at - Date.now() + 100);
+      await assert.rejects(b.attachSession(s.sessionId, { token: s.resumeToken }), /not authorized/);
+      await assert.rejects(b.resumeSession(s.sessionId, s.resumeToken, { lastSeq: 0 }), /not authorized/);
+    } finally { await own.close(); }
+  });
+
   it('a channel number counts only on its own connection', async () => {
     const alice = await login('owner', 'alice');
     const s = await alice.openSession({ type: 'pty' });

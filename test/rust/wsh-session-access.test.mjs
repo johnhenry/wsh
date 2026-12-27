@@ -25,13 +25,13 @@ const OPTIONS = {
 const keys = {};
 
 /** Run `body` with a server of its own (which takes five logins a minute from one address). */
-async function withServer(body) {
+async function withServer(body, more = [], extra = {}) {
   const home = mkdtempSync(path.join(tmpdir(), 'wsh-access-'));
   mkdirSync(path.join(home, '.wsh'));
   const lines = await Promise.all(Object.entries(OPTIONS).map(async ([k, o]) => `${o ? `${o} ` : ''}${await exportPublicKeySSH(keys[k].publicKey)}`));
-  writeFileSync(path.join(home, '.wsh', 'authorized_keys'), `${lines.join('\n')}\n`, { mode: 0o600 });
+  writeFileSync(path.join(home, '.wsh', 'authorized_keys'), `${[...lines, ...more].join('\n')}\n`, { mode: 0o600 });
   const proc = spawn(SERVER_BIN, ['--port', '0', '--generate-cert', '--config', '/dev/null/none'], {
-    env: { PATH: process.env.PATH, HOME: home, SHELL: '/bin/sh', TERM: 'xterm' }, stdio: ['ignore', 'pipe', 'pipe'],
+    env: { PATH: process.env.PATH, HOME: home, SHELL: '/bin/sh', TERM: 'xterm', ...extra }, stdio: ['ignore', 'pipe', 'pipe'],
   });
   let log = '';
   for (const s of [proc.stdout, proc.stderr]) s.on('data', (d) => { log += d; });
@@ -73,6 +73,13 @@ async function attach(c, sid, options) {
   const presence = await c.attachSession(sid, options);
   const mine = presence.attachments.filter((a) => a.channel_id !== undefined).at(-1);
   return { mode: mine.mode, type: (s) => c.sendControl(messages.sessionData({ channelId: mine.channel_id, data: text(s) })) };
+}
+/** The errors that come to this connection from now on. */
+function errorsOf(c) {
+  const errors = [];
+  const { onControl } = c.transport;
+  c.transport.onControl = (m) => { if (m.type === MSG.ERROR) errors.push(m.message); onControl(m); };
+  return errors;
 }
 const refused = (p) => assert.rejects(p, /not authorized/);
 const listed = async (c, s) => (await c.listRemoteSessions()).some((x) => x.session_id === s.sessionId);
@@ -176,6 +183,63 @@ describe('Rust wsh-server: who may do what with a session', () => {
     assert.equal(await staysAway(m2), true, 'typed after the grant was taken back');
   }));
 
+  it('an invitation can be taken back after the server\'s cleaning, and before it is used', () => withServer(async ({ login, mark }) => {
+    const alice = await login('owner', 'alice');
+    const s = await alice.openSession({ type: 'pty' });
+    const invite = async () => (await alice.inviteGuest(s.sessionId, 3600, ['control'])).session_id;
+    const guest = await login('other', 'guest');
+    const token = await invite();
+    const presence = await guest.joinAsGuest(token, 'dev');
+    const { channel_id: channelId } = presence.attachments.find((a) => a.channel_id !== undefined);
+    const type = (m) => guest.sendControl(messages.sessionData({ channelId, data: text(`touch ${m}\n`) }));
+    const [m1, m2] = [mark(), mark()];
+    await type(m1);
+    assert.equal(await appears(m1), true);
+    await sleep(500); // cleaned some times meanwhile
+    const heard = errorsOf(alice);
+    await alice.revokeGuest(token);
+    await settled(alice);
+    assert.deepEqual(heard, []);
+    await type(m2);
+    assert.equal(await staysAway(m2), true, 'the guest typed after the invitation was taken back');
+    assert.equal(await listed(guest, s), false);
+    const unused = await invite();
+    await alice.revokeGuest(unused);
+    await settled(alice);
+    assert.match((await guest.joinAsGuest(unused, 'dev')).reason, /guest token/);
+    assert.equal(await listed(guest, s), false);
+  }, [], { WSH_TEST_CLEANING_MS: '50' }));
+
+  it('a grant to a key is taken back however its fingerprint is written, and who takes back nothing hears it', () => withServer(async ({ login, mark }) => {
+    const alice = await login('owner', 'alice');
+    const s = await alice.openSession({ type: 'pty' });
+    const fp = await fingerprint(await exportPublicKeyRaw(keys.other.publicKey));
+    const c = await login('other', 'whoever');
+    const heard = errorsOf(alice);
+    for (const [given, back] of [[fp, fp.toUpperCase()], [fp.toUpperCase(), fp]]) {
+      await alice.grantSessionAccess(s.sessionId, given, ['control']);
+      await settled(alice);
+      const a = await attach(c, s.sessionId);
+      assert.equal(a.mode, 'control');
+      await alice.revokeSessionAccess(s.sessionId, back);
+      await settled(alice);
+      const m = mark();
+      await a.type(`touch ${m}\n`);
+      assert.equal(await staysAway(m), true, 'typed after the grant was taken back');
+      await refused(c.attachSession(s.sessionId));
+    }
+    assert.deepEqual(heard, []);
+    await alice.grantSessionAccess(s.sessionId, 'bob', ['read']);
+    for (const [principal, why] of [[fp, /nothing to revoke/], ['Bob', /nothing to revoke/], [fp.slice(0, 40), /full fingerprint/]]) {
+      await alice.revokeSessionAccess(s.sessionId, principal);
+      await settled(alice);
+      assert.match(heard.shift() ?? 'no error', why);
+    }
+    await alice.grantSessionAccess(s.sessionId, fp.slice(0, 40), ['read']);
+    await settled(alice);
+    assert.match(heard.shift() ?? 'no error', /full fingerprint/);
+  }));
+
   it('RestartPty starts the command of a key that has one, not the client\'s', () => withServer(async ({ login, mark, home }) => {
     // A forced command stays the command.
     const f = await login('forced', 'f');
@@ -224,6 +288,20 @@ describe('Rust wsh-server: who may do what with a session', () => {
     assert.match(heard2, /got-hello/);
     assert.equal(await listed(alice, s), true);
   }));
+
+  it('a key past its `expires` attaches to nothing any more, also with a login from before', async () => {
+    keys.soon = await generateKeyPair(true);
+    const at = (Math.floor(Date.now() / 1000) + 10) * 1000;
+    const line = `expires="${new Date(at).toISOString().replace('.000Z', 'Z')}" ${await exportPublicKeySSH(keys.soon.publicKey)}`;
+    await withServer(async ({ login }) => {
+      const [a, b] = [await login('soon', 'x'), await login('soon', 'x')];
+      const s = await a.openSession({ type: 'pty' });
+      await sleep(at - Date.now() + 100);
+      await refused(b.attachSession(s.sessionId, { token: s.resumeToken }));
+      await refused(b.resumeSession(s.sessionId, s.resumeToken, { lastSeq: 0 }));
+      assert.equal(await listed(b, s), false);
+    }, [line]);
+  });
 
   it('a channel or upload number of another connection counts for nothing', () => withServer(async ({ login, mark }) => {
     const alice = await login('owner', 'alice');

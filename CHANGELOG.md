@@ -9,13 +9,16 @@
   - A grant to a key with options must name its full fingerprint. A grant to a user name goes on working for keys without options and for password logins.
   - In somebody else's session a key that may not open both a `pty` and an `exec` channel, or has a `command=`, only reads, whatever let it in. The attachment says `readonly`.
   - A `read` grant only reads; before, it let the other one type. Permissions other than `read`, `write` and `control` are refused.
-  - `revokeSessionAccess()`, and taking back an invitation, end what is attached by them.
+  - A guest invited with `control` may also rename and restart the session, as far as its own key allows.
+  - `revokeSessionAccess()` ends what is attached by the grant. Taking back an invitation does the same for the guest who came with it, for as long as the session lives.
+  - A grant names a user (letter for letter: `Bob` is not `bob`) or a key's full fingerprint (64 hex digits, capitals or not). Part of a fingerprint, or one written in another way (`SHA256:...`, with colons), is refused with an error. Taking back a grant that is not there gives an error too; before, both were silent.
 - Node host: the token of a session lets a key such as the ones above only read as well. The key that opened the session is not limited by this.
 
 ### Fixed
 
 - Rust: `RestartPty` works while somebody is attached: the session goes on with the new program, and everybody attached hears it (#433). It needs control of the session, keeps the environment of the session, and starts the `command=` of a key that has one.
 - Rust: channel numbers and uploads under way belong to their connection. A message with the number of another one's is ignored.
+- A key past its `expires` can no longer attach to a session or resume one, on both hosts, also with a login from before. What is attached already goes on.
 - Rust: the session list shows the sessions that the login may attach to.
 
 ## 0.71.0 / Rust `rust-v0.36.0` (2026-12-27)

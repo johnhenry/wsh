@@ -101,9 +101,10 @@ out explicitly below rather than left to be discovered.
     anything as the server's own account anyway. A key with any option (`restrict`, `command=`, `max-sessions=`, ...) does not reach a session by saying its owner's name, and **a grant to
     it must name its full fingerprint**, not a user name. A name also counts for a password login, which proves it.
   - `read` lets somebody watch; `write` and `control` are the same and let them type, signal, rename and restart. Only the owner grants, revokes, invites and shares.
-    A guest types only when invited with `control`.
+    A guest invited with `control` may do the same (as far as its own key allows); any other guest only watches.
   - `RestartPty` starts what `Open` would: a key's `command=` runs in place of the command the client names.
-  - **Taking a grant or an invitation back ends the attachments that rest on it at once.** Granting less makes them read-only. Taking a key out of `authorized_keys` changes nothing for a running host (the file
+  - A grant names a user, letter for letter (`Bob` is not `bob`), or a key by all 64 hex digits of its fingerprint, in capitals or not. Anything else that looks like a fingerprint is refused.
+  - **Taking a grant or an invitation back ends the attachments that rest on it at once**, an invitation also long after the guest came with it. If there is nothing to take back, the owner gets an error. Granting less makes them read-only. Taking a key out of `authorized_keys` changes nothing for a running host (the file
     is read when it starts): restart it to end that key's logins and attachments.
   - An upload to the Rust server writes into the target file as it arrives, so one that is cut off leaves the part that came. Upload to another name and rename it when that matters.
 - **The lossless close and the answering-side watch (#286): what they do and do not protect.** With `gateway-lossless-close` negotiated,

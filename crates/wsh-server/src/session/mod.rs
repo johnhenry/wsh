@@ -10,7 +10,7 @@ pub mod recording;
 pub mod ring_buffer;
 pub mod signals;
 
-pub use access::{Access, Caller, Proof};
+pub use access::{Access, Caller, Invitation, Principal, Proof};
 pub use manager::{AttachError, Attachment, Session, SessionInfo, SessionManager};
 pub use pty::PtyHandle;
 pub use recording::{RecordingEntry, RecordingEvent, SessionRecorder};

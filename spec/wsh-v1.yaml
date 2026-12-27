@@ -1767,7 +1767,9 @@ messages:
         Sent by the session owner to create an ephemeral guest token.
         The server generates a short-lived token, stores it, and returns
         a GuestInvite reply with the token in the session_id field so
-        the owner can share it with guests.
+        the owner can share it with guests.  A guest invited with
+        "control" may type, rename and restart, as far as its own key
+        allows; any other guest only reads.
       fields:
         session_id:
           type: string
@@ -1797,7 +1799,8 @@ messages:
     GuestRevoke:
       code: 0x82
       description: >
-        Sent by the session owner to revoke an outstanding guest token.
+        Sent by the session owner to revoke a guest token, used or not.  A
+        guest who came with it is detached.
       fields:
         token:
           type: string
@@ -2328,7 +2331,9 @@ messages:
         principal:
           type: string
           required: true
-          description: "Username or fingerprint of the grantee"
+          description: >
+            User name (letter for letter) or full fingerprint (64 hex digits,
+            case does not matter) of the grantee
         permissions:
           type: "string[]"
           default: '["read"]'
@@ -2337,7 +2342,8 @@ messages:
     SessionRevoke:
       code: 0x97
       description: >
-        Revoke a previously granted session access.
+        Revoke a previously granted session access.  What is attached by it
+        ends.  Answered with an Error if there is no such grant.
       fields:
         session_id:
           type: string
