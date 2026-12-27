@@ -20,6 +20,10 @@ struct ControlFrames {
     ready: std::collections::VecDeque<Vec<u8>>,
 }
 
+/// How often a quiet connection says that it is still there. QUIC gives a connection up after 30 s without a packet, and
+/// the client's own ping is neither sooner nor sent at all while the reader of a session's output pauses.
+const KEEP_ALIVE: std::time::Duration = std::time::Duration::from_secs(10);
+
 impl ControlFrames {
     fn new() -> Self {
         Self {
@@ -29,7 +33,9 @@ impl ControlFrames {
     }
 
     fn push(&mut self, bytes: &[u8]) {
-        self.ready.extend(self.decoder.feed_raw(bytes));
+        for frame in self.decoder.feed_raw(bytes) {
+            self.ready.push_back(frame);
+        }
     }
 
     fn pop(&mut self) -> Option<Vec<u8>> {
@@ -80,11 +86,21 @@ impl ByteStream for WebTransportStream {
     }
 }
 
+/// The sending side of the control stream. It can be held apart from the session, so that reading goes on while a write waits.
+pub(crate) type ControlSend = std::sync::Arc<tokio::sync::Mutex<SendStream>>;
+
+pub(crate) async fn write_control(send: &ControlSend, frame: &[u8]) -> WshResult<()> {
+    let mut send = send.lock().await;
+    send.write_all(frame)
+        .await
+        .map_err(|e| WshError::Transport(format!("control send error: {e}")))
+}
+
 /// WebTransport session backed by a browser-compatible HTTP/3 session.
 pub struct WebTransportSession {
     _endpoint: Endpoint<endpoint_side::Client>,
     connection: Connection,
-    control_send: SendStream,
+    control_send: ControlSend,
     control_recv: RecvStream,
     decoder: ControlFrames,
     next_stream_id: u32,
@@ -168,29 +184,28 @@ impl WebTransportSession {
         install_rustls_crypto_provider();
         let normalized_url = normalize_webtransport_url(url)?;
         let builder = ClientConfig::builder().with_bind_default();
-        let client_config = match policy {
-            CertPolicy::SystemRoots => builder.with_native_certs().build(),
+        let builder = match policy {
+            CertPolicy::SystemRoots => builder.with_native_certs(),
             CertPolicy::Pinned(hashes) => {
                 if hashes.is_empty() {
                     return Err(WshError::Transport(
                         "no certificate hash given to pin the WebTransport server to".into(),
                     ));
                 }
-                builder
-                    .with_server_certificate_hashes(
-                        hashes
-                            .iter()
-                            .copied()
-                            .map(wtransport::tls::Sha256Digest::new),
-                    )
-                    .build()
+                builder.with_server_certificate_hashes(
+                    hashes
+                        .iter()
+                        .copied()
+                        .map(wtransport::tls::Sha256Digest::new),
+                )
             }
             CertPolicy::InsecureSkipVerification => {
                 INSECURE_WARNINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 eprintln!("{}", insecure_warning(&normalized_url));
-                builder.with_no_cert_validation().build()
+                builder.with_no_cert_validation()
             }
         };
+        let client_config = builder.keep_alive_interval(Some(KEEP_ALIVE)).build();
         let endpoint = Endpoint::client(client_config)
             .map_err(|e| WshError::Transport(format!("endpoint error: {e}")))?;
         let connection = endpoint.connect(&normalized_url).await.map_err(|e| {
@@ -219,7 +234,7 @@ impl WebTransportSession {
         Ok(Self {
             _endpoint: endpoint,
             connection,
-            control_send,
+            control_send: std::sync::Arc::new(tokio::sync::Mutex::new(control_send)),
             control_recv,
             decoder: ControlFrames::new(),
             next_stream_id: 1,
@@ -262,12 +277,8 @@ fn install_rustls_crypto_provider() {
 
 impl TransportSession for WebTransportSession {
     async fn send_control(&mut self, data: &[u8]) -> WshResult<()> {
-        let frame = frame_helpers::encode_raw(data);
-        self.control_send
-            .write_all(&frame)
-            .await
-            .map_err(|e| WshError::Transport(format!("control send error: {e}")))?;
-        Ok(())
+        // `data` is a whole frame: the callers build it with `frame_encode`, which writes the length prefix.
+        write_control(&self.control_send, data).await
     }
 
     async fn recv_control(&mut self) -> WshResult<Vec<u8>> {
@@ -341,6 +352,13 @@ impl TransportSession for WebTransportSession {
     }
 }
 
+impl WebTransportSession {
+    /// See [`AnyTransport::control_writer`](super::AnyTransport::control_writer).
+    pub(crate) fn control_writer(&self) -> ControlSend {
+        self.control_send.clone()
+    }
+}
+
 /// Normalize a WebTransport URL so the Rust client accepts both `https://`
 /// and the legacy `wt://` alias.
 pub fn normalize_webtransport_url(url: &str) -> WshResult<String> {
@@ -353,17 +371,6 @@ pub fn normalize_webtransport_url(url: &str) -> WshResult<String> {
         Err(WshError::Transport(format!(
             "invalid WebTransport URL: {url}"
         )))
-    }
-}
-
-/// Helper to encode raw bytes into a length-prefixed frame (used for control messages).
-mod frame_helpers {
-    pub fn encode_raw(data: &[u8]) -> Vec<u8> {
-        let len = data.len() as u32;
-        let mut frame = Vec::with_capacity(4 + data.len());
-        frame.extend_from_slice(&len.to_be_bytes());
-        frame.extend_from_slice(data);
-        frame
     }
 }
 
@@ -399,6 +406,69 @@ mod tests {
             }
         });
         (format!("https://127.0.0.1:{port}/wsh"), hash, task)
+    }
+
+    /// A host that sends `count` numbered frames of `size` bytes on the control stream and reads nothing until all of them
+    /// are taken; then it reads one frame and answers with its length.
+    async fn host_that_sends_before_it_reads(
+        count: u32,
+        size: usize,
+    ) -> (WebTransportSession, tokio::task::JoinHandle<()>) {
+        let identity = Identity::self_signed(["localhost", "127.0.0.1"]).unwrap();
+        let config = ServerConfig::builder()
+            .with_bind_address("127.0.0.1:0".parse().unwrap())
+            .with_identity(identity)
+            .build();
+        let endpoint = wtransport::Endpoint::server(config).unwrap();
+        let port = endpoint.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            let request = endpoint.accept().await.await.unwrap();
+            let connection = request.accept().await.unwrap();
+            let (mut send, mut recv) = connection.accept_bi().await.unwrap();
+            for n in 0..count {
+                let mut payload = vec![0u8; size];
+                payload[..4].copy_from_slice(&n.to_be_bytes());
+                if send.write_all(&framed(&payload)).await.is_err() {
+                    return;
+                }
+            }
+            let mut len = [0u8; 4];
+            recv.read_exact(&mut len).await.unwrap();
+            let mut body = vec![0u8; u32::from_be_bytes(len) as usize];
+            recv.read_exact(&mut body).await.unwrap();
+            send.write_all(&framed(&(body.len() as u32).to_be_bytes()))
+                .await
+                .unwrap();
+            connection.closed().await;
+        });
+        let url = format!("https://127.0.0.1:{port}/wsh");
+        let session = try_connect(&url, &CertPolicy::InsecureSkipVerification)
+            .await
+            .unwrap();
+        (session, task)
+    }
+
+    /// Two sides that each write more than fits on the way: the message goes out because what arrives is read meanwhile.
+    #[tokio::test]
+    async fn a_control_message_goes_out_while_what_the_host_sends_is_read() {
+        let (mut session, host) = host_that_sends_before_it_reads(100, 60_000).await;
+        let writer = session.control_writer();
+        let message = framed(&vec![7u8; 4_000_000]);
+        let write = write_control(&writer, &message);
+        let read = async {
+            for n in 0..100u32 {
+                let frame = session.recv_control().await.unwrap();
+                assert_eq!((frame.len(), &frame[..4]), (60_000, &n.to_be_bytes()[..]));
+            }
+            session.recv_control().await.unwrap()
+        };
+        let (sent, answer) =
+            tokio::time::timeout(Duration::from_secs(30), async { tokio::join!(write, read) })
+                .await
+                .expect("both sides wait for each other");
+        sent.unwrap();
+        assert_eq!(answer, 4_000_000u32.to_be_bytes());
+        host.abort();
     }
 
     async fn try_connect(url: &str, policy: &CertPolicy) -> WshResult<WebTransportSession> {

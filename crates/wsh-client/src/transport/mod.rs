@@ -61,18 +61,41 @@ pub enum AnyTransport {
 #[cfg(test)]
 pub struct TestTransport;
 
+/// The sending side of the control stream, see [`AnyTransport::control_writer`].
+#[derive(Clone)]
+pub(crate) enum ControlWriter {
+    WebSocket(
+        std::sync::Arc<wsh_core::qmux_connection::QMuxConnection>,
+        u64,
+    ),
+    WebTransport(webtransport::ControlSend),
+}
+
+impl ControlWriter {
+    /// Write one whole frame, as [`frame_encode`](wsh_core::codec::frame_encode) builds it.
+    pub(crate) async fn write(&self, frame: &[u8]) -> WshResult<()> {
+        match self {
+            Self::WebSocket(qmux, stream) => qmux
+                .write_stream(*stream, frame)
+                .await
+                .map_err(WshError::from),
+            Self::WebTransport(send) => webtransport::write_control(send, frame).await,
+        }
+    }
+}
+
 impl AnyTransport {
     /// What writes to the control stream without the transport itself, so that a write that waits for room does not keep
     /// anybody from reading. `None`: write through the transport.
-    pub(crate) fn control_writer(
-        &self,
-    ) -> Option<(
-        std::sync::Arc<wsh_core::qmux_connection::QMuxConnection>,
-        u64,
-    )> {
+    pub(crate) fn control_writer(&self) -> Option<ControlWriter> {
         match self {
-            Self::WebSocket(ws) => Some(ws.control_writer()),
-            _ => None,
+            Self::WebSocket(s) => {
+                let (qmux, stream) = s.control_writer();
+                Some(ControlWriter::WebSocket(qmux, stream))
+            }
+            Self::WebTransport(s) => Some(ControlWriter::WebTransport(s.control_writer())),
+            #[cfg(test)]
+            Self::Test(_) => None,
         }
     }
 

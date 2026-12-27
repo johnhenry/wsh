@@ -35,10 +35,10 @@ pub struct IdentifiedStream {
 /// Implementations handle framing, multiplexing, and stream lifecycle.
 #[allow(async_fn_in_trait)]
 pub trait TransportSession: Send + Sync {
-    /// Send a CBOR-encoded control message.
+    /// Send one control message: a whole frame as [`frame_encode`](crate::codec::frame_encode) builds it, length prefix included.
     async fn send_control(&mut self, data: &[u8]) -> WshResult<()>;
 
-    /// Receive the next control message (CBOR bytes).
+    /// Receive the next control message (its CBOR bytes, without the length prefix).
     async fn recv_control(&mut self) -> WshResult<Vec<u8>>;
 
     /// Open a new bidirectional data stream.

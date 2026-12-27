@@ -2580,16 +2580,11 @@ impl WshClient {
         // A write waits while the host has no room, and the host may have none until its output is read: the loop goes on reading.
         let writer = transport.lock().await.control_writer();
         let mut sending: Option<Handling<'_>> = None;
-        // Over WebTransport the write waits in place and nothing is read meanwhile, so that much in both directions would still stand
-        // still there. It needs a writer of its own as well once that login works (#407).
         let start = |frame: Vec<u8>| -> Handling<'_> {
             let (writer, transport) = (writer.clone(), transport.clone());
             Box::pin(async move {
                 let sent = match writer {
-                    Some((qmux, stream)) => qmux
-                        .write_stream(stream, &frame)
-                        .await
-                        .map_err(WshError::from),
+                    Some(writer) => writer.write(&frame).await,
                     None => transport.lock().await.send_control(&frame).await,
                 };
                 if let Err(e) = &sent {
