@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.73.1 / Rust `rust-v0.39.0` (2026-12-27)
+
+This release is about the Rust side. In the npm package only the docs and the text of the spec change; a range such as `^0.73.0` takes it in.
 
 ### Upgrading
 
@@ -14,6 +16,7 @@
 - Rust: `wsh-server` ends after SIGTERM and SIGINT whatever its programs do (#457). It stayed for as long as a program had a terminal without echo, as editors and other full-screen programs do, and at times with other terminals too.
 - Rust: programs have up to 2 s to end after the hangup, and the clients get their last output and exit code, then a `Shutdown` if they state `shutdown-reason`, as the JS client since 0.65.0 and `wsh` do. The server was gone before that. A program on a terminal that ignores the hangup goes on without the server, as before. A command on pipes is ended with the server, also as
   before; it now gets the hangup first.
+- Rust: `wsh user@::1` works: an IPv6 address needs no brackets (#461). It failed with "invalid URL: empty host".
 
 ## 0.73.0 / Rust `rust-v0.38.0` (2026-12-27)
 

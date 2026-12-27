@@ -254,7 +254,11 @@ fn resolve_target_direct(
     if let Some(resolved) = parse_url_target(target)? {
         return Ok(resolved);
     }
-    let (user, host) = parse_target(target)?;
+    let (user, mut host) = parse_target(target)?;
+    // An IPv6 address without the brackets that a URL needs.
+    if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        host = format!("[{host}]");
+    }
     let transport = transport.map(ToString::to_string);
     let mut urls = connection_urls(&host, port, transport.as_deref())?;
     let url = urls.remove(0);
@@ -1243,6 +1247,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(old.target(), "a@h");
+    }
+
+    #[test]
+    fn an_ipv6_address_needs_no_brackets() {
+        for address in ["::1", "2001:db8::7"] {
+            let bare = resolve_target(&format!("alice@{address}"), 4422, None).unwrap();
+            let brackets = resolve_target(&format!("alice@[{address}]"), 4422, None).unwrap();
+            assert_eq!(bare.url, format!("https://[{address}]:4422"));
+            assert_eq!(
+                (bare.host, bare.url, bare.fallback_urls),
+                (brackets.host, brackets.url, brackets.fallback_urls)
+            );
+        }
     }
 
     #[test]
