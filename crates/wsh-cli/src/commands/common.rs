@@ -727,6 +727,22 @@ pub async fn connect_client(resolved: &ResolvedTarget, identity: &str) -> Result
     connect_client_with(resolved, identity, |_| {}).await
 }
 
+/// What to do about a server on this machine whose certificate no authority signed: most likely it is the person's own
+/// `wsh-server --generate-cert`, and the certificate to pin is at hand.
+fn own_certificate_hint(host: &str, errors: &[String]) -> &'static str {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let local = host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    if local && errors.iter().any(|e| e.contains("UnknownIssuer")) {
+        "\nIf this is your own `wsh-server --generate-cert`, pin its certificate (over WebTransport, so without `-t ws`):\n  \
+         --cert-hash \"$(openssl x509 -fingerprint -sha256 -noout -in ~/.wsh/cert.pem)\""
+    } else {
+        ""
+    }
+}
+
 /// [`connect_client`] with the connection settings adjusted first (`wsh mcp --host-key`, `--timeout`).
 pub async fn connect_client_with(
     resolved: &ResolvedTarget,
@@ -791,16 +807,17 @@ pub async fn connect_client_with(
         }
     }
 
+    let hint = own_certificate_hint(&resolved.host, &errors);
     if errors.len() == 1 {
         anyhow::bail!(
-            "failed to connect to {} ({})",
+            "failed to connect to {} ({}){hint}",
             redact_rendezvous(&resolved.url),
             redact_rendezvous(&errors[0])
         );
     }
 
     anyhow::bail!(
-        "failed to connect to {}:{} across transports ({})",
+        "failed to connect to {}:{} across transports ({}){hint}",
         resolved.host,
         resolved.port,
         redact_rendezvous(&errors.join("; "))
@@ -941,6 +958,20 @@ fn transport_label(url: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_server_on_this_machine_with_its_own_certificate_gets_the_command_that_pins_it() {
+        let refused = ["wt: invalid peer certificate: UnknownIssuer".to_string()];
+        for host in ["localhost", "LOCALHOST", "127.0.0.1", "::1", "[::1]"] {
+            let hint = own_certificate_hint(host, &refused);
+            assert!(hint.contains("--cert-hash \"$(openssl x509"), "{host}");
+        }
+        assert_eq!(own_certificate_hint("example.com", &refused), "");
+        assert_eq!(
+            own_certificate_hint("localhost", &["wt: timeout".to_string()]),
+            ""
+        );
+    }
 
     // ── WebTransport certificate flags ────────────────────────────────
 

@@ -28,8 +28,9 @@ sha2 = "0.10"
 hex = "0.4"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 futures-util = "0.3"
+url = "2"
 wtransport = { version = "0.7", features = ["dangerous-configuration"] }
 
 [dev-dependencies]
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 socket2 = { version = "0.6", features = ["all"] }

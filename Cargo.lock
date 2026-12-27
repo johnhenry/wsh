@@ -3160,6 +3160,7 @@ dependencies = [
  "tokio-tungstenite",
  "toml",
  "tracing",
+ "url",
  "wsh-core",
  "wtransport",
  "x25519-dalek",
