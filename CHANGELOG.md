@@ -8,8 +8,8 @@
 
 ### Fixed
 
-- Rust: an upload to `wsh-server` that is cut off leaves the file as it was (#458). It left the part that had come, and the old content was gone. Symlinks, hard links, mode, owner, ACL and extended attributes stay as they are; the
-  [security page](docs/reference/security.md) has the cases where the data is still written into the target.
+- Rust: an upload to `wsh-server` that is cut off leaves the file as it was (#458). It left the part that had come, and the old content was gone. This is for new files and for ordinary files of the server's account. Others, such as files with an ACL or hard links and files of
+  another account, are written as the data arrives, as before: the [security page](docs/reference/security.md) has the list.
 
 ## 0.73.0 / Rust `rust-v0.38.0` (2026-12-27)
 

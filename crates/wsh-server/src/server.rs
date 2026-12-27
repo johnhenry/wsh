@@ -5058,6 +5058,10 @@ impl WshServer {
                     let channel_id = p.channel_id;
                     let path = state.path().to_path_buf();
                     let ok = write_result.is_ok();
+                    let left_behind = (!ok).then(|| state.left_behind()).flatten();
+                    let left_behind = left_behind.map(|temporary| {
+                        format!("the upload to {path:?} failed, and its temporary file could not be removed: {temporary:?}")
+                    });
                     drop(state);
                     ctx.file_uploads.remove(&channel_id);
 
@@ -5071,6 +5075,13 @@ impl WshServer {
                     let peer_tx = ctx.peer_tx.clone();
                     let code = if ok { 0 } else { 1 };
                     tokio::spawn(async move {
+                        if let Some(message) = left_behind {
+                            let error = Envelope {
+                                msg_type: MsgType::Error,
+                                payload: Payload::Error(ErrorPayload { code: 1, message }),
+                            };
+                            let _ = peer_tx.send(error).await;
+                        }
                         let exit = Envelope {
                             msg_type: MsgType::Exit,
                             payload: Payload::Exit(ExitPayload { channel_id, code }),
