@@ -147,6 +147,24 @@ for (const transport of ['ws', 'wt']) {
       assert.deepEqual(short(open), [6, 'done\n'], open.stderr);
     });
 
+    it('ends, says nothing, and the command ends too, when nobody reads its output any more', async () => {
+      const pidFile = path.join(home, 'pid');
+      const proc = spawn(WSH_BIN, [...args, `echo $$ > ${pidFile}; exec yes`], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+      let stderr = '';
+      proc.stderr.on('data', (d) => { stderr += d; });
+      proc.stdout.once('data', () => proc.stdout.destroy());
+      const timer = setTimeout(() => proc.kill('SIGKILL'), 15_000);
+      const [code, signal] = await new Promise((resolve) => proc.once('exit', (...how) => resolve(how)));
+      clearTimeout(timer);
+      assert.equal(signal, null, 'still running');
+      assert.notEqual(code, 0);
+      assert.equal(stderr, '');
+      const pid = Number(readFileSync(pidFile, 'utf8'));
+      const running = () => { try { process.kill(pid, 0); return true; } catch { return false; } };
+      for (let i = 0; i < 100 && running(); i++) await new Promise((r) => setTimeout(r, 50));
+      assert.equal(running(), false, 'the command runs on');
+    });
+
     it('a host that goes away before the command has ended gives 255', async () => {
       const other = await host({ exec: true });
       const r = await wsh('echo started; sleep 30', undefined, { on: other.args, onSpawn: () => { void other.s.close(); } });

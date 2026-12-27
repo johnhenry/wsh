@@ -124,6 +124,14 @@ function embeddedV4(b) {
   return null;
 }
 
+/** The length of the prefix that makes an IPv6 address a translated IPv4 one: NAT64 (`64:ff9b::/96`), local-use NAT64 (`64:ff9b:1::/48`), 6to4 (`2002::/16`); else 0. */
+function translationBits(b) {
+  if (b[0] === 0x20 && b[1] === 0x02) return 16;
+  if (b[0] !== 0 || b[1] !== 0x64 || b[2] !== 0xff || b[3] !== 0x9b) return 0;
+  if (zero(b, 4, 12)) return 96;
+  return b[4] === 0 && b[5] === 1 ? 48 : 0;
+}
+
 function v6Class(b) {
   const inner = embeddedV4(b);
   if (inner) return v4Class(inner);
@@ -164,8 +172,28 @@ export function isPublicAddress(text) {
   return classifyAddress(text) === 'public';
 }
 
+const isMapped = (b) => zero(b, 0, 10) && b[10] === 0xff && b[11] === 0xff;
+
 /**
- * A CIDR block or a single address: `10.0.0.0/8`, `127.0.0.1`, `::1`, `fd00::/8`.
+ * What is wrong with a block that `parseCidr` does not read, when it can be said: an address written as IPv4-mapped with a prefix
+ * below /96 is the IPv6 block around that notation, which holds no IPv4 address, and not the IPv4 block it looks like. Null for any other text.
+ * @param {unknown} text a block, or what `parseCidr` gives
+ * @returns {string | null}
+ */
+export function cidrMistake(text) {
+  let ip = null; let bits = null;
+  if (typeof text === 'string') {
+    const m = /^([^/]+)\/(\d{1,3})$/.exec(text.trim());
+    if (m) { ip = parseIp(m[1]); bits = Number(m[2]); }
+  } else if (text?.bytes instanceof Uint8Array) { ip = text; bits = text.bits; }
+  if (ip?.v !== 6 || bits >= 96 || !isMapped(ip.bytes)) return null;
+  const v4 = [...ip.bytes.subarray(12, 16)].join('.');
+  return `an IPv4-mapped address with a prefix below /96 names no IPv4 address${bits <= 32 ? ` (write "${v4}/${bits}" or "::ffff:${v4}/${bits + 96}")` : ''}`;
+}
+
+/**
+ * A CIDR block or a single address: `10.0.0.0/8`, `127.0.0.1`, `::1`, `fd00::/8`. Null for anything else, and for an IPv4-mapped
+ * address with a prefix below /96 (see `cidrMistake`).
  * @returns {{ v: 4 | 6, bytes: Uint8Array, bits: number } | null}
  */
 export function parseCidr(text) {
@@ -180,13 +208,14 @@ export function parseCidr(text) {
     if (!/^\d{1,3}$/.test(len)) return null;
     bits = Number(len);
     if (bits > max) return null;
+    if (ip.v === 6 && bits < 96 && isMapped(ip.bytes)) return null;
   }
   return { v: ip.v, bytes: ip.bytes, bits };
 }
 
 /** An IPv4-mapped IPv6 address is compared as the IPv4 address it wraps. */
 function normalized(ip) {
-  if (ip.v === 6 && zero(ip.bytes, 0, 10) && ip.bytes[10] === 0xff && ip.bytes[11] === 0xff) return { v: 4, bytes: ip.bytes.subarray(12, 16) };
+  if (ip.v === 6 && isMapped(ip.bytes)) return { v: 4, bytes: ip.bytes.subarray(12, 16) };
   return ip;
 }
 
@@ -199,11 +228,28 @@ function ipInCidr(ip, cidr) {
   return samePrefix(a.bytes, c.bytes, bits);
 }
 
+/**
+ * Does an `allow` entry open the address? Whatever is in the block, with one exception: a NAT64 or 6to4 address that carries an IPv4
+ * address which is not public, and any local-use NAT64 one, is opened only by a block inside that translation prefix. A wider one (`::/0`, `2000::/3`) names
+ * IPv6 addresses; it says nothing of the IPv4 network behind a translator.
+ */
+function opens(ip, cidr) {
+  if (!ipInCidr(ip, cidr)) return false;
+  const a = normalized(ip);
+  return a.v === 4 || cidr.bits >= translationBits(a.bytes) || v6Class(a.bytes) === 'public';
+}
+
 /** Is `text` inside the CIDR block (see `parseCidr`)? A mapped IPv6 address is tested as the IPv4 one it wraps. */
 export function addressInCidr(text, cidr) {
   const ip = parseIp(text);
   if (!ip || !cidr) return false;
   return ipInCidr(ip, cidr);
+}
+
+/** Does an `allow` entry for this block open the address `text` (see `opens`)? */
+export function cidrOpens(text, cidr) {
+  const ip = parseIp(text);
+  return ip !== null && opens(ip, cidr);
 }
 
 /** Do two address strings name the same address (a mapped IPv6 address equals the IPv4 one it wraps)? */
@@ -281,7 +327,7 @@ const PRIVATE_NETWORK_CLASSES = new Set(['private', 'loopback', 'link-local', 'u
 /**
  * @typedef {object} AddressPolicy
  * @property {boolean} [allowPrivate=false]  let the private-network classes through (`private`, `loopback`, `link-local`, `unique-local`, `carrier-nat`); never `metadata`, `unspecified`, `multicast`, `reserved`, `documentation`, `benchmarking`, `teredo`
- * @property {Array<string | { v: 4 | 6, bytes: Uint8Array, bits: number }>} [allow=[]]  CIDR blocks or addresses that are permitted whatever their class
+ * @property {Array<string | { v: 4 | 6, bytes: Uint8Array, bits: number }>} [allow=[]]  CIDR blocks or addresses that are permitted whatever their class (a NAT64 or 6to4 address that carries a non-public IPv4 one only by a block inside `64:ff9b::/96` or `2002::/16`, a local-use NAT64 one only by a block inside `64:ff9b:1::/48`)
  * @property {Array<string | { v: 4 | 6, bytes: Uint8Array, bits: number }>} [deny=[]]  CIDR blocks or addresses that are always refused, public ones included; wins over `allow` and `allowPrivate`
  * @property {boolean} [refuseEmbeddedIPv4=false]  refuse every IPv4-mapped (`::ffff:0:0/96`), NAT64 (`64:ff9b::/96`) and 6to4 (`2002::/16`) address, whatever IPv4 address it carries; wins over `allow` and `allowPrivate`
  */
@@ -296,12 +342,13 @@ export function compileAddressPolicy(policy) {
   if (typeof policy !== 'object') throw new TypeError('the address policy must be an options object');
   if (policy.allowPrivate !== undefined && typeof policy.allowPrivate !== 'boolean') throw new TypeError('allowPrivate must be a boolean (list CIDR blocks in `allow`)');
   if (policy.refuseEmbeddedIPv4 !== undefined && typeof policy.refuseEmbeddedIPv4 !== 'boolean') throw new TypeError('refuseEmbeddedIPv4 must be a boolean');
+  const reason = (r) => { const why = cidrMistake(r); return why ? `: ${why}` : ''; };
   const list = (v, what) => {
     if (v === undefined) return [];
     if (!Array.isArray(v)) throw new TypeError(`${what} must be an array of CIDR blocks or addresses`);
     return v.map((r) => {
-      const c = typeof r === 'string' ? parseCidr(r) : (r && typeof r === 'object' && r.bytes instanceof Uint8Array && (r.v === 4 || r.v === 6) && Number.isInteger(r.bits) ? r : null);
-      if (!c) throw new TypeError(`${what}: ${JSON.stringify(r)} is not an address or CIDR block`);
+      const c = typeof r === 'string' ? parseCidr(r) : (r && typeof r === 'object' && r.bytes instanceof Uint8Array && (r.v === 4 || r.v === 6) && Number.isInteger(r.bits) && !cidrMistake(r) ? r : null);
+      if (!c) throw new TypeError(`${what}: ${JSON.stringify(r)} is not an address or CIDR block${reason(r)}`);
       return c;
     });
   };
@@ -324,7 +371,7 @@ export function checkCompiled(address, compiled) {
   }
   if (wrapped && compiled.refuseEmbeddedIPv4) return { permitted: false, class: cls, reason: 'embedded-ipv4' };
   if (cls === 'public') return { permitted: true, class: cls };
-  if (compiled.allow.some((c) => ipInCidr(ip, c))) return { permitted: true, class: cls };
+  if (compiled.allow.some((c) => opens(ip, c))) return { permitted: true, class: cls };
   if (compiled.allowPrivate && PRIVATE_NETWORK_CLASSES.has(cls)) return { permitted: true, class: cls };
   return { permitted: false, class: cls, reason: 'class' };
 }

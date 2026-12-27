@@ -71,4 +71,5 @@ Thrown before any credential is sent ([Host key](server.md#host-key-fingerprint-
 | `channel binding required but not available` | `requireChannelBinding` and the host offers no kind this client can compute: give the host a `hostKey` |
 | `enableE2E: opts.role must be 'initiator' or 'responder'` | pass `'initiator'` on the side that called `initiateE2E()` and `'responder'` on the other |
 | `peer stopped answering keepalive pings` (`onError`) | no pong within `pongTimeoutMs`; see [Keepalive](client.md#keepalive) |
+| `nothing could be sent for ...ms: the host has no room for more input, or is gone` (`onError`) | a command does not read its input and about 4 MiB wait for it, or the network is gone; see [Keepalive](client.md#keepalive) |
 | `relay is full` | the relay has `maxPeers` peers registered; see [Relay and reverse mode](relay.md#relay--reverse-mode) |

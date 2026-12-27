@@ -127,11 +127,9 @@ out explicitly below rather than left to be discovered.
   operator you accepted using what you allowed (a rule for `*` is every public host; a rule that names a private range is that range),
   a host whose policy names a destination it should not, a destination that answers with something hostile, or a relay that decides
   to stop carrying it. **What the relay holds is bounded and never has a hole in it.** Credit keeps a connection to 256 KiB in flight
-  a direction; the relay delivers each recipient's forwards in order, one at a time (the JS relay queues at most 32 MiB for one
-  recipient; the Rust relay 512 messages), and if a recipient does not keep up past that, the relay ENDS the connection that was
-  forwarding to it (a clean close; the JS relay ends the bridge, so both sides) instead of skipping a frame: a gateway frame is
-  never dropped and nothing later is delivered after a gap. (The Rust relay still drops, as before, a full queue's frame of the
-  other forwarded traffic, terminal output for one; it does not drop the gateway's.) **A sealed bridge detects a relay that alters,
+  a direction; the relay delivers each recipient's forwards in order, one at a time (it queues at most 32 MiB for
+  each connection that sends to one), and if a recipient does not keep up past that, the relay ENDS the operator's connection
+  instead of skipping a frame: no frame is dropped, and nothing later is delivered after a gap. **A sealed bridge detects a relay that alters,
   replays or reorders a frame**: the host does not act on it, says `seal-failed` (`onRefused`) and ends the bridge, and nothing more is
   served over it; the operator's pending requests fail by timeout. **Who is asking:** the host chooses at start whether it takes an
   operator's identity from proof (`requireOperatorProof`, `--require-operator-proof`) or from the relay's word
@@ -361,7 +359,9 @@ position. From the Rust release after `rust-v0.6.0` the server's defaults are:
   `192.0.0.0/24`, `192.88.99.0/24`, `240.0.0.0/4`, IPv6 outside `2000::/3`, and
   `168.63.129.16`. A rule that is an address range or a literal address permits whatever
   class that address has, as before (and as the Node host's `allow` does), so listing the
-  range, for example `"192.0.2.0/24"`, keeps a lab setup working. Unlike the Node host
+  range, for example `"192.0.2.0/24"`, keeps a lab setup working. The exception is an IPv6 address
+  that a translator or tunnel turns into an IPv4 one: a NAT64 or 6to4 address with a non-public IPv4 address needs a
+  rule inside `64:ff9b::/96` or `2002::/16`, a local-use NAT64 address one inside `64:ff9b:1::/48`, so `::/0` opens none of them. Unlike the Node host
   there is no `allowPrivate` switch: private space needs a rule that names it.
 - **Reverse listeners are off** (`enable_reverse_tunnels = false`) and, when on,
   bind to `reverse_bind_addr` (default `127.0.0.1`). The client's own `bind_addr`

@@ -10,23 +10,40 @@ use crate::gateway::GatewaySession;
 use crate::handshake;
 use crate::mcp::{McpBridge, McpProxy};
 use crate::relay::bridges::Route;
+use crate::relay::outbox::{EndSignal, Outbox, Relayed, SERVER, TOO_SLOW};
 use crate::relay::{
     wisp, Bridges, PeerMetadata, PeerRegistry, RelayBroker, WispGuestSession, WispRegistry,
 };
 use crate::rpc::session::{open_fail as rpc_open_fail, peek_rpc_open, RpcSessions};
 use crate::rpc::RpcSettings;
+use crate::session::input::{Input, InputMeter, MAX_WAITING_PER_CONNECTION};
+use crate::session::output_queue::{AttachmentOutput, AttachmentQueue};
+use crate::session::pipes::TOO_MUCH_INPUT;
 use crate::session::{AttachError, Attachment, SessionManager};
 use crate::transport::{websocket, webtransport};
+/// Why an operator's connection was ended: its host has more waiting than the relay holds.
+const FLOODED_HOST: &str = "the host does not keep up with what this connection sends it";
+/// How long an operator that is ended has to read the reason.
+const REASON_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+/// More than the two output pipes of a command can hold when it ends (at most 1 MiB each on Linux without privileges).
+const MAX_PIPE_BYTES: usize = 2 * 1024 * 1024;
 /// The most a peer may wrap in one `RelayForward` it writes itself (the JS relay's bound).
 const MAX_RELAY_FORWARD_BYTES: usize = 8 * 1024 * 1024;
 
+/// How often a WISP guest is pinged. One that is not heard for three times as long is gone, and its name is free.
+const WISP_GUEST_PING: std::time::Duration =
+    std::time::Duration::from_millis(if cfg!(test) { 200 } else { 30_000 });
+
+use futures_util::SinkExt;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
-use tokio::sync::{mpsc, RwLock};
+use tokio::sync::{mpsc, Mutex, RwLock};
+use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
+use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, info, warn};
 use wsh_client::e2e::{E2eResponder, InitiatorAuth};
 use wsh_client::seal_gate::{SealGate, SESSION_SEAL_FEATURE, SESSION_SEAL_REQUIRED_FEATURE};
@@ -53,6 +70,39 @@ async fn write_control(
         Some(out) => qmux.write_stream(stream_id, &out).await.map_err(Into::into),
         None => Ok(()),
     }
+}
+
+/// Run `write`, a write to the control stream, and keep the WebSocket going: the write can wait for flow-control credit, which arrives on
+/// this very socket. What the client sends meanwhile waits in the events channel. `Ok(false)`: the client closed the connection.
+async fn write_while_serving(
+    write: impl std::future::Future<Output = WshResult<()>>,
+    ws: &mut tokio_tungstenite::WebSocketStream<websocket::BoxedWsIo>,
+    outbound_rx: &mut mpsc::UnboundedReceiver<Vec<u8>>,
+    qmux: &QMuxConnection,
+    ended: &EndSignal,
+) -> WshResult<bool> {
+    tokio::pin!(write);
+    loop {
+        tokio::select! {
+            why = ended.wait() => return Err(why),
+            result = &mut write => return result.map(|()| true),
+            Some(bytes) = outbound_rx.recv() => {
+                ended.or(websocket::ws_send_raw(ws, &bytes)).await?;
+            }
+            received = websocket::ws_recv_raw(ws) => match received? {
+                Some(data) => qmux.receive_bytes(&data),
+                None => {
+                    debug!("WebSocket session ended (peer closed)");
+                    return Ok(false);
+                }
+            }
+        }
+    }
+}
+
+/// How much a message counts for in the queue of the connection it goes to.
+fn wire_size(envelope: &Envelope) -> usize {
+    wsh_core::cbor_encode(envelope).map_or(0, |bytes| bytes.len())
 }
 
 /// A WebTransport connection's datagrams, for the gateway's UDP flows (`gateway-datagram`).
@@ -96,6 +146,8 @@ struct ConnectionContext {
     /// This connection's gateway: its connections, listeners and credit. Dropping the context
     /// closes them all.
     gateway: GatewaySession,
+    /// This connection's input that waits for its programs.
+    input: Arc<InputMeter>,
 }
 
 /// A share link entry for session sharing.
@@ -220,7 +272,7 @@ pub struct WshServer {
     gateway_enabled: bool,
     /// Per-connection outbound senders, keyed by connection_id.
     /// Used to forward ReverseConnect messages to specific peers.
-    peer_senders: Arc<RwLock<HashMap<u64, mpsc::Sender<Envelope>>>>,
+    peer_senders: Arc<RwLock<HashMap<u64, Outbox>>>,
     /// Rate limiters for auth and attach attempts.
     rate_limits: Arc<tokio::sync::Mutex<crate::auth::ServerRateLimits>>,
     /// Broadcast sender for server shutdown notification.
@@ -261,7 +313,7 @@ pub struct WshServer {
     /// In-progress file uploads: channel_id → open file handle + path.
     /// Populated on Open{kind: File, command: "upload:<path>"}, written to
     /// as FileChunk messages arrive, removed on the final chunk or Close.
-    file_uploads: Arc<RwLock<HashMap<u32, FileUploadState>>>,
+    file_uploads: Arc<RwLock<HashMap<u32, Arc<Mutex<FileUploadState>>>>>,
     /// Typed rpc channels (`Open { kind: "rpc" }`); `None` when `[rpc] enabled = false`.
     rpc: Option<Arc<RpcSettings>>,
     /// This server's own identity (`[server] host_key`); `None` = it proves nothing.
@@ -532,10 +584,20 @@ impl WshServer {
             mut wisp_guest_rx,
             mut wisp_connect_rx,
         } = match ws_listener {
-            Some(tcp) => websocket::start_listener_on(tcp, tls_config, server.login_timeout())?,
+            Some(tcp) => websocket::start_listener_on(
+                tcp,
+                tls_config,
+                server.login_timeout(),
+                server.config.relay_wisp_tunnels,
+            )?,
             None => {
-                websocket::start_listener(any_addr(port)?, tls_config, server.login_timeout())
-                    .await?
+                websocket::start_listener(
+                    any_addr(port)?,
+                    tls_config,
+                    server.login_timeout(),
+                    server.config.relay_wisp_tunnels,
+                )
+                .await?
             }
         };
 
@@ -584,7 +646,7 @@ impl WshServer {
                                 for (&conn_id, sid) in conn_map.iter() {
                                     if sid == &session.id {
                                         if let Some(sender) = senders.get(&conn_id) {
-                                            let _ = sender.try_send(warning.clone());
+                                            let _ = sender.push(SERVER, warning.clone(), 0);
                                         }
                                     }
                                 }
@@ -950,16 +1012,15 @@ impl WshServer {
                     session_id = %result.session_id,
                     "WebTransport auth OK"
                 );
+                webtransport::logged_in(&conn.connection);
 
+                let (outbox, relayed, ended) = Outbox::new();
                 let (peer_tx, peer_rx) =
                     mpsc::channel::<Envelope>(crate::relay::bridges::PEER_QUEUE_DEPTH);
                 // Assign a unique conn_id and register in peer_senders/conn_session_map
                 // so E2E relay, CopilotSuggest, and idle warnings are session-scoped.
                 let conn_id = self.alloc_conn_id();
-                self.peer_senders
-                    .write()
-                    .await
-                    .insert(conn_id, peer_tx.clone());
+                self.peer_senders.write().await.insert(conn_id, outbox);
                 self.conn_session_map
                     .write()
                     .await
@@ -979,6 +1040,7 @@ impl WshServer {
                         &hello.features,
                         Some(Arc::new(WebTransportDatagrams(conn.connection.clone()))),
                     ),
+                    input: InputMeter::new(|_| {}),
                 };
 
                 // The client's datagrams (UDP flows on `gateway-datagram`) go to its gateway session
@@ -996,8 +1058,16 @@ impl WshServer {
                 });
 
                 // Session message loop
-                self.session_loop_quic(&mut send, &mut recv, &mut ctx, peer_rx)
-                    .await?;
+                let result = ended
+                    .or(self.session_loop_quic(
+                        &conn.connection,
+                        &mut send,
+                        &mut recv,
+                        &mut ctx,
+                        peer_rx,
+                        relayed,
+                    ))
+                    .await;
 
                 // Cleanup: unregister peer if registered
                 if let Some(cid) = ctx.conn_id {
@@ -1006,7 +1076,14 @@ impl WshServer {
                     self.clear_relay_links(cid).await;
                     self.sessions.detach_connection(cid).await;
                 }
-                self.peer_registry.unregister(&ctx.fingerprint).await;
+                self.peer_registry
+                    .unregister(&ctx.fingerprint, ctx.conn_id.unwrap_or(0))
+                    .await;
+                if let Err(e) = &result {
+                    let code = wtransport::VarInt::from_u32(1);
+                    conn.connection.close(code, e.to_string().as_bytes());
+                }
+                result?;
             }
             Err(e) => {
                 let fail = handshake::build_auth_fail(&e.to_string());
@@ -1040,13 +1117,14 @@ impl WshServer {
             }))
         };
         let channel_id = self.next_channel_id.fetch_add(1, Ordering::Relaxed);
-        let (att_tx, att_rx) = mpsc::unbounded_channel();
+        let (att_tx, att_rx) = AttachmentQueue::new();
         let attachment = Attachment {
             conn_id: ctx.conn_id,
             channel_id,
             mode: mode.to_string(),
             username: ctx.username.clone(),
             tx: att_tx,
+            input: Some(ctx.input.channel(channel_id)),
             input_count: None,
         };
         match self
@@ -1081,6 +1159,7 @@ impl WshServer {
             }
             Err(AttachError::NotFound) => error(3, format!("session not found: {session_id}")),
             Err(AttachError::Gap(message)) => error(4, message),
+            Err(AttachError::Full(message)) => error(3, message),
         }
     }
 
@@ -1187,7 +1266,12 @@ impl WshServer {
                 return;
             };
 
+            // Bytes read from the pipes, and how many readers are waiting for a client to take them.
+            let read = Arc::new(AtomicUsize::new(0));
+            let delivering = Arc::new(AtomicUsize::new(0));
+
             let out_task = {
+                let (read, delivering) = (read.clone(), delivering.clone());
                 let sessions = sessions.clone();
                 let sid = session_id.clone();
                 let mut stdout = parts.stdout;
@@ -1197,7 +1281,11 @@ impl WshServer {
                         match stdout.read(&mut buf).await {
                             Ok(0) | Err(_) => break,
                             Ok(n) => {
-                                if !sessions.push_output(&sid, &buf[..n]).await {
+                                read.fetch_add(n, Ordering::Relaxed);
+                                delivering.fetch_add(1, Ordering::Relaxed);
+                                let goes_on = sessions.push_output(&sid, &buf[..n]).await;
+                                delivering.fetch_sub(1, Ordering::Relaxed);
+                                if !goes_on {
                                     break;
                                 }
                             }
@@ -1206,6 +1294,7 @@ impl WshServer {
                 })
             };
             let err_task = {
+                let (read, delivering) = (read.clone(), delivering.clone());
                 let sessions = sessions.clone();
                 let sid = session_id.clone();
                 let mut stderr = parts.stderr;
@@ -1215,7 +1304,11 @@ impl WshServer {
                         match stderr.read(&mut buf).await {
                             Ok(0) | Err(_) => break,
                             Ok(n) => {
-                                if !sessions.push_stderr(&sid, &buf[..n]).await {
+                                read.fetch_add(n, Ordering::Relaxed);
+                                delivering.fetch_add(1, Ordering::Relaxed);
+                                let goes_on = sessions.push_stderr(&sid, &buf[..n]).await;
+                                delivering.fetch_sub(1, Ordering::Relaxed);
+                                if !goes_on {
                                     break;
                                 }
                             }
@@ -1247,13 +1340,21 @@ impl WshServer {
                 .unwrap_or(-1);
 
             // Everything the command wrote is already in the pipes; give the
-            // readers a moment to deliver it.
+            // readers a moment to deliver it. The time a client takes to make
+            // room for it does not count.
             let drain = std::time::Duration::from_millis(1500);
-            let _ = tokio::time::timeout(drain, async {
+            let drained = async {
                 let _ = out_task.await;
                 let _ = err_task.await;
-            })
-            .await;
+            };
+            tokio::pin!(drained);
+            let before = read.load(Ordering::Relaxed);
+            while tokio::time::timeout(drain, &mut drained).await.is_err() {
+                let more = read.load(Ordering::Relaxed) - before;
+                if delivering.load(Ordering::Relaxed) == 0 || more > MAX_PIPE_BYTES {
+                    break;
+                }
+            }
 
             info!(session_id = %session_id, code, "pipes session ended");
             sessions.finish(&session_id, code).await;
@@ -1263,17 +1364,8 @@ impl WshServer {
     /// Forward one attachment's ordered queue to its connection's sender.
     /// Ends (closing the queue, so the attachment is pruned on the next
     /// push) when the connection goes away.
-    fn spawn_attachment_forwarder(
-        mut rx: mpsc::UnboundedReceiver<Envelope>,
-        peer_tx: mpsc::Sender<Envelope>,
-    ) {
-        tokio::spawn(async move {
-            while let Some(envelope) = rx.recv().await {
-                if peer_tx.send(envelope).await.is_err() {
-                    break;
-                }
-            }
-        });
+    fn spawn_attachment_forwarder(rx: AttachmentOutput, peer_tx: mpsc::Sender<Envelope>) {
+        tokio::spawn(rx.forward(peer_tx));
     }
 
     /// Stream a file to the client as a sequence of FileChunk control
@@ -1628,6 +1720,8 @@ impl WshServer {
         let qmux = Arc::new(QMuxConnection::new(
             QMuxConnectionConfig {
                 is_client: false,
+                // The input of sessions comes on the control stream, and the client gets room for as much of it as the programs took.
+                grant_consumed_on: Some((CONTROL_STREAM_ID, MAX_WAITING_PER_CONNECTION as u64)),
                 ..Default::default()
             },
             move |bytes: &[u8]| {
@@ -1635,6 +1729,14 @@ impl WshServer {
             },
             event_tx,
         ));
+        let input = {
+            let qmux = Arc::downgrade(&qmux);
+            InputMeter::new(move |bytes| {
+                if let Some(qmux) = qmux.upgrade() {
+                    qmux.consumed(CONTROL_STREAM_ID, bytes);
+                }
+            })
+        };
         qmux.send_handshake()?;
 
         // Frames a single WS binary message can map to 0..N QMux records
@@ -1651,6 +1753,9 @@ impl WshServer {
             },
             Authenticated,
         }
+        /// What a peer may send before it has logged in, all told (as `MAX_LOGIN_BYTES` in `src/server/connection.mjs`).
+        const MAX_LOGIN_BYTES: usize = 256 * 1024;
+        let mut login_bytes = 0usize;
         let mut state = ConnState::AwaitingHello;
         let mut ctx: Option<ConnectionContext> = None;
         // The sealed session (#155): off until a key login with `seal_session` on; then every message but the keepalive
@@ -1667,6 +1772,8 @@ impl WshServer {
         // be a plain, unconditional `select!` arm: nothing holds a clone of
         // `peer_tx` until auth succeeds and it's registered in
         // `peer_senders`, so this simply never fires before then.
+        let (outbox, mut relayed, ended) = Outbox::new();
+        let mut outbox = Some(outbox);
         let (peer_tx, mut peer_rx) =
             mpsc::channel::<Envelope>(crate::relay::bridges::PEER_QUEUE_DEPTH);
         let mut shutdown_rx = self.shutdown_tx.subscribe();
@@ -1693,6 +1800,9 @@ impl WshServer {
                     }
                     break 'session Ok(());
                 }
+
+                // More waits for this connection than the relay holds.
+                e = ended.wait() => break 'session Err(e),
 
                 // A login that was not completed in time (wsh #248): say so, once, and close.
                 _ = async {
@@ -1740,48 +1850,17 @@ impl WshServer {
                 }
 
                 // Peer push messages (e.g. forwarded ReverseConnect)
-                Some(envelope) = peer_rx.recv() => {
+                Some(envelope) = next_for_client(&mut peer_rx, &mut relayed) => {
                     // A `Shutdown` pushed by the relay says the bridge this connection was an end of is over (wsh #297): after it is
                     // written the connection ends. (The server's own shutdown does not come this way.)
                     let ends_after = matches!(envelope.msg_type, MsgType::Shutdown);
                     match frame_encode(&envelope) {
                         Ok(frame) => {
-                            // A write can wait for flow-control credit, and the
-                            // client's credit arrives on this very socket. While
-                            // it waits, keep serving the socket (flush outbound
-                            // records, feed inbound bytes into QMux); otherwise
-                            // output larger than the window, e.g. a command that
-                            // echoes a big stdin, deadlocks both ends. Inbound
-                            // control messages queue in `event_rx` meanwhile.
                             let write = write_control(&qmux, &seal, CONTROL_STREAM_ID, frame);
-                            tokio::pin!(write);
-                            loop {
-                                tokio::select! {
-                                    res = &mut write => {
-                                        if let Err(e) = res {
-                                            break 'session Err(e.into());
-                                        }
-                                        break;
-                                    }
-                                    Some(bytes) = outbound_rx.recv() => {
-                                        if let Err(e) = websocket::ws_send_raw(&mut conn.ws_stream, &bytes).await {
-                                            break 'session Err(e);
-                                        }
-                                    }
-                                    ws_result = websocket::ws_recv_raw(&mut conn.ws_stream) => {
-                                        match ws_result {
-                                            Ok(Some(data)) => qmux.receive_bytes(&data),
-                                            Ok(None) => {
-                                                debug!("WebSocket session ended (peer closed)");
-                                                break 'session Ok(());
-                                            }
-                                            Err(e) => {
-                                                debug!(error = %e, "WebSocket session ended");
-                                                break 'session Err(e);
-                                            }
-                                        }
-                                    }
-                                }
+                            match write_while_serving(write, &mut conn.ws_stream, &mut outbound_rx, &qmux, &ended).await {
+                                Ok(true) => {}
+                                Ok(false) => break 'session Ok(()),
+                                Err(e) => break 'session Err(e),
                             }
                             if ends_after {
                                 break 'session Ok(());
@@ -1795,7 +1874,7 @@ impl WshServer {
                 // frames the connection wants to send) -- pump them to the
                 // real WebSocket.
                 Some(bytes) = outbound_rx.recv() => {
-                    if let Err(e) = websocket::ws_send_raw(&mut conn.ws_stream, &bytes).await {
+                    if let Err(e) = ended.or(websocket::ws_send_raw(&mut conn.ws_stream, &bytes)).await {
                         break 'session Err(e);
                     }
                 }
@@ -1806,6 +1885,12 @@ impl WshServer {
                 ws_result = websocket::ws_recv_raw(&mut conn.ws_stream) => {
                     match ws_result {
                         Ok(Some(data)) => {
+                            if !matches!(state, ConnState::Authenticated) {
+                                login_bytes += data.len();
+                                if login_bytes > MAX_LOGIN_BYTES {
+                                    break 'session Err(WshError::AuthFailed("too much was sent before the login".into()));
+                                }
+                            }
                             qmux.receive_bytes(&data);
                         }
                         Ok(None) => {
@@ -1848,7 +1933,11 @@ impl WshServer {
                                 continue;
                             }
 
-                            for raw in control_decoder.feed_raw(&data) {
+                            let frames = control_decoder.feed_raw(&data);
+                            if let Some(len) = control_decoder.refused() {
+                                break 'session Err(wsh_core::codec::too_large(len));
+                            }
+                            for raw in frames {
                                 // The sealed-session gate (#155): once the session is sealed, or must be, what
                                 // arrives is the keepalive, the key exchange for this connection or a frame of the
                                 // session; a plain message is not heard (a relay in the middle can write any), and a
@@ -1891,8 +1980,11 @@ impl WshServer {
                                             Ok(f) => f,
                                             Err(e) => break 'session Err(e),
                                         };
-                                        if let Err(e) = write_control(&qmux, &seal, CONTROL_STREAM_ID, frame).await {
-                                            break 'session Err(e);
+                                        let write = write_control(&qmux, &seal, CONTROL_STREAM_ID, frame);
+                                        match write_while_serving(write, &mut conn.ws_stream, &mut outbound_rx, &qmux, &ended).await {
+                                            Ok(true) => {}
+                                            Ok(false) => break 'session Ok(()),
+                                            Err(e) => break 'session Err(e),
                                         }
                                     }
                                     match gated.deliver {
@@ -1911,8 +2003,11 @@ impl WshServer {
                                             Ok(f) => f,
                                             Err(e) => break 'session Err(e),
                                         };
-                                        if let Err(e) = write_control(&qmux, &seal, CONTROL_STREAM_ID, frame).await {
-                                            break 'session Err(e);
+                                        let write = write_control(&qmux, &seal, CONTROL_STREAM_ID, frame);
+                                        match write_while_serving(write, &mut conn.ws_stream, &mut outbound_rx, &qmux, &ended).await {
+                                            Ok(true) => {}
+                                            Ok(false) => break 'session Ok(()),
+                                            Err(e) => break 'session Err(e),
                                         }
                                         continue;
                                     }
@@ -1942,8 +2037,11 @@ impl WshServer {
                                                 Ok(f) => f,
                                                 Err(e) => break 'session Err(e),
                                             };
-                                            if let Err(e) = write_control(&qmux, &seal, CONTROL_STREAM_ID, frame).await {
-                                                break 'session Err(e);
+                                            let write = write_control(&qmux, &seal, CONTROL_STREAM_ID, frame);
+                                            match write_while_serving(write, &mut conn.ws_stream, &mut outbound_rx, &qmux, &ended).await {
+                                                Ok(true) => {}
+                                                Ok(false) => break 'session Ok(()),
+                                                Err(e) => break 'session Err(e),
                                             }
                                             continue;
                                         }
@@ -2120,10 +2218,10 @@ impl WshServer {
                                                 // CopilotSuggest, and idle warnings are
                                                 // session-scoped.
                                                 let conn_id = self.alloc_conn_id();
-                                                self.peer_senders
-                                                    .write()
-                                                    .await
-                                                    .insert(conn_id, peer_tx.clone());
+                                                // Once: there is one login for a connection.
+                                                if let Some(outbox) = outbox.take() {
+                                                    self.peer_senders.write().await.insert(conn_id, outbox);
+                                                }
                                                 self.conn_session_map
                                                     .write()
                                                     .await
@@ -2142,6 +2240,7 @@ impl WshServer {
                                                         self.gateway_enabled,
                                                         &hello.features,
                                                     ),
+                                                    input: input.clone(),
                                                 });
                                                 rpc_sessions.set_user(&result.username);
                                                 // A sealed session (#155): from here the key exchange for this connection's
@@ -2201,8 +2300,11 @@ impl WshServer {
                                                     Ok(f) => f,
                                                     Err(e) => break 'session Err(e),
                                                 };
-                                                if let Err(e) = write_control(&qmux, &seal, CONTROL_STREAM_ID, frame).await {
-                                                    break 'session Err(e);
+                                                let write = write_control(&qmux, &seal, CONTROL_STREAM_ID, frame);
+                                                match write_while_serving(write, &mut conn.ws_stream, &mut outbound_rx, &qmux, &ended).await {
+                                                    Ok(true) => {}
+                                                    Ok(false) => break 'session Ok(()),
+                                                    Err(e) => break 'session Err(e),
                                                 }
                                             }
                                             Ok(None) => {}
@@ -2211,6 +2313,8 @@ impl WshServer {
                                     }
                                 }
                             }
+                            // After its messages: the input among them is counted as waiting by now.
+                            input.received(data.len());
                         }
 
                         QMuxEvent::StreamEnd { stream_id } => {
@@ -2279,7 +2383,25 @@ impl WshServer {
                 self.clear_relay_links(cid).await;
                 self.sessions.detach_connection(cid).await;
             }
-            self.peer_registry.unregister(&ctx.fingerprint).await;
+            self.peer_registry
+                .unregister(&ctx.fingerprint, ctx.conn_id.unwrap_or(0))
+                .await;
+        }
+
+        // The reason goes after all that was written, and this client is one that reads slowly: it gets some time.
+        if let Err(WshError::Other(why)) = &loop_result {
+            if why == TOO_SLOW || why == FLOODED_HOST || why == TOO_MUCH_INPUT {
+                let close = CloseFrame {
+                    code: CloseCode::Policy,
+                    reason: why.clone().into(),
+                };
+                // What it still sends is read and left: closing a socket with unread data can take the reason back.
+                let _ = tokio::time::timeout(REASON_GRACE, async {
+                    let _ = conn.ws_stream.close(Some(close)).await;
+                    while let Ok(Some(_)) = websocket::ws_recv_raw(&mut conn.ws_stream).await {}
+                })
+                .await;
+            }
         }
 
         loop_result
@@ -2335,26 +2457,51 @@ impl WshServer {
             return;
         }
 
-        info!(remote = %remote_addr, %fingerprint, "WISP guest tunnel connected");
-
         let (to_guest_tx, mut to_guest_rx) = mpsc::channel::<Vec<u8>>(64);
         let session = WispGuestSession::new(fingerprint.clone(), to_guest_tx);
-        self.wisp_registry.register(session.clone()).await;
+        if !self.wisp_registry.register(session.clone()).await {
+            warn!(remote = %remote_addr, %fingerprint, "refused a WISP guest tunnel: the name is in use");
+            let _ = ws_stream
+                .close(Some(CloseFrame {
+                    code: CloseCode::Policy,
+                    reason: "this name is in use".into(),
+                }))
+                .await;
+            return;
+        }
+        info!(remote = %remote_addr, %fingerprint, "WISP guest tunnel connected");
+
+        // A guest that is gone without a word would keep its name for good.
+        let mut heard = tokio::time::Instant::now();
+        let mut ping = tokio::time::interval(WISP_GUEST_PING);
+        ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
             tokio::select! {
+                _ = ping.tick() => {
+                    if heard.elapsed() > WISP_GUEST_PING * 3 {
+                        warn!(%fingerprint, "WISP guest tunnel: no answer to pings");
+                        break;
+                    }
+                    let write = ws_stream.send(Message::Ping(Vec::new().into()));
+                    if !matches!(tokio::time::timeout(WISP_GUEST_PING, write).await, Ok(Ok(()))) {
+                        warn!(%fingerprint, "WISP guest tunnel: the guest takes nothing in");
+                        break;
+                    }
+                }
                 outbound = to_guest_rx.recv() => {
                     match outbound {
                         Some(bytes) => {
-                            if let Err(e) = websocket::ws_send_raw(&mut ws_stream, &bytes).await {
-                                warn!(%fingerprint, error = %e, "failed to send WISP frame to guest");
+                            let write = websocket::ws_send_raw(&mut ws_stream, &bytes);
+                            if !matches!(tokio::time::timeout(WISP_GUEST_PING * 3, write).await, Ok(Ok(()))) {
+                                warn!(%fingerprint, "failed to send a WISP frame to the guest");
                                 break;
                             }
                         }
                         None => break,
                     }
                 }
-                incoming = websocket::ws_recv_raw(&mut ws_stream) => {
+                incoming = websocket::ws_recv_heard(&mut ws_stream, &mut heard) => {
                     match incoming {
                         Ok(Some(bytes)) => {
                             if let Some(frame) = wisp::decode_frame(&bytes) {
@@ -2457,15 +2604,18 @@ impl WshServer {
     /// Post-auth message loop over WebTransport.
     async fn session_loop_quic(
         &self,
+        connection: &wtransport::Connection,
         send: &mut wtransport::SendStream,
         recv: &mut wtransport::RecvStream,
         ctx: &mut ConnectionContext,
         mut peer_rx: mpsc::Receiver<Envelope>,
+        mut relayed: Relayed,
     ) -> WshResult<()> {
         let mut shutdown_rx = self.shutdown_tx.subscribe();
         // The partly read frame lives here, outside the `select!`: a frame that spans several QUIC reads is not lost
         // when another arm wins while it is half read.
         let mut frames = WtFrameReader::default();
+        let input = ctx.input.clone();
 
         loop {
             tokio::select! {
@@ -2485,7 +2635,7 @@ impl WshServer {
                 }
 
                 // Peer push messages (e.g. forwarded ReverseConnect)
-                Some(envelope) = peer_rx.recv() => {
+                Some(envelope) = next_for_client(&mut peer_rx, &mut relayed) => {
                     let frame = frame_encode(&envelope)?;
                     send.write_all(&frame)
                         .await
@@ -2496,7 +2646,14 @@ impl WshServer {
                     }
                 }
 
-                frame_result = frames.next(recv) => {
+                // While too much input waits nothing is read, and QUIC's own flow control holds the client up.
+                frame_result = async {
+                    tokio::select! {
+                        () = input.room() => frames.next(recv).await,
+                        // Nobody reads meanwhile, so that the end of the connection has to be looked for.
+                        gone = connection.closed() => Err(WshError::Transport(format!("WebTransport connection: {gone}"))),
+                    }
+                } => {
                     match frame_result {
                         Ok(data) => {
                             let envelope = decode_envelope(&data)?;
@@ -2628,34 +2785,35 @@ impl WshServer {
         let mut departed = self.bridges.write().await.depart(conn_id);
         if let Some((peer, operator_fingerprint)) = departed.reverse_close.take() {
             if let Some(tx) = self.peer_senders.read().await.get(&peer) {
-                let _ = tx.try_send(Envelope {
-                    msg_type: MsgType::ReverseClose,
-                    payload: Payload::ReverseClose(ReverseClosePayload {
-                        target_fingerprint: operator_fingerprint,
-                        reason: Some("operator left".to_string()),
-                    }),
-                });
+                let _ = tx.push(
+                    SERVER,
+                    Envelope {
+                        msg_type: MsgType::ReverseClose,
+                        payload: Payload::ReverseClose(ReverseClosePayload {
+                            target_fingerprint: operator_fingerprint,
+                            reason: Some("operator left".to_string()),
+                        }),
+                    },
+                    0,
+                );
             }
         }
         // Operators bridged to a peer that carried a gateway are told the bridge is over (wsh #297): a `Shutdown` with the reason, after
         // which their connection ends (the loop closes after writing it). Without it their gateway connections would wait on their own
-        // half-close bounds for a host that is gone. The send waits for room in the operator's queue (bounded) rather than skipping.
+        // half-close bounds for a host that is gone. It comes after all that is queued for the operator.
         for operator in departed.end_operators {
-            let tx = self.peer_senders.read().await.get(&operator).cloned();
-            if let Some(tx) = tx {
-                tokio::spawn(async move {
-                    let _ = tokio::time::timeout(
-                        std::time::Duration::from_secs(5),
-                        tx.send(Envelope {
-                            msg_type: MsgType::Shutdown,
-                            payload: Payload::Shutdown(ShutdownPayload {
-                                reason: BRIDGE_OVER_REASON.into(),
-                                retry_after: None,
-                            }),
+            if let Some(tx) = self.peer_senders.read().await.get(&operator) {
+                let _ = tx.push(
+                    SERVER,
+                    Envelope {
+                        msg_type: MsgType::Shutdown,
+                        payload: Payload::Shutdown(ShutdownPayload {
+                            reason: BRIDGE_OVER_REASON.into(),
+                            retry_after: None,
                         }),
-                    )
-                    .await;
-                });
+                    },
+                    0,
+                );
             }
         }
     }
@@ -2832,9 +2990,10 @@ impl WshServer {
                             }
                             _ => false,
                         };
+                    let size = wire_size(&envelope);
                     let senders = self.peer_senders.read().await;
                     if let Some(sender) = senders.get(&partner_id) {
-                        let _ = sender.try_send(envelope);
+                        let _ = sender.push(conn_id, envelope, size);
                     } else {
                         drop(senders);
                         // The requester is gone: its pending request and anything of it go.
@@ -2901,7 +3060,6 @@ impl WshServer {
                     Route::To(partner_id) => {
                         // What is delivered: this message wrapped (a plain forwardable one) or the
                         // inner of the forward the connection wrote, once it has been checked.
-                        let mut inner_type = envelope.msg_type;
                         let inner = match &envelope.payload {
                             Payload::RelayForward(p) => {
                                 if p.inner.len() > MAX_RELAY_FORWARD_BYTES {
@@ -2917,7 +3075,6 @@ impl WshServer {
                                                 decoded.msg_type,
                                             ) =>
                                     {
-                                        inner_type = decoded.msg_type;
                                         Ok(p.inner.clone())
                                     }
                                     Ok(decoded) => {
@@ -2945,6 +3102,7 @@ impl WshServer {
                             // client-supplied value.
                             match inner {
                                 Ok(inner) => {
+                                    let size = inner.len();
                                     let wrapped = Envelope {
                                         msg_type: MsgType::RelayForward,
                                         payload: Payload::RelayForward(RelayForwardPayload {
@@ -2953,16 +3111,20 @@ impl WshServer {
                                             to_fingerprint: None,
                                         }),
                                     };
-                                    // A gateway connection's frame is never skipped: if the queue of the connection it goes to is
-                                    // full, THIS connection ends (a clean error), instead of a hole in a byte stream.
-                                    if let Err(why) = crate::relay::bridges::queue_forward(
-                                        sender, wrapped, inner_type,
-                                    ) {
-                                        warn!(
-                                            conn_id,
-                                            partner_id, "relay: {why}; ending this connection"
-                                        );
-                                        return Err(WshError::Other(why));
+                                    // Nothing is skipped: a connection that is too far behind is ended. Between an operator and a
+                                    // host that is always the operator, so that none of them can end a host that serves others.
+                                    if sender.push(conn_id, wrapped, size).is_err() {
+                                        if self.bridges.read().await.is_operator(partner_id) {
+                                            warn!(
+                                                conn_id,
+                                                partner_id,
+                                                "relay: ending an operator that does not keep up"
+                                            );
+                                            sender.end();
+                                        } else {
+                                            warn!(conn_id, partner_id, "relay: ending an operator that sends faster than its host takes in");
+                                            return Err(WshError::Other(FLOODED_HOST.into()));
+                                        }
                                     }
                                 }
                                 Err(err) => {
@@ -3175,7 +3337,8 @@ impl WshServer {
                                 }),
                             };
                             if let Some(tx) = self.peer_senders.read().await.get(&partner) {
-                                let _ = tx.try_send(fwd);
+                                let size = wire_size(&fwd);
+                                let _ = tx.push(conn_id, fwd, size);
                             }
                         }
                     }
@@ -3202,7 +3365,8 @@ impl WshServer {
                                 }),
                             };
                             if let Some(tx) = self.peer_senders.read().await.get(&partner) {
-                                let _ = tx.try_send(fwd);
+                                let size = wire_size(&fwd);
+                                let _ = tx.push(conn_id, fwd, size);
                             }
                         }
                     }
@@ -3254,7 +3418,11 @@ impl WshServer {
                                     features: Self::bounded_features(p.features.as_deref(), 8, 64),
                                 }),
                             };
-                            if target_tx.try_send(fwd).is_err() {
+                            let size = wire_size(&fwd);
+                            if target_tx
+                                .push(ctx.conn_id.unwrap_or(SERVER), fwd, size)
+                                .is_err()
+                            {
                                 warn!(target = %&p.target_fingerprint, "failed to forward ReverseConnect");
                                 self.bridges
                                     .write()
@@ -3667,7 +3835,7 @@ impl WshServer {
                                 // (the opener sees the output from byte 0). The
                                 // pump belongs to the session, not this
                                 // connection (see `spawn_pty_output_pump`).
-                                let (att_tx, att_rx) = mpsc::unbounded_channel();
+                                let (att_tx, att_rx) = AttachmentQueue::new();
                                 let _ = att_tx.send(Envelope {
                                     msg_type: MsgType::OpenOk,
                                     payload: Payload::OpenOk(OpenOkPayload {
@@ -3694,6 +3862,7 @@ impl WshServer {
                                             mode: "control".into(),
                                             username: ctx.username.clone(),
                                             tx: att_tx,
+                                            input: Some(ctx.input.channel(channel_id)),
                                             input_count: None,
                                         },
                                         p.writer_id.as_deref(),
@@ -3743,10 +3912,10 @@ impl WshServer {
                                 Ok(file) => {
                                     self.file_uploads.write().await.insert(
                                         channel_id,
-                                        FileUploadState {
+                                        Arc::new(Mutex::new(FileUploadState {
                                             file,
                                             path: PathBuf::from(&path),
-                                        },
+                                        })),
                                     );
                                     info!(channel_id, path = %path, "file upload channel opened");
                                     Ok(Some(Envelope {
@@ -3885,18 +4054,26 @@ impl WshServer {
                     // Only a control attachment of THIS connection writes to the
                     // session (a read-only viewer, or a channel id that belongs to
                     // another connection, does not).
+                    let input = Input {
+                        data: p.data.clone(),
+                        held: Some(ctx.input.hold(p.channel_id, p.data.len())),
+                    };
                     match self
                         .sessions
-                        .write_input(&sid, ctx.conn_id, p.channel_id, &p.data)
+                        .write_input(&sid, ctx.conn_id, p.channel_id, input)
                         .await
                     {
                         Ok(true) => self.sessions.touch(&sid).await,
                         Ok(false) => {
                             warn!(channel_id = p.channel_id, session_id = %sid, "SessionData refused: not a control attachment of this connection")
                         }
+                        Err(WshError::Other(why)) if why == TOO_MUCH_INPUT => {
+                            warn!(channel_id = p.channel_id, session_id = %sid, "ending a connection: {why}");
+                            return Err(WshError::Other(why));
+                        }
                         Err(e) => {
                             self.sessions.touch(&sid).await;
-                            warn!(channel_id = p.channel_id, session_id = %sid, error = %e, "PTY write failed");
+                            warn!(channel_id = p.channel_id, session_id = %sid, error = %e, "input not taken");
                         }
                     }
                 } else {
@@ -4306,31 +4483,35 @@ impl WshServer {
                     }));
                 }
                 debug!(session_id = %p.session_id, "PTY restart request");
-                // Restart the shell within the session, preserving session metadata
-                let result = self
-                    .sessions
-                    .with_session_mut(&p.session_id, |session| {
-                        // Kill the old PTY process
-                        let Some(old) = session.io.as_pty() else {
-                            return Err(wsh_core::WshError::Other(
-                                "cannot restart a pipes (non-PTY) exec session".into(),
-                            ));
-                        };
-                        let _ = old.kill();
-                        // Get current size
-                        let (cols, rows) = old.size();
-                        // Spawn new PTY with same size
-                        let new_pty = crate::session::pty::PtyHandle::spawn(
-                            p.command.as_deref(),
-                            cols,
-                            rows,
-                            None,
-                        )?;
-                        session.io = crate::session::pipes::SessionIo::Pty(new_pty);
-                        session.last_activity = std::time::Instant::now();
-                        Ok(())
-                    })
-                    .await;
+                // Restart the shell within the session, preserving session metadata. The new one is started outside the lock.
+                let restart = async {
+                    let size = self
+                        .sessions
+                        .with_session(&p.session_id, |session| {
+                            let Some(old) = session.io.as_pty() else {
+                                return Err(wsh_core::WshError::Other(
+                                    "cannot restart a pipes (non-PTY) exec session".into(),
+                                ));
+                            };
+                            let _ = old.kill();
+                            Ok(old.size())
+                        })
+                        .await?;
+                    let new_pty = crate::session::pty::PtyHandle::spawn(
+                        p.command.as_deref(),
+                        size.0,
+                        size.1,
+                        None,
+                    )?;
+                    self.sessions
+                        .with_session_mut(&p.session_id, |session| {
+                            session.io = crate::session::pipes::SessionIo::Pty(new_pty);
+                            session.last_activity = std::time::Instant::now();
+                            Ok(())
+                        })
+                        .await
+                };
+                let result: WshResult<()> = restart.await;
 
                 match result {
                     Ok(()) => {
@@ -4735,11 +4916,18 @@ impl WshServer {
                         confidence: p.confidence,
                     }),
                 };
+                let size = wire_size(&suggestion);
                 let sender_conn_id = ctx.conn_id;
                 for (&conn_id, session_id) in conn_map.iter() {
                     if session_id == &p.session_id && Some(conn_id) != sender_conn_id {
                         if let Some(sender) = senders.get(&conn_id) {
-                            let _ = sender.try_send(suggestion.clone());
+                            let from = sender_conn_id.unwrap_or(SERVER);
+                            if sender.push(from, suggestion.clone(), size).is_err() {
+                                warn!(
+                                    conn_id,
+                                    "a message for a client that has not kept up was left out"
+                                );
+                            }
                         }
                     }
                 }
@@ -4793,11 +4981,18 @@ impl WshServer {
                 };
                 let conn_map = self.conn_session_map.read().await;
                 let senders = self.peer_senders.read().await;
+                let size = wire_size(&fwd);
                 let sender_conn_id = ctx.conn_id;
                 for (&conn_id, session_id) in conn_map.iter() {
                     if session_id == &p.session_id && Some(conn_id) != sender_conn_id {
                         if let Some(sender) = senders.get(&conn_id) {
-                            let _ = sender.try_send(fwd.clone());
+                            let from = sender_conn_id.unwrap_or(SERVER);
+                            if sender.push(from, fwd.clone(), size).is_err() {
+                                warn!(
+                                    conn_id,
+                                    "a message for a client that has not kept up was left out"
+                                );
+                            }
                         }
                     }
                 }
@@ -4831,11 +5026,18 @@ impl WshServer {
                 };
                 let conn_map = self.conn_session_map.read().await;
                 let senders = self.peer_senders.read().await;
+                let size = wire_size(&fwd);
                 let sender_conn_id = ctx.conn_id;
                 for (&conn_id, session_id) in conn_map.iter() {
                     if session_id == &p.session_id && Some(conn_id) != sender_conn_id {
                         if let Some(sender) = senders.get(&conn_id) {
-                            let _ = sender.try_send(fwd.clone());
+                            let from = sender_conn_id.unwrap_or(SERVER);
+                            if sender.push(from, fwd.clone(), size).is_err() {
+                                warn!(
+                                    conn_id,
+                                    "a message for a client that has not kept up was left out"
+                                );
+                            }
                         }
                     }
                 }
@@ -5146,14 +5348,16 @@ impl WshServer {
                     "file chunk"
                 );
 
-                let mut uploads = self.file_uploads.write().await;
-                let Some(state) = uploads.get_mut(&p.channel_id) else {
+                // The file has a lock of its own: a write can take long, and other uploads do not wait for it.
+                let upload = self.file_uploads.read().await.get(&p.channel_id).cloned();
+                let Some(upload) = upload else {
                     // Not an error worth surfacing: a chunk for an upload
                     // that already finished/failed (or was never opened by
                     // this connection) is simply stale/misdirected.
                     return Ok(None);
                 };
 
+                let mut state = upload.lock().await;
                 let write_result = async {
                     state.file.seek(std::io::SeekFrom::Start(p.offset)).await?;
                     state.file.write_all(&p.data).await?;
@@ -5168,8 +5372,8 @@ impl WshServer {
                     let channel_id = p.channel_id;
                     let path = state.path.clone();
                     let ok = write_result.is_ok();
-                    uploads.remove(&channel_id);
-                    drop(uploads);
+                    drop(state);
+                    self.file_uploads.write().await.remove(&channel_id);
 
                     if let Err(e) = write_result {
                         warn!(channel_id, path = ?path, error = %e, "file upload: write failed");
@@ -5177,23 +5381,22 @@ impl WshServer {
                         info!(channel_id, path = ?path, "file upload complete");
                     }
 
-                    let _ = ctx
-                        .peer_tx
-                        .send(Envelope {
+                    // From a task: the loop that empties this queue is the one that is here.
+                    let peer_tx = ctx.peer_tx.clone();
+                    let code = if ok { 0 } else { 1 };
+                    tokio::spawn(async move {
+                        let exit = Envelope {
                             msg_type: MsgType::Exit,
-                            payload: Payload::Exit(ExitPayload {
-                                channel_id,
-                                code: if ok { 0 } else { 1 },
-                            }),
-                        })
-                        .await;
-                    let _ = ctx
-                        .peer_tx
-                        .send(Envelope {
+                            payload: Payload::Exit(ExitPayload { channel_id, code }),
+                        };
+                        let close = Envelope {
                             msg_type: MsgType::Close,
                             payload: Payload::Close(ClosePayload { channel_id }),
-                        })
-                        .await;
+                        };
+                        if peer_tx.send(exit).await.is_ok() {
+                            let _ = peer_tx.send(close).await;
+                        }
+                    });
                 }
 
                 Ok(None)
@@ -5388,6 +5591,18 @@ const LOGIN_TIMEOUT_REASON: &str = "the login was not completed in time (login-t
 /// never run; after this the host closes whether or not the message went. The same 50 ms the JS hosts allow (`FINAL_MESSAGE_DRAIN_MS`).
 const FINAL_MESSAGE_GRACE: std::time::Duration = std::time::Duration::from_millis(50);
 
+/// The next message for a connection: from its own sessions, or from other connections.
+async fn next_for_client(
+    own: &mut mpsc::Receiver<Envelope>,
+    relayed: &mut Relayed,
+) -> Option<Envelope> {
+    tokio::select! {
+        Some(envelope) = own.recv() => Some(envelope),
+        Some(envelope) = relayed.recv() => Some(envelope),
+        else => None,
+    }
+}
+
 /// Run `write` (the last message to a peer that is about to be dropped) for at most [`FINAL_MESSAGE_GRACE`]; whether it finished is not the
 /// caller's concern, the connection ends either way.
 async fn best_effort_final<F: std::future::Future>(write: F) {
@@ -5530,6 +5745,9 @@ impl WtFrameReader {
         }
     }
 }
+
+#[cfg(test)]
+mod slow_viewer_tests;
 
 #[cfg(test)]
 mod wt_frame_reader_tests {
@@ -5706,6 +5924,7 @@ mod wisp_reverse_connect_e2e_tests {
             enable_relay: true,
             relay_max_operators_per_peer: 1,
             relay_carry_gateway: true,
+            relay_wisp_tunnels: true,
             allow_pubkey: true,
             allow_password: false,
             gateway_enabled: false,
@@ -5820,14 +6039,7 @@ mod wisp_reverse_connect_e2e_tests {
         }
     }
 
-    #[tokio::test]
-    async fn external_wsh_connect_reaches_guest_service_via_reverse_open() {
-        // Normally installed once in `main()`; tests bypass main, so install
-        // it here (harmless if another test in this binary already did).
-        let _ = rustls::crypto::ring::default_provider().install_default();
-
-        // 1. Real listener: routes /wisp/<fp> and /wisp-connect/<fp> exactly
-        //    as production `WshServer::run` does.
+    async fn relay() -> (Arc<WshServer>, SocketAddr) {
         let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
         let tls_config = self_signed_tls_config();
         let tcp_probe = std::net::TcpListener::bind(addr).unwrap();
@@ -5838,7 +6050,7 @@ mod wisp_reverse_connect_e2e_tests {
             ws_rx: _ws_rx,
             mut wisp_guest_rx,
             mut wisp_connect_rx,
-        } = websocket::start_listener(bound_addr, tls_config, None)
+        } = websocket::start_listener(bound_addr, tls_config, None, true)
             .await
             .unwrap();
 
@@ -5861,6 +6073,74 @@ mod wisp_reverse_connect_e2e_tests {
                 }
             });
         }
+        (server, bound_addr)
+    }
+
+    async fn guest(
+        port: u16,
+    ) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>
+    {
+        let url = format!("wss://127.0.0.1:{port}/wisp/a-name");
+        connect_async_tls_with_config(url, None, false, Some(insecure_test_connector()))
+            .await
+            .expect("connects")
+            .0
+    }
+
+    /// A name belongs to the guest that has it until that one leaves, or no longer answers.
+    #[tokio::test]
+    async fn a_name_in_use_is_not_given_to_another_guest() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (server, addr) = relay().await;
+        let within = std::time::Duration::from_secs(10);
+        let mut first = guest(addr.port()).await;
+        // The first ping says that it is registered.
+        assert!(matches!(first.next().await, Some(Ok(WsMessage::Ping(_)))));
+        let reads = tokio::spawn(async move { while let Some(Ok(_)) = first.next().await {} });
+        let owner = server.wisp_registry().get("a-name").await.unwrap();
+
+        let mut second = guest(addr.port()).await;
+        let refused = tokio::time::timeout(within, second.next()).await.unwrap();
+        let Some(Ok(WsMessage::Close(Some(frame)))) = refused else {
+            panic!("not refused: {refused:?}");
+        };
+        assert_eq!(
+            (u16::from(frame.code), &*frame.reason),
+            (1008, "this name is in use")
+        );
+
+        // The first answers pings and stays; the one refused did not take its entry with it.
+        tokio::time::sleep(WISP_GUEST_PING * 5).await;
+        assert!(Arc::ptr_eq(
+            &owner,
+            &server.wisp_registry().get("a-name").await.unwrap()
+        ));
+
+        // It goes: the name is free. One that is there and never answers loses it too.
+        reads.abort();
+        for _ in 0..2 {
+            tokio::time::timeout(within, async {
+                while server.wisp_registry().get("a-name").await.is_some() {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the name is not free");
+            std::mem::forget(guest(addr.port()).await); // open, and nobody reads it
+            tokio::time::sleep(WISP_GUEST_PING / 2).await;
+            assert!(server.wisp_registry().get("a-name").await.is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn external_wsh_connect_reaches_guest_service_via_reverse_open() {
+        // Normally installed once in `main()`; tests bypass main, so install
+        // it here (harmless if another test in this binary already did).
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
+        // 1. Real listener: routes /wisp/<fp> and /wisp-connect/<fp> exactly
+        //    as production `WshServer::run` does.
+        let (server, bound_addr) = relay().await;
 
         // 2. The "guest-local service" this fake guest will fake_tcp_connect to.
         let svc_listener = TokioTcpListener::bind("127.0.0.1:0").await.unwrap();

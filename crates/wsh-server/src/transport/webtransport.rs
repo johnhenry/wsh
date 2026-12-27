@@ -1,8 +1,11 @@
 //! Browser-compatible WebTransport listener using `wtransport`.
 
-use std::net::SocketAddr;
+use std::collections::HashMap;
+use std::future::IntoFuture;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
@@ -23,6 +26,97 @@ pub struct WebTransportConnection {
 /// Shared endpoint handle used to keep the listener alive.
 pub type WebTransportEndpoint = Arc<Endpoint<endpoint_side::Server>>;
 
+/// What a connection may send that nobody has read yet, on all its streams together, until [`logged_in`]. A login is a few KiB.
+const UNREAD_BEFORE_LOGIN: u32 = 1024 * 1024;
+
+/// Connections at once whose handshake, or request for a session, is not complete. Each costs about 25 to 40 kB, for one packet of 1.2 kB.
+/// Past it a connection is refused: four addresses that are their own can hold all places, for up to [`HANDSHAKE_TIMEOUT`] at a time, and
+/// new WebTransport clients then have to use `wss://`.
+const MAX_HANDSHAKES: usize = 512;
+/// With as many in progress, a peer first has to show that it receives what is sent to its address (a Retry, one more round trip): a
+/// packet can name any address as its source.
+const HANDSHAKES_WITHOUT_RETRY: usize = 64;
+/// The part of [`MAX_HANDSHAKES`] that one address can have, so that it cannot keep all others out. More than
+/// [`HANDSHAKES_WITHOUT_RETRY`], or packets with a made-up source could use up the part of the one they name.
+/// Clients behind one NAT address share it: of more than this many handshakes at the same moment, the rest are refused.
+const MAX_HANDSHAKES_PER_ADDRESS: usize = 128;
+/// How long a handshake and the request for a session may take together. A peer can keep an idle connection open for good.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
+
+/// The handshakes in progress, by address.
+#[derive(Clone, Default)]
+struct Handshakes(Arc<Mutex<HashMap<IpAddr, usize>>>);
+
+/// What to do with a new connection.
+enum Answer {
+    /// Go on; it counts until this is dropped.
+    Accept(Handshake),
+    Retry,
+    Refuse,
+}
+
+struct Handshake {
+    all: Handshakes,
+    from: IpAddr,
+}
+
+impl Handshakes {
+    fn by_address(&self) -> MutexGuard<'_, HashMap<IpAddr, usize>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn start(&self, from: IpAddr, validated: bool) -> Answer {
+        let from = network(from);
+        let mut by_address = self.by_address();
+        let all: usize = by_address.values().sum();
+        if all >= HANDSHAKES_WITHOUT_RETRY && !validated {
+            return Answer::Retry;
+        }
+        let of_this = by_address.get(&from).copied().unwrap_or(0);
+        if all >= MAX_HANDSHAKES || of_this >= MAX_HANDSHAKES_PER_ADDRESS {
+            return Answer::Refuse;
+        }
+        by_address.insert(from, of_this + 1);
+        Answer::Accept(Handshake {
+            all: self.clone(),
+            from,
+        })
+    }
+}
+
+impl Drop for Handshake {
+    fn drop(&mut self) {
+        let mut by_address = self.all.by_address();
+        if let Some(n) = by_address.get_mut(&self.from) {
+            *n -= 1;
+            if *n == 0 {
+                by_address.remove(&self.from);
+            }
+        }
+    }
+}
+
+/// What counts as one address: an IPv4 address, or the /64 of an IPv6 address, which one machine can use as it likes.
+fn network(address: IpAddr) -> IpAddr {
+    match address.to_canonical() {
+        IpAddr::V6(v6) => IpAddr::V6((u128::from(v6) >> 64 << 64).into()),
+        v4 => v4,
+    }
+}
+
+fn before_login() -> wtransport::config::QuicTransportConfig {
+    let mut config = wtransport::config::QuicTransportConfig::default();
+    config.receive_window(wtransport::quinn::VarInt::from_u32(UNREAD_BEFORE_LOGIN));
+    config
+}
+
+/// The login is complete: from here each stream has its own limit only, the default of `quinn`.
+pub fn logged_in(connection: &wtransport::Connection) {
+    connection
+        .quic_connection()
+        .set_receive_window(wtransport::quinn::VarInt::MAX);
+}
+
 /// Start the WebTransport listener.
 pub async fn start_listener(
     bind_addr: SocketAddr,
@@ -34,7 +128,7 @@ pub async fn start_listener(
         .map_err(|e| WshError::Transport(format!("failed to load WebTransport identity: {e}")))?;
     let server_config = ServerConfig::builder()
         .with_bind_address(bind_addr)
-        .with_identity(identity)
+        .with_custom_transport(identity, before_login())
         .build();
     let endpoint = Arc::new(
         Endpoint::server(server_config)
@@ -47,40 +141,40 @@ pub async fn start_listener(
     let listener_endpoint = endpoint.clone();
 
     tokio::spawn(async move {
+        let handshakes = Handshakes::default();
         loop {
-            let incoming_session = listener_endpoint.accept().await;
+            let incoming = listener_endpoint.accept().await;
+            let from = incoming.remote_address().ip();
+            let handshake = match handshakes.start(from, incoming.remote_address_validated()) {
+                Answer::Accept(handshake) => handshake,
+                Answer::Retry => {
+                    incoming.retry();
+                    continue;
+                }
+                Answer::Refuse => {
+                    debug!(%from, "refused a WebTransport connection: too many handshakes in progress");
+                    incoming.refuse();
+                    continue;
+                }
+            };
             let tx = tx.clone();
             let accepted_at = tokio::time::Instant::now();
             tokio::spawn(async move {
-                match incoming_session.await {
-                    Ok(session_request) => {
-                        let remote = session_request.remote_address();
-                        debug!(
-                            remote = %remote,
-                            authority = %session_request.authority(),
-                            path = %session_request.path(),
-                            "WebTransport session request accepted"
-                        );
-
-                        match session_request.accept().await {
-                            Ok(connection) => {
-                                let wt_conn = WebTransportConnection {
-                                    connection,
-                                    remote_addr: remote,
-                                    accepted_at,
-                                };
-                                if tx.send(wt_conn).await.is_err() {
-                                    warn!("WebTransport connection channel closed");
-                                }
-                            }
-                            Err(e) => {
-                                warn!(remote = %remote, error = %e, "WebTransport session accept failed");
-                            }
+                let accepted = tokio::time::timeout(HANDSHAKE_TIMEOUT, accept(incoming)).await;
+                drop(handshake);
+                match accepted {
+                    Ok(Some((connection, remote_addr))) => {
+                        let wt_conn = WebTransportConnection {
+                            connection,
+                            remote_addr,
+                            accepted_at,
+                        };
+                        if tx.send(wt_conn).await.is_err() {
+                            warn!("WebTransport connection channel closed");
                         }
                     }
-                    Err(e) => {
-                        warn!(error = %e, "WebTransport handshake failed");
-                    }
+                    Ok(None) => {}
+                    Err(_) => debug!(%from, "WebTransport handshake timed out"),
                 }
             });
         }
@@ -89,12 +183,39 @@ pub async fn start_listener(
     Ok((endpoint, rx))
 }
 
+/// The handshake and the request for a session. What fails is logged here.
+async fn accept(
+    incoming: wtransport::endpoint::IncomingSession,
+) -> Option<(wtransport::Connection, SocketAddr)> {
+    let request = match incoming.into_future().await {
+        Ok(request) => request,
+        Err(e) => {
+            warn!(error = %e, "WebTransport handshake failed");
+            return None;
+        }
+    };
+    let remote = request.remote_address();
+    debug!(
+        remote = %remote,
+        authority = %request.authority(),
+        path = %request.path(),
+        "WebTransport session request accepted"
+    );
+    match request.accept().await {
+        Ok(connection) => Some((connection, remote)),
+        Err(e) => {
+            warn!(remote = %remote, error = %e, "WebTransport session accept failed");
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use super::start_listener;
+    use super::*;
     use wsh_core::WshError;
 
     #[tokio::test]
@@ -118,5 +239,135 @@ mod tests {
             }
             other => panic!("unexpected error: {other:?}"),
         }
+    }
+
+    fn ip(text: &str) -> IpAddr {
+        text.parse().unwrap()
+    }
+
+    fn accepted(answer: Answer) -> Handshake {
+        match answer {
+            Answer::Accept(handshake) => handshake,
+            Answer::Retry => panic!("retry"),
+            Answer::Refuse => panic!("refused"),
+        }
+    }
+
+    #[test]
+    fn handshakes_in_progress_are_limited_in_all_and_for_an_address() {
+        let all = Handshakes::default();
+        let mut held: Vec<_> = (0..HANDSHAKES_WITHOUT_RETRY)
+            .map(|_| accepted(all.start(ip("192.0.2.1"), false)))
+            .collect();
+        assert!(matches!(all.start(ip("192.0.2.2"), false), Answer::Retry));
+        while held.len() < MAX_HANDSHAKES_PER_ADDRESS {
+            held.push(accepted(all.start(ip("192.0.2.1"), true)));
+        }
+        assert!(matches!(
+            all.start(ip("::ffff:192.0.2.1"), true),
+            Answer::Refuse
+        ));
+        // Any address of one /64 is the same one.
+        for n in 0..MAX_HANDSHAKES_PER_ADDRESS {
+            held.push(accepted(all.start(ip(&format!("2001:db8::{n:x}")), true)));
+        }
+        assert!(matches!(
+            all.start(ip("2001:db8::1:0:0:1"), true),
+            Answer::Refuse
+        ));
+        for n in held.len()..MAX_HANDSHAKES {
+            held.push(accepted(all.start(ip(&format!("2001:db8:{n:x}::1")), true)));
+        }
+        assert!(matches!(
+            all.start(ip("198.51.100.1"), true),
+            Answer::Refuse
+        ));
+        held.pop();
+        drop(accepted(all.start(ip("198.51.100.1"), true)));
+        held.clear();
+        assert!(all.by_address().is_empty());
+    }
+
+    async fn listener() -> (WebTransportEndpoint, mpsc::Receiver<WebTransportConnection>) {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        let dir = std::env::temp_dir().join(format!("wsh-wt-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (cert_path, key_path) = (dir.join("cert.pem"), dir.join("key.pem"));
+        std::fs::write(&cert_path, cert.pem()).unwrap();
+        std::fs::write(&key_path, key.serialize_pem()).unwrap();
+        let started = start_listener("127.0.0.1:0".parse().unwrap(), &cert_path, &key_path).await;
+        std::fs::remove_dir_all(&dir).unwrap();
+        started.unwrap()
+    }
+
+    fn client() -> Endpoint<endpoint_side::Client> {
+        let config = wtransport::ClientConfig::builder()
+            .with_bind_address("127.0.0.1:0".parse().unwrap())
+            .with_no_cert_validation()
+            .build();
+        Endpoint::client(config).unwrap()
+    }
+
+    /// Starts connections to `server` that never hear its answers. Gives back how many were answered with a Retry.
+    async fn unfinished(server: SocketAddr, count: usize) -> usize {
+        let relay = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let port = relay.local_addr().unwrap().port();
+        let clients = client();
+        let connecting = tokio::spawn(async move {
+            let one = |_| clients.connect(format!("https://127.0.0.1:{port}/"));
+            futures_util::future::join_all((0..count).map(one)).await;
+        });
+        let mut packet = [0u8; 2048];
+        let (mut sent, mut retries) = (0, 0);
+        loop {
+            // A busy machine takes its time to begin; the answers to the last packets come soon.
+            let patience = if sent < count { 60_000 } else { 1_000 };
+            let received = relay.recv_from(&mut packet);
+            let Ok(Ok((n, from))) =
+                tokio::time::timeout(Duration::from_millis(patience), received).await
+            else {
+                break;
+            };
+            if from == server {
+                // A long header of type 3 is a Retry.
+                retries += usize::from(packet[0] & 0xf0 == 0xf0);
+            } else if sent < count {
+                sent += 1;
+                relay.send_to(&packet[..n], server).await.unwrap();
+            }
+        }
+        connecting.abort();
+        assert_eq!(sent, count);
+        retries
+    }
+
+    #[tokio::test]
+    async fn unfinished_handshakes_are_limited_and_end_and_others_still_connect() {
+        let (endpoint, mut connections) = listener().await;
+        let server = endpoint.local_addr().unwrap();
+        let retries = unfinished(server, 200).await;
+        assert!(retries > 0);
+        let open = endpoint.open_connections();
+        assert!(open <= HANDSHAKES_WITHOUT_RETRY, "{open} open");
+
+        // Somebody who does receive the Retry goes on.
+        let honest = client();
+        let connection = honest
+            .connect(format!("https://127.0.0.1:{}/", server.port()))
+            .await
+            .unwrap();
+        assert!(connections.recv().await.is_some());
+        drop(connection);
+
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while endpoint.open_connections() > 0 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("the unfinished ones end");
+        assert_eq!(unfinished(server, 10).await, 0);
     }
 }

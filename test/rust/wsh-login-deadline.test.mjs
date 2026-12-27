@@ -118,3 +118,28 @@ describe('[server] login_timeout_secs (#248)', () => {
     await assert.rejects(startServer({ loginTimeoutSecs: -1 }), /login_timeout_secs|invalid|exited/i);
   });
 });
+
+describe('wsh-server: what a WebSocket may send before its login', () => {
+  const closes = (peer) => Promise.race([peer.closed.then(() => 'closed'), new Promise((r) => { const t = setTimeout(() => r('still open'), 10_000); t.unref(); })]);
+  const u64 = (n) => { const b = Buffer.alloc(8); b.writeBigUInt64BE(0xc000000000000000n | BigInt(n)); return b; };
+  const cases = {
+    // Each of the first two is far below 256 KiB: it is refused for what it announces.
+    'a record that is announced as 1 TiB': (ws) => ws.send(Buffer.concat([u64(2 ** 40), Buffer.alloc(100)])),
+    'a frame that is announced as 4 GiB': (ws) => ws.send(Buffer.concat([Buffer.from([8, 0x0a, 0, 5]), Buffer.from('fffffff000', 'hex')])),
+    'more than 256 KiB in all': (ws) => { for (let i = 0; i < 30; i++) ws.send(Buffer.concat([Buffer.from([0x80, 0, 0x27, 0x10]), Buffer.alloc(10_000)])); },
+    'a message of more than 1 MiB that does not end': (ws) => { for (let i = 0; i < 3; i++) ws.send(Buffer.alloc(500_000), { binary: true, fin: false }); },
+  };
+  for (const [what, send] of Object.entries(cases)) {
+    it(`${what} closes the connection`, async () => {
+      const server = await startServer();
+      const peer = silentWebSocket(server);
+      await peer.opened;
+      send(peer.ws);
+      assert.equal(await closes(peer), 'closed');
+      const c = new WshClient();
+      await c.connect(server.url, { username: 'tester', keyPair: server.kp });
+      assert.equal(c.state, 'authenticated');
+      await c.disconnect();
+    });
+  }
+});

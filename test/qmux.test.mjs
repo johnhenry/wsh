@@ -62,6 +62,25 @@ describe('QMux Record framing', () => {
     assert.deepEqual(Array.from(record.subarray(1)), [1, 2, 3, 4, 5]);
   });
 
+  it('RecordDecoder reads very many small records of one chunk in one pass', () => {
+    const decoder = new qmux.RecordDecoder();
+    const chunk = new Uint8Array(2 * 512 * 1024 + 2);
+    for (let i = 0; i < chunk.length; i += 2) chunk[i] = 1;
+    chunk.set([3, 7], chunk.length - 2); // the start of one more
+    const started = performance.now();
+    assert.equal(decoder.feed(chunk).length, 512 * 1024);
+    assert.deepEqual(decoder.feed(new Uint8Array([8, 9])), [new Uint8Array([7, 8, 9])]);
+    assert.ok(performance.now() - started < 10_000, 'it took half a minute when each record copied the rest of the chunk');
+  });
+
+  it('RecordDecoder refuses a record of more than 16 MiB when it is announced', () => {
+    const max = 16 * 1024 * 1024;
+    assert.deepEqual(new qmux.RecordDecoder().feed(qmux.encodeVarint(max)), []);
+    const decoder = new qmux.RecordDecoder();
+    assert.throws(() => decoder.feed(qmux.encodeVarint(max + 1)), qmux.QMuxProtocolError);
+    assert.throws(() => new qmux.RecordDecoder().feed(qmux.encodeVarint(2n ** 60n)), qmux.QMuxProtocolError);
+  });
+
   it('RecordDecoder yields nothing until a full record has arrived', () => {
     const decoder = new qmux.RecordDecoder();
     const record = qmux.encodeRecord(new Uint8Array([9, 9, 9]));

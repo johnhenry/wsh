@@ -111,6 +111,14 @@ const s = await client.openSession({ type: 'exec', command: 'echo hello' });
   an operator that insists on `--sealed` is refused by such a peer. The Rust relay also carries
   `KeyExchange.signature` and advertises `e2e-sign`, so a JS reverse host signs its half of an end-to-end
   exchange through it.
+- **An end that reads slowly is waited for, or ended; nothing is left out.** The relay keeps what a connection has not read yet, in order, up to
+  32 MiB. A pager that stands still for a while loses nothing. Past that the relay ends a connection, so both sides know. It keeps 32 MiB
+  for each connection that sends to it, and always ends the operator, since a host may serve others: one that does not read, and one that
+  sends more than its host takes in, which gets the reason `the host does not keep up with what this connection sends it` (WebSocket code
+  1008). A client that keeps to its window is not ended for that: on the **JS relay** it is held up, like a client of the host itself,
+  while the host's link is slower. The **Rust relay** also gives an operator that does not read a reason: `this connection did not keep up
+  with what the relay had for it`. A host that serves several operators is sent a `ReverseClose` and stays registered.
+  Plan memory for it: 32 MiB for each direction of each bridge at the most.
 - **The gateway through a relay (#289): the host's owner turns it on, nothing else can.** An operator behind a relay can open a
   TCP connection, a UDP flow, a name lookup or a reverse tunnel **from the reverse host's network** (`OpenTcp`, `OpenUdp`,
   `ResolveDns`, `ListenRequest`, and their answers `DnsResult`, `ListenOk`, `ListenFail`, `ListenClose`, `InboundOpen`,
@@ -559,6 +567,8 @@ session (`createWispServer`) and three transports: a WebSocket (`websocketTransp
 (`dataChannelTransport`, paced by `bufferedAmount`) and a length-prefixed byte stream (`framedStreamTransport`, web streams
 or a Node socket). A relay over any of them applies the same policy the same way; `@johnhenry/wsh/testing` exports the
 conformance kit (`runRelayGuardConformance`) that checks it. Design: [spec/wisp-core.md](../../spec/wisp-core.md).
+With `perMessageDeflate` on in your own `ws` server (it is off by default), a client that pings without stopping can be cut although it reads, when the output
+compresses extremely well (seen from 16,384 pings).
 
 ```js
 import { createRelayGuard, createWispServer, dataChannelTransport, refuseAllPolicy } from '@johnhenry/wsh/wisp';
@@ -575,7 +585,7 @@ The core imports no other package and no Node module, so a page can bundle it (a
 **An embedder with rules of its own** (per client, or over several relays) adds them to the guard; each can only narrow:
 
 - **Rules per client:** one guard per client, each with that client's policy, and one `createWispServer` per guard.
-- **`authorizeDestination({ client, type, host, port, context })`**, asked after the policy: `true`, or `{ reason, closeCode }` (default `0x48`).
+- **`authorizeDestination({ client, type, host, port, context })`**, asked after the policy: `true`, or `{ reason, closeCode }` (default `0x48`). While `streamsPerConnection` calls of a connection wait for an answer, a further stream is refused (`cap-per-connection`).
 - **`reserve({ client, type, host, port, context })`**, asked after the guard's caps and before the lookup: its own count of one more
   stream (a cap over all its guards, a budget). It answers at once with `{ release(reason), account(direction, bytes), opened(lease) }`,
   of which only `release` is required and is called exactly once, or with `{ reason, closeCode }` (default `0x49`). Bytes for which

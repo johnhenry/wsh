@@ -206,13 +206,26 @@ before the next CONTINUE. The session:
   write callback), not when it arrives;
 - sends a CONTINUE with `buffer_remaining = bufferFrames - queued` once half the grant has been consumed, so a destination that
   stops reading stops the client within one grant;
-- closes a stream whose client sends beyond its grant (`0x49`), and the connection if the frames queued over all its streams
-  pass `maxQueuedBytes` (default 8 MiB). So client-to-relay memory is bounded by
-  `min(maxQueuedBytes, streams x bufferFrames x maxMessageBytes)` per connection whatever the client does.
+- closes a stream whose client sends beyond its grant (`0x49`), and the connection if the data queued over all its streams
+  passes `maxQueuedBytes` (default 8 MiB; twice that where the transport can pause its input);
+- counts each queued frame as 512 bytes beside its data, because frames without data take memory too: data and frames together may be
+  `maxQueuedBytes` + 512 x max(`bufferFrames`, 2048), 9 MiB by default (where the transport can pause, twice that and at least 3 MiB
+  more: what one read of its socket can still bring). A client can therefore use a whole grant of `bufferFrames` frames of any size whose data fits in
+  `maxQueuedBytes`;
+- writes what a client sent before its CLOSE, for up to 2 s, and counts it until it is written or the socket is gone. Where the connection would
+  be over its limit because of such data, the oldest is dropped before the connection is ended. When the client has left, sockets that still
+  write go on, up to eight times the limit over all clients of the server; a connection that is cut, or a guard that is killed, drops them at once.
 - UDP has no CONTINUE (as the protocol says): a datagram that arrives while the socket's queue is full is dropped and counted.
 
-Where the transport can pause its input (`pauseReceive`), the session also pauses it while `maxQueuedBytes` is reached; where
-it cannot (a data channel), CONTINUE and the close above are the bound.
+So client-to-relay memory is bounded per connection whatever the client does; a client that follows the protocol usually has no more than
+`bufferFrames` frames a stream waiting. Where the transport can pause its input (`pauseReceive`), the session also pauses it while `maxQueuedBytes`
+or the limit with the frames is reached; where it cannot (a data channel), CONTINUE and the close above are the bound.
+
+### Replies
+
+A reply (the CLOSE of a refused CONNECT, a CONTINUE) goes out whether the client reads or not. The session counts those that are still in the
+transport's `bufferedAmount`, and ends the connection with 1008 `replies-not-read` past 16384 of them. `websocketTransport` does the same for the pongs that `ws`
+sends by itself (counted by position in what the socket was given: over TLS the socket always has something left to send). A transport keeps messages that arrive before the session listens up to 1 MiB (each its bytes and 512 more), then closes.
 
 ### Name resolution in guests
 
@@ -256,6 +269,7 @@ Each step refuses before the next runs, so a refused request costs no lookup and
 | 4 | the host is not a DNS name, a canonical IPv4 address or an IPv6 address (legacy spellings refused, #360) | `invalid-host` | `0x41` |
 | 5 | `destinations` is set and no entry matches | `destination-refused` | `0x48` |
 | 6 | the embedder's `authorizeDestination` says no | its reason (egress: `no-grant`) | `0x48` |
+| 6 | as many of the connection's questions to it wait for an answer as it may have streams | `cap-per-connection` | `0x49` |
 | 7 | `streamsPerConnection`, `perClient` or `total` reached | `cap-per-connection` / `cap-per-client` / `cap-total` | `0x49` |
 | 8 | resolve once; refuse if **any** answer is not public (`refuseMixed`, as egress does), or there is none | `address-refused` (with the classes) / `name-not-found` | `0x48` / `0x42` |
 | 9 | `perHost` reached for the address to be dialled | `cap-per-host` | `0x49` |
@@ -402,7 +416,7 @@ The design text above is kept as approved; where the code chose a name or a deta
 | `parseRelayPolicy` throws `RelayPolicyError` | `parseRelayPolicy` returns `{ ok, policy }` or `{ ok: false, error, path }` and never throws (`src/relay-policy.mjs`); `createRelayGuard` throws a TypeError on a missing or invalid policy, so "refuse everything" is always explicit (`refuseAllPolicy(reason)`). |
 | The guard | `createRelayGuard(policy, { lookup, dial, dialUdp, authorizeDestination, connectTimeoutMs, clock, onEvent })` in `src/wisp/guard.mjs`: `connect(client)` gives a connection whose `openStream({ type, host, port })` runs the checks of section 6.1 in order and rejects with a `RelayRefusal { reason, closeCode }`. Also `admit`, `check` (counts the refusal: for a relay that refuses at an HTTP upgrade), `kill`, `replacePolicy` (null or invalid refuses everything and ends what is open, `policy-invalid`), `sweep` (the idle cut, also run on a timer while anything is open) and `counters`. |
 | Transports | `websocketTransport`, `dataChannelTransport`, `framedStreamTransport` in `src/wisp/transports.mjs`, as section 5. A message that arrives before the session listens is kept, in order. |
-| Flow control | A client's grant is exact: a stream that receives more DATA than the first grant plus the figures of every CONTINUE sent so far is closed with `0x49` (a CONTINUE can cross frames already sent, which this bound allows for). |
+| Flow control | A client's grant is exact: a stream that receives more DATA than the first grant plus the figures of every CONTINUE sent so far is closed with `0x49` (a CONTINUE can cross frames already sent, which this bound allows for). What a client has not used of it adds up only to as many frames as could wait (18432 by default), or four times `bufferFrames` if that is more. |
 | The conformance kit | `runRelayGuardConformance({ describe, it, name, makeRelay, clientKinds, versions })`, with `createFakeNetwork` and `wispTestClient`, exported from `@johnhenry/wsh/testing` (it has no Node imports, so it runs where the relay runs). `test/wisp-core.test.mjs` runs it over a WebSocket (`createWispRelay`), a data channel, length-prefixed web streams and a length-prefixed TCP socket. |
 | wisp-js's codec and extension classes, as an optional peer dependency (sections 0 and 3) | Its own codec, `src/wisp/frames.mjs`, written from the protocol's text (johnhenry/browsermesh#490: an embedder must not gain an LGPL runtime dependency). wisp-js is a development dependency for the interoperability tests: its client against the session, and each side's frames read by the other. It is still an optional peer for the deprecated `loadWispCodec()`. |
 | `authorizeDestination` (step 6 of section 6.1) | Also gets the `context` that `openStream` was given, and may answer with a `closeCode`. |

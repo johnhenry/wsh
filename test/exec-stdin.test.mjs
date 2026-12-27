@@ -53,6 +53,25 @@ describe('exec stdin + EOF (#104)', () => {
     assert.equal(exitCode, 0);
   });
 
+  it('close() of a session whose command still runs settles, and the connection goes on (#426)', async () => {
+    const client = new WshClient();
+    await client.connect(url, { username: 'alice', keyPair });
+    try {
+      const session = await client.openSession({ type: 'exec', command: 'echo a; sleep 5' });
+      await new Promise((resolve) => { session.onData = resolve; });
+      const start = Date.now();
+      await session.close();
+      assert.ok(Date.now() - start < 2000, `${Date.now() - start} ms`);
+      const next = await client.openSession({ type: 'exec', command: 'echo b' });
+      let out = '';
+      next.onData = (d) => { out += dec.decode(d); };
+      await new Promise((resolve) => { next.onClose = resolve; });
+      assert.equal(out, 'b\n');
+    } finally {
+      await client.disconnect();
+    }
+  });
+
   it('`sh -s` runs a script supplied on stdin', async () => {
     const { stdout } = await run('sh -s', { stdin: 'echo from-stdin\nexit 4\n' });
     assert.equal(dec.decode(stdout), 'from-stdin\n');

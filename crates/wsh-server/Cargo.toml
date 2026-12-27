@@ -27,7 +27,7 @@ tokio-rustls = "0.26"
 portable-pty = "0.9"
 rcgen = "0.13"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
-wtransport = { version = "0.7", features = ["dangerous-configuration"] }
+wtransport = { version = "0.7", features = ["dangerous-configuration", "quinn"] }
 clap = { version = "4", features = ["derive"] }
 toml = "0.8"
 dirs = "6"
@@ -39,6 +39,7 @@ ed25519-dalek = { version = "2", features = ["pkcs8", "pem"] }
 futures-util = "0.3"
 reqwest = { version = "0.12", features = ["json", "rustls-tls"], default-features = false }
 libc = "0.2"
+socket2 = { version = "0.6", features = ["all"] }
 time = { version = "0.3", features = ["std"] }
 argon2 = "0.5"
 subtle = "2"
@@ -46,8 +47,7 @@ subtle = "2"
 dialoguer = "0.11"
 
 [dev-dependencies]
-tokio = { workspace = true }
-socket2 = { version = "0.6", features = ["all"] }
+tokio = { workspace = true, features = ["test-util"] }
 # #38 Phase 2 e2e test only: adds the rustls-backed client connector
 # (`Connector::Rustls`/`connect_async_tls_with_config`) so the WISP
 # reverse-connect end-to-end test can dial the real listener as both a

@@ -18,43 +18,28 @@ use wsh_core::transport::{ByteReader, ByteStream, ByteWriter, IdentifiedStream, 
 struct ControlFrames {
     decoder: FrameDecoder,
     ready: std::collections::VecDeque<Vec<u8>>,
-    /// The bytes of the frames in `ready`.
-    ready_bytes: usize,
 }
 
 /// How often a quiet connection says that it is still there. QUIC gives a connection up after 30 s without a packet, and
 /// the client's own ping is neither sooner nor sent at all while the reader of a session's output pauses.
 const KEEP_ALIVE: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// The most that is read ahead of the caller while a control message waits to go out (see `send_control`). Past it nothing
-/// more is read until the message has gone, so a host that only sends cannot fill the memory.
-const READ_AHEAD_MAX: usize = 16 * 1024 * 1024;
-
 impl ControlFrames {
     fn new() -> Self {
         Self {
             decoder: FrameDecoder::new(),
             ready: std::collections::VecDeque::new(),
-            ready_bytes: 0,
         }
     }
 
     fn push(&mut self, bytes: &[u8]) {
         for frame in self.decoder.feed_raw(bytes) {
-            self.ready_bytes += frame.len();
             self.ready.push_back(frame);
         }
     }
 
     fn pop(&mut self) -> Option<Vec<u8>> {
-        let frame = self.ready.pop_front()?;
-        self.ready_bytes -= frame.len();
-        Some(frame)
-    }
-
-    /// Bytes read and not yet handed on, a frame that is not complete included.
-    fn held(&self) -> usize {
-        self.ready_bytes + self.decoder.pending()
+        self.ready.pop_front()
     }
 }
 
@@ -140,11 +125,21 @@ impl ByteWriter for WebTransportWriter {
     }
 }
 
+/// The sending side of the control stream. It can be held apart from the session, so that reading goes on while a write waits.
+pub(crate) type ControlSend = std::sync::Arc<tokio::sync::Mutex<SendStream>>;
+
+pub(crate) async fn write_control(send: &ControlSend, frame: &[u8]) -> WshResult<()> {
+    let mut send = send.lock().await;
+    send.write_all(frame)
+        .await
+        .map_err(|e| WshError::Transport(format!("control send error: {e}")))
+}
+
 /// WebTransport session backed by a browser-compatible HTTP/3 session.
 pub struct WebTransportSession {
     _endpoint: Endpoint<endpoint_side::Client>,
     connection: Connection,
-    control_send: SendStream,
+    control_send: ControlSend,
     control_recv: RecvStream,
     decoder: ControlFrames,
     next_stream_id: u32,
@@ -278,7 +273,7 @@ impl WebTransportSession {
         Ok(Self {
             _endpoint: endpoint,
             connection,
-            control_send,
+            control_send: std::sync::Arc::new(tokio::sync::Mutex::new(control_send)),
             control_recv,
             decoder: ControlFrames::new(),
             next_stream_id: 1,
@@ -322,27 +317,7 @@ fn install_rustls_crypto_provider() {
 impl TransportSession for WebTransportSession {
     async fn send_control(&mut self, data: &[u8]) -> WshResult<()> {
         // `data` is a whole frame: the callers build it with `frame_encode`, which writes the length prefix.
-        //
-        // The host may be waiting for us to read before it reads again (`wsh-server` handles one control message at a
-        // time, and its answer waits while we do not read). So what arrives while the write waits is read and kept, in
-        // order, for `recv_control`.
-        let write = self.control_send.write_all(data);
-        tokio::pin!(write);
-        let mut buf = vec![0u8; 8192];
-        let mut open = true;
-        loop {
-            tokio::select! {
-                biased;
-                result = &mut write => {
-                    return result.map_err(|e| WshError::Transport(format!("control send error: {e}")));
-                }
-                // An end or an error is met again by the next `recv_control`; the write says itself whether it can go on.
-                read = self.control_recv.read(&mut buf), if open && self.decoder.held() < READ_AHEAD_MAX => match read {
-                    Ok(Some(n)) => self.decoder.push(&buf[..n]),
-                    Ok(None) | Err(_) => open = false,
-                }
-            }
-        }
+        write_control(&self.control_send, data).await
     }
 
     async fn recv_control(&mut self) -> WshResult<Vec<u8>> {
@@ -350,6 +325,10 @@ impl TransportSession for WebTransportSession {
             // Frames already read, whole, come first -- also after the stream has ended.
             if let Some(frame) = self.decoder.pop() {
                 return Ok(frame);
+            }
+            if let Some(len) = self.decoder.decoder.refused() {
+                self.connected = false;
+                return Err(wsh_core::codec::too_large(len));
             }
 
             let mut buf = vec![0u8; 8192];
@@ -413,9 +392,9 @@ impl TransportSession for WebTransportSession {
 }
 
 impl WebTransportSession {
-    /// Bytes of control messages that have been read ahead and wait for `recv_control`.
-    pub fn read_ahead(&self) -> usize {
-        self.decoder.held()
+    /// See [`AnyTransport::control_writer`](super::AnyTransport::control_writer).
+    pub(crate) fn control_writer(&self) -> ControlSend {
+        self.control_send.clone()
     }
 }
 
@@ -508,44 +487,26 @@ mod tests {
         (session, task)
     }
 
-    /// Two sides that each write more than fits on the way: the message goes out because what arrives is read meanwhile,
-    /// and every frame read that way is handed on, whole and in order.
+    /// Two sides that each write more than fits on the way: the message goes out because what arrives is read meanwhile.
     #[tokio::test]
-    async fn a_control_message_goes_out_while_the_host_waits_for_its_own_to_be_read() {
+    async fn a_control_message_goes_out_while_what_the_host_sends_is_read() {
         let (mut session, host) = host_that_sends_before_it_reads(100, 60_000).await;
+        let writer = session.control_writer();
         let message = framed(&vec![7u8; 4_000_000]);
-        tokio::time::timeout(Duration::from_secs(30), session.send_control(&message))
-            .await
-            .expect("both sides wait for each other")
-            .unwrap();
-        assert!(session.read_ahead() > 0);
-        for n in 0..100u32 {
-            let frame = session.recv_control().await.unwrap();
-            assert_eq!((frame.len(), &frame[..4]), (60_000, &n.to_be_bytes()[..]));
-        }
-        let answer = session.recv_control().await.unwrap();
+        let write = write_control(&writer, &message);
+        let read = async {
+            for n in 0..100u32 {
+                let frame = session.recv_control().await.unwrap();
+                assert_eq!((frame.len(), &frame[..4]), (60_000, &n.to_be_bytes()[..]));
+            }
+            session.recv_control().await.unwrap()
+        };
+        let (sent, answer) =
+            tokio::time::timeout(Duration::from_secs(30), async { tokio::join!(write, read) })
+                .await
+                .expect("both sides wait for each other");
+        sent.unwrap();
         assert_eq!(answer, 4_000_000u32.to_be_bytes());
-        assert_eq!(session.read_ahead(), 0);
-        host.abort();
-    }
-
-    /// What is read ahead is bounded, and a send that is given up loses none of it.
-    #[tokio::test]
-    async fn reading_ahead_stops_at_its_limit_and_a_send_that_is_dropped_loses_no_frame() {
-        let (mut session, host) = host_that_sends_before_it_reads(400, 60_000).await; // 24 MB
-        let message = framed(&vec![7u8; 4_000_000]);
-        let sent =
-            tokio::time::timeout(Duration::from_secs(5), session.send_control(&message)).await;
-        assert!(sent.is_err(), "the host has not read it");
-        let held = session.read_ahead();
-        assert!(
-            (READ_AHEAD_MAX..READ_AHEAD_MAX + 8192).contains(&held),
-            "{held} bytes held"
-        );
-        for n in 0..400u32 {
-            let frame = session.recv_control().await.unwrap();
-            assert_eq!((frame.len(), &frame[..4]), (60_000, &n.to_be_bytes()[..]));
-        }
         host.abort();
     }
 

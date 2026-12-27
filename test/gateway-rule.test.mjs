@@ -28,7 +28,9 @@ describe('a block and a name', () => {
     assert.equal(allow('93.184.216.34'), true);
     assert.equal(allow('93.184.217.34'), false);
     assert.equal(allow('2606:2800::1'), true);
-    assert.equal(allow('::ffff:93.184.216.34'), false);
+    assert.equal(allow('::ffff:93.184.216.34'), true);
+    assert.equal(gatewayRulesAllow(rules('::/0'), 'a.example', 443)('::ffff:93.184.216.34'), false);
+    assert.equal(gatewayRulesAllow(rules('::/0'), '64:ff9b::a00:1', 443), null);
     assert.equal(gatewayRulesAllow(rules('93.184.216.0/24:443'), 'a.example', 80), null);
   });
   it('a rule for the name itself is not narrowed by a block beside it', () => {
@@ -41,6 +43,10 @@ describe('a block and a name', () => {
   });
   it('what is no rule is refused with a reason', () => {
     for (const t of [undefined, 5, '  ', '[]:80', '[::1', '[::1]80', '[::1 ]/128', '1.2.3.4/', '/8', '1.2.3.4/8/8', '[::1/128', '+80:+80', 'a:+80']) assert.equal(parseGatewayRule(t).ok, false, String(t));
+  });
+  it('an IPv4-mapped block with a prefix below /96 says what was meant', () => {
+    for (const t of ['::ffff:10.0.0.0/8', '[::ffff:a00:0]/8', '::ffff:10.0.0.0/8:443']) assert.match(parseGatewayRule(t).reason ?? '', /IPv4-mapped.*below \/96.*"10\.0\.0\.0\/8" or "::ffff:10\.0\.0\.0\/104"/, t);
+    assert.match(parseGatewayRule('::ffff:0:0/64').reason ?? '', /IPv4-mapped.*below \/96/);
   });
   it('white space is taken off as Rust does, and nowhere but around the rule', () => {
     for (const space of [' ', '\t', '\u0085', '\u00a0', '\u2028', '\u3000']) assert.equal(rules(`${space}a.example:443${space}`)[0].host, 'a.example', JSON.stringify(space));
