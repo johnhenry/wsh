@@ -14,6 +14,8 @@ import { pausing } from './flow.mjs';
 const MAX_IN_A_PIPE = 1024 * 1024;
 /** Pipes that bring nothing for this long, and at most twice as long, are closed when the session is over and the shell is gone. */
 const QUIET_MS = 500;
+/** One that writes little, but often, is read for this many times `QUIET_MS`. The time that the client stands still does not count. */
+const MAX_TURNS = 10;
 
 /**
  * @param {{ cwd?: string, env?: object, shell?: boolean | string }} [opts]
@@ -35,10 +37,11 @@ export function spawnRunner({ cwd, env, shell = true } = {}) {
     }
 
     // The command waits when its output is not read, as over ssh.
+    let held = false; // not `isPaused()`: a pipe that has ended can say so for good, and node resumes both when the shell exits
     const out = pausing({
       write: (chunk) => io.write(new Uint8Array(chunk)),
-      pause: () => { proc.stdout.pause(); proc.stderr.pause(); },
-      resume: () => { proc.stdout.resume(); proc.stderr.resume(); },
+      pause: () => { held = true; proc.stdout.pause(); proc.stderr.pause(); },
+      resume: () => { held = false; proc.stdout.resume(); proc.stderr.resume(); },
     });
     proc.stdout.on('data', out);
     proc.stderr.on('data', out);
@@ -49,11 +52,18 @@ export function spawnRunner({ cwd, env, shell = true } = {}) {
     io.onSignal((name) => { try { proc.kill(`SIG${name}`); } catch { /* exited or unknown */ } });
     // The session is over: the shell is told. What it started can outlive it. Once the shell is gone its own output is still read, and then
     // the pipes are closed: such a program ends when it writes on, as with ssh, and the host does not read for it for good.
+    let closed = false;
     const letGo = () => {
-      let left = MAX_IN_A_PIPE; let quiet = false;
+      if (closed) return; // the pipes have ended before
+      let left = MAX_IN_A_PIPE; let quiet = false; let turns = 0;
       const over = () => { clearInterval(timer); for (const p of [proc.stdin, proc.stdout, proc.stderr]) p.destroy(); };
       const more = (chunk) => { quiet = false; left -= chunk.length; if (left < 0) over(); };
-      const timer = setInterval(() => { if (quiet) over(); quiet = !proc.stdout.isPaused(); }, QUIET_MS);
+      const timer = setInterval(() => {
+        if (held) { quiet = false; return; }
+        if (quiet || ++turns === MAX_TURNS) over();
+        quiet = true;
+      }, QUIET_MS);
+      timer.unref(); // a pipe that is read keeps the host running; one that is held up must not
       proc.stdout.on('data', more);
       proc.stderr.on('data', more);
       proc.once('close', () => clearInterval(timer));
@@ -68,6 +78,7 @@ export function spawnRunner({ cwd, env, shell = true } = {}) {
       io.write(`wsh: ${err.message}\n`).finally(() => resolve(127));
     });
     proc.on('close', (code, signal) => {
+      closed = true;
       resolve(code ?? (signal ? 128 + (constants.signals[signal] ?? 0) : 0));
     });
   });

@@ -133,6 +133,33 @@ describe('what a command started ends with its session', () => {
     assert.equal(await ended, 3);
     await until('all of it', () => got === 3_000_001);
   });
+
+  it('one that writes little, but often, is not read for long', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'wsh-left-')); const file = path.join(dir, 'pid'); let pid;
+    const abort = new AbortController(); let got = 0;
+    const io = { env: {}, signal: abort.signal, onInput() {}, onInputEnd() {}, onSignal() {}, write: async (d) => { got += d.length; } };
+    const ended = spawnRunner()(`sh -c 'echo $$ > ${file}; while :; do printf 1; sleep 0.2; done'; true`, io);
+    try {
+      await until('it writes', () => got > 1);
+      pid = Number(readFileSync(file, 'utf8'));
+      abort.abort();
+      await until('it is gone', () => gone(pid), 9000);
+      assert.equal(await ended, 143);
+    } finally { if (pid && !gone(pid)) process.kill(pid, 'SIGKILL'); rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('and nothing keeps the host running once the command has ended, although its client took nothing', async () => {
+    const timers = () => process.getActiveResourcesInfo().filter((r) => r === 'Timeout').length;
+    const before = timers();
+    await Promise.all(Array.from({ length: 20 }, async () => {
+      const abort = new AbortController();
+      const io = { env: {}, signal: abort.signal, onInput() {}, onInputEnd() {}, onSignal() {}, write: () => new Promise(() => {}) };
+      await spawnRunner()('head -c 300000 /dev/zero', io);
+      abort.abort();
+    }));
+    await sleep(100);
+    assert.equal(timers(), before);
+  });
 });
 
 describe('the output on its way to one attachment', () => {
