@@ -122,13 +122,15 @@ export class HostedSession {
   /** `principal, writer id` -> Writer, the longest unused first. @type {Map<string, Writer>} */
   #writers = new Map();
 
-  constructor(registry, { id, token, owner, kind, command, ringBytes }) {
+  constructor(registry, { id, token, owner, kind, command, target, ringBytes }) {
     this.registry = registry;
     this.id = id;
     this.token = token;
     this.owner = owner;
     this.kind = kind;
     this.command = command;
+    /** The execution target it runs on; absent on the host's own. */
+    this.target = target;
     this.ring = new ByteRing(ringBytes);
     /** Set by the connection once the process exists: `{ input, inputEnd, resize, signal, kill }`. */
     this.handlers = {};
@@ -337,9 +339,9 @@ export class SessionRegistry {
   }
 
   /** @param {{ owner: { username: string, principal: string, fingerprint: string | null }, kind: 'pty' | 'exec', command?: string }} spec */
-  create({ owner, kind, command }) {
+  create({ owner, kind, command, target }) {
     const id = globalThis.crypto.randomUUID();
-    const s = new HostedSession(this, { id, token: this.mintToken(id), owner, kind, command, ringBytes: this.ringBytes });
+    const s = new HostedSession(this, { id, token: this.mintToken(id), owner, kind, command, target, ringBytes: this.ringBytes });
     this.#sessions.set(id, s);
     return s;
   }

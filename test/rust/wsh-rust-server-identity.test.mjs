@@ -62,7 +62,8 @@ async function startServer({ serverToml = '', authorizedKey, hostKeyAt = 'host_k
   const ready = new Promise((resolve, reject) => {
     const onData = (d) => { logs += d; const p = listeningPort(logs); if (p) resolve(p); };
     proc.stdout.on('data', onData); proc.stderr.on('data', onData);
-    proc.once('exit', (c) => reject(Object.assign(new Error(`wsh-server exited (${c}): ${logs}`), { logs })));
+    // 'close', not 'exit': by then all it said has been read.
+    proc.once('close', (c) => reject(Object.assign(new Error(`wsh-server exited (${c}): ${logs}`), { logs })));
     setTimeout(() => reject(new Error(`wsh-server not ready: ${logs}`)), 10_000);
   });
   const port = await ready;

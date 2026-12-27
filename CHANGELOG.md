@@ -1,6 +1,27 @@
 # Changelog
 
-## Unreleased
+## 0.72.0 / Rust `rust-v0.37.0` (2026-12-27)
+
+### Upgrading
+
+- Rust: a session on `wsh-server` belongs to the key that opened it. With a password login it belongs to the user. What changes:
+  - A second key of the same user, without options in `authorized_keys`, attaches and types as before. Only the key that opened the session grants, invites and shares.
+  - A key with any option needs the session's token, a grant or an invitation for the session of another key.
+  - A grant to a key with options must name its full fingerprint. A grant to a user name goes on working for keys without options and for password logins.
+  - In somebody else's session a key that may not open both a `pty` and an `exec` channel, or has a `command=`, only reads, whatever let it in. The attachment says `readonly`.
+  - A `read` grant only reads. For somebody who should type, grant `control`. Permissions other than `read`, `write` and `control` are refused.
+  - A guest invited with `control` may also rename and restart the session, as far as its own key allows.
+  - `revokeSessionAccess()` ends what is attached by the grant. Taking back an invitation does the same for the guest who came with it, for as long as the session lives.
+  - A grant names a user (letter for letter: `Bob` is not `bob`) or a key's full fingerprint (64 hex digits, capitals or not). Part of a fingerprint, or one written in another way (`SHA256:...`, with colons), is refused with an error. Taking back a grant that is not there gives an error too.
+- Node host: with the token of a session of another key, a key that may not open both a `pty` and an `exec` channel, or has a `command=`, only reads. The key that opened the session is not limited by this.
+- A key past its `expires` attaches to no session and resumes none, on both hosts, also with a login from before. What is attached already goes on.
+- npm: a range such as `^0.71.0` does not accept 0.72.0. Change it to `^0.72.0`.
+
+### Fixed
+
+- Rust: `RestartPty` works while somebody is attached: the session goes on with the new program, and everybody attached hears it (#433). It needs control of the session, keeps the environment of the session, and starts the `command=` of a key that has one.
+- Rust: channel numbers and uploads under way belong to their connection.
+- Rust: the session list shows the sessions that the login may attach to.
 
 ### Fixed
 
