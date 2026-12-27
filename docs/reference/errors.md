@@ -72,4 +72,5 @@ Thrown before any credential is sent ([Host key](server.md#host-key-fingerprint-
 | `enableE2E: opts.role must be 'initiator' or 'responder'` | pass `'initiator'` on the side that called `initiateE2E()` and `'responder'` on the other |
 | `peer stopped answering keepalive pings` (`onError`) | no pong within `pongTimeoutMs`; see [Keepalive](client.md#keepalive) |
 | `nothing could be sent for ...ms: the host has no room for more input, or is gone` (`onError`) | a command does not read its input and about 4 MiB wait for it, or the network is gone; see [Keepalive](client.md#keepalive) |
+| `wsh`: `timeout`, or `(wt: timeout; ws: timeout)`, for every address but `127.0.0.1` | often a firewall for outgoing connections on the client's machine: it holds a program that it does not know until somebody allows it, also when it dials the machine's own address. Allow `wsh` there. To tell: `nc -vz <host> <port>` connects to the server's TCP port while `wsh -t ws` does not (#461) |
 | `relay is full` | the relay has `maxPeers` peers registered; see [Relay and reverse mode](relay.md#relay--reverse-mode) |
