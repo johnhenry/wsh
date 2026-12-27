@@ -1798,8 +1798,9 @@ mod tests {
         let mgr = SessionManager::new(8, 3600, 3600);
         let id = session_with_output(&mgr, b"").await;
         let size = async || {
-            let size = |s: &mut Session| Ok(s.io.as_pty().unwrap().size());
-            mgr.with_session(&id, size).await.unwrap()
+            mgr.with_session(&id, |s| Ok(s.io.as_pty().unwrap().size()))
+                .await
+                .unwrap()
         };
         let (typing, _rx) = attachment(1, "control");
         let (reading, _rx2) = attachment(2, "readonly");
