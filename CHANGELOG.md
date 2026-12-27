@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Fixed
+
+- Rust: `wsh-server` could stop taking logins until it was started again, when a message for everybody in a session (end-to-end encryption, a suggestion) came at the same moment as its cleaning, once a minute, and as another client logged in or left.
+- Rust: a guest of a WISP tunnel (`wisp_tunnels`) that leaves while somebody outside does not read what it sent no longer holds up the other guests.
+- Rust: a WebTransport handshake that failed counts for the limits until its connection is gone, a few round trips later.
+- Node host: what a command left behind when its session was closed ends after 30 s also when the client stays connected and takes nothing at all. It was held up until that client disconnected.
+- `http-fetch` operator: a host has one share of `maxConcurrent` over all its connections, so that lookups it left behind on closed ones cannot use up the places of others. It is told by its host key when that is pinned or known, or by a name:
+  `operator.serve(client, { host })`, `operator.answer(channel, { host })`.
+- `http-fetch` operator and Node gateway: of a name with many addresses, the first 16 are tried. All of them are still checked first.
+
+## Unreleased
+
 ## 0.70.2 / Rust `rust-v0.35.1` (2026-12-27)
 
 ### Fixed
