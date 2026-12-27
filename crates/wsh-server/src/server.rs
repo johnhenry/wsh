@@ -515,6 +515,12 @@ impl WshServer {
         })
     }
 
+    /// Sends every client a `Shutdown` and closes its connection; whether there was one.
+    pub fn goodbye(&self) -> impl Fn() -> bool {
+        let shutdown_tx = self.shutdown_tx.clone();
+        move || shutdown_tx.send(()).is_ok()
+    }
+
     /// How long a connection may take, from the moment it is accepted, to complete its login
     /// (`[server] login_timeout_secs`, wsh #248); `None` = no deadline.
     fn login_timeout(&self) -> Option<std::time::Duration> {
@@ -2457,8 +2463,8 @@ impl WshServer {
     }
 
     /// Access the session manager.
-    pub fn sessions(&self) -> &SessionManager {
-        &self.sessions
+    pub fn sessions(&self) -> Arc<SessionManager> {
+        self.sessions.clone()
     }
 
     /// Access the MCP bridge.

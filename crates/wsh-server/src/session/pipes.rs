@@ -187,6 +187,30 @@ impl SessionIo {
         }
     }
 
+    /// Send the program what the end of a terminal sends: SIGHUP, and SIGCONT so that a stopped one gets it. On a terminal its process group and
+    /// the foreground one get it too. On pipes only the program does: its background jobs are in its group and go on without the server.
+    /// Returns its pid, if it is running.
+    pub fn hang_up(&self) -> Option<i32> {
+        let (pid, foreground) = match self {
+            SessionIo::Pty(p) => (p.pid(), p.foreground()),
+            SessionIo::Pipes(p) => (p.pid, None),
+        };
+        let pid = i32::try_from(pid?)
+            .ok()
+            .filter(|pid| super::signals::is_running(*pid))?;
+        for name in ["HUP", "CONT"] {
+            let signal = super::signals::parse_signal(name)?;
+            match self {
+                SessionIo::Pty(_) => super::signals::kill_group(pid, pid, signal),
+                SessionIo::Pipes(_) => super::signals::kill_group(0, pid, signal),
+            };
+            if let Some(group) = foreground.filter(|group| *group != pid) {
+                super::signals::kill_group(group, group, signal);
+            }
+        }
+        Some(pid)
+    }
+
     pub fn as_pty(&self) -> Option<&PtyHandle> {
         match self {
             SessionIo::Pty(p) => Some(p),

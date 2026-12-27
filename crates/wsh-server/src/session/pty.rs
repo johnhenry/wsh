@@ -24,6 +24,7 @@ pub struct PtyHandle {
     master: Arc<std::sync::Mutex<Box<dyn MasterPty + Send>>>,
     /// Child process handle.
     child: Arc<Mutex<Box<dyn portable_pty::Child + Send>>>,
+    pid: Option<u32>,
     /// Current terminal size.
     cols: u16,
     rows: u16,
@@ -111,6 +112,7 @@ impl PtyHandle {
             master_reader: Arc::new(Mutex::new(reader)),
             input,
             master: Arc::new(std::sync::Mutex::new(pair.master)),
+            pid: child.process_id(),
             child: Arc::new(Mutex::new(child)),
             cols,
             rows,
@@ -257,14 +259,18 @@ impl PtyHandle {
             .and_then(|c| c.process_id())
             .map(|p| p as i32)
             .unwrap_or(0);
-        let fg = self
-            .master
-            .lock()
-            .ok()
-            .and_then(|m| m.process_group_leader())
-            .unwrap_or(0);
-        let pgid = if fg > 1 { fg } else { pid };
-        super::signals::kill_group(pgid, pid, sig)
+        super::signals::kill_group(self.foreground().unwrap_or(pid), pid, sig)
+    }
+
+    /// The program's pid; it leads its session and its process group.
+    pub fn pid(&self) -> Option<u32> {
+        self.pid
+    }
+
+    /// The terminal's foreground process group.
+    pub fn foreground(&self) -> Option<i32> {
+        let master = self.master.lock().ok()?;
+        master.process_group_leader().filter(|group| *group > 1)
     }
 
     /// Get a clone of the reader Arc for use in spawned tasks.

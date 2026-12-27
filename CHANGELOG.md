@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Upgrading
+
+- Rust: `wsh-server` takes up to about 3 s to end after SIGTERM or SIGINT when a program does not end after its hangup, and about 0.2 s otherwise. A second signal ends it at once.
+
+### Fixed
+
+- Rust: `wsh-server` ends after SIGTERM and SIGINT whatever its programs do (#457). It stayed for as long as a program had a terminal without echo, as editors and other full-screen programs do, and at times with other terminals too.
+- Rust: programs have up to 2 s to end after the hangup, and the clients get their last output and exit code, then a `Shutdown`. The server was gone before that. A program on a terminal that ignores the hangup goes on without the server, as before. A command on pipes is ended with the server, also as
+  before; it now gets the hangup first.
+
 ## 0.73.0 / Rust `rust-v0.38.0` (2026-12-27)
 
 ### Upgrading
