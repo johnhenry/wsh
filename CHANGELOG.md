@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Upgrading
+
+- Rust: a session on `wsh-server` belongs to the key that opened it, no longer to the user name that a client gives. What changes:
+  - A key with any option in `authorized_keys` no longer reaches the sessions of another key by logging in under the same name. A second key without options still attaches and types; it can no longer grant, invite or share.
+  - A grant to a key with options must name its full fingerprint. A grant to a user name goes on working for keys without options and for password logins.
+  - In somebody else's session a key that may not open both a `pty` and an `exec` channel, or has a `command=`, only reads, whatever let it in. The attachment says `readonly`.
+  - A `read` grant only reads; before, it let the other one type. Permissions other than `read`, `write` and `control` are refused.
+  - `revokeSessionAccess()`, and taking back an invitation, end what is attached by them.
+- Node host: the token of a session lets a key such as the ones above only read as well. The key that opened the session is not limited by this.
+
+### Fixed
+
+- Rust: `RestartPty` works while somebody is attached: the session goes on with the new program, and everybody attached hears it (#433). It needs control of the session, keeps the environment of the session, and starts the `command=` of a key that has one.
+- Rust: channel numbers and uploads under way belong to their connection. A message with the number of another one's is ignored.
+- Rust: the session list shows the sessions that the login may attach to.
+
 ## 0.71.0 / Rust `rust-v0.36.0` (2026-12-27)
 
 ### Upgrading

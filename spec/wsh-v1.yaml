@@ -461,7 +461,7 @@ messages:
 
         Authorization is satisfied by EITHER a valid session token OR the
         caller already owning/having been granted access to the session
-        (see the server's check_session_access) -- token is optional and,
+        (see the server's session::access) -- token is optional and,
         if present but invalid, does not by itself cause rejection as long
         as ownership/ACL access checks out. This lets a principal who was
         granted access via SessionGrant (and so never received the
@@ -748,7 +748,10 @@ messages:
       code: 0x3e
       description: >
         Restart the PTY shell without killing the session.
-        Preserves session metadata and ring buffer.
+        Preserves session metadata, ring buffer and attachments, which
+        hear the new program.  Needs control of the session, and starts
+        what an Open by the same key would: a key's forced command runs
+        in place of the one named here.
       fields:
         session_id:
           type: string
@@ -2313,8 +2316,11 @@ messages:
     SessionGrant:
       code: 0x96
       description: >
-        Grant another principal access to a session.  The principal
-        must be an authenticated user on the server.
+        Grant another principal access to a session.  Only the owner of
+        the session may.  A user name counts for a login that proves it (a
+        password) or whose key has no options; a key with options is
+        named by its full fingerprint.  Nobody gets more than their own
+        key allows.
       fields:
         session_id:
           type: string
