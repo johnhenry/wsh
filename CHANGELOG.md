@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- Rust: a host that is connected to a relay (`wsh-server --enable-relay`) stays in the list of peers. It was taken out an hour after it had registered, also while it was in use, and nobody could connect to it until it registered again (#443).
+
 ## 0.70.2 / Rust `rust-v0.35.1` (2026-12-27)
 
 ### Fixed

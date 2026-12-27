@@ -661,7 +661,10 @@ impl WshServer {
                 }
 
                 gc_sessions.gc().await;
-                gc_registry.gc(3600).await;
+                {
+                    let senders = gc_peer_senders.read().await;
+                    gc_registry.retain(|id| senders.contains_key(&id)).await;
+                }
 
                 // GC expired guest tokens
                 {
@@ -3294,7 +3297,7 @@ impl WshServer {
                         supports_replay: e.supports_replay,
                         supports_echo: e.supports_echo,
                         supports_term_sync: e.supports_term_sync,
-                        last_seen: Some(e.last_seen.elapsed().as_secs()),
+                        last_seen: Some(e.registered_at.elapsed().as_secs()),
                         public_key: if e.public_key.is_empty() {
                             None
                         } else {
