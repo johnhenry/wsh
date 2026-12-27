@@ -519,6 +519,22 @@ describe('lookups of the system resolver', () => { // Node runs at most two at a
     assert.deepEqual([operator.running, operator.unsettled], [0, 0]);
   });
 
+  it('a request that ends by the time limit of the resolver, before its own, leaves the line too', async (t) => {
+    const { started, stuck } = systemResolver(t);
+    const { web, operator } = await setup({ lookup: undefined, headTimeoutMs: 300 }, await ok());
+    const first = web.fetch('http://slow1.example/').catch((e) => e.detail);
+    await eventually(() => started.length === 1, 'the first');
+    // Time jumps after the deadline was set, so that what is left of it is shorter than the request's own timer.
+    const { now } = Date; let n = 0;
+    t.mock.method(Date, 'now', () => now() + 50 * n++);
+    const waiting = Array.from({ length: 5 }, (_, i) => web.fetch(`http://b${i}.example/`).catch((e) => e.detail));
+    assert.deepEqual(await Promise.all([first, ...waiting]), Array(6).fill('timeout'));
+    stuck[0].resolve([{ address: A, family: 4 }]);
+    await eventually(() => operator.running + operator.unsettled === 0, 'every place');
+    await new Promise((r) => setTimeout(r, 50));
+    assert.deepEqual(started, ['slow1.example']);
+  });
+
   it('one that throws instead of rejecting does not hold up the next', async (t) => {
     let n = 0;
     t.mock.method(dns, 'lookup', () => { if (n++ < 2) throw new Error('x'); return Promise.resolve([{ address: A, family: 4 }]); });

@@ -191,10 +191,15 @@ export function createHttpFetchOperator(options = {}) {
     const line = lines.get(whose) ?? { busy: false, waiting: [] };
     lines.set(whose, line);
     return new Promise((resolve, reject) => {
-      const drop = () => { line.waiting.splice(line.waiting.indexOf(start), 1); reject(signal.reason); };
+      const drop = () => {
+        const i = line.waiting.indexOf(start);
+        if (i >= 0) line.waiting.splice(i, 1);
+        reject(signal.reason ?? new Ended('over'));
+      };
       const next = () => { line.busy = false; if (line.waiting.length) line.waiting.shift()(); else lines.delete(whose); };
       const start = () => {
         signal.removeEventListener('abort', drop);
+        place.leave = undefined;
         line.busy = true;
         const work = track(place, 'open', (async () => dns.lookup(name, { ...o, all: true, verbatim: true }))()); // rejects, also where `lookup` throws
         work.then(resolve, reject);
@@ -202,6 +207,7 @@ export function createHttpFetchOperator(options = {}) {
       };
       if (!line.busy) { start(); return; }
       line.waiting.push(start);
+      place.leave = drop; // `resolveChecked` has a time limit of its own: a request can end before its signal says so
       signal.addEventListener('abort', drop, { once: true });
     });
   }
@@ -329,6 +335,7 @@ export function createHttpFetchOperator(options = {}) {
       clearTimeout(headTimer);
       clearTimeout(timer);
       ctx.signal.removeEventListener('abort', onCancel);
+      place.leave?.();
       onStop();
       event.unsettled = unsettled();
       if (onEvent) { try { onEvent(Object.freeze(event)); } catch { /* an observer's error is not the operator's */ } }
