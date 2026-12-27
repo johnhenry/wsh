@@ -166,6 +166,11 @@ import * as nodePty from 'node-pty';
 createWshServer({ auth, pty: { spawn: nodePty.spawn, shell: '/bin/bash' } });
 ```
 
+A client that does not read holds the program up, as over `ssh`, and a program that does not read holds its client up. For `exec: true` and for
+`node-pty` the host sees to that. A runner of your own takes part by waiting for each `io.write()` (output that it does not wait for collects
+in memory) and, if it cannot take input at once, by returning a promise from its `onInput` callback. A pty of your own takes part with
+`pause()` and `resume()`, and by returning a promise from `write()`. Without `pause()` the client is ended once 32 MiB of output wait for it.
+
 ## Files
 
 `fs: { root, readOnly, maxFileBytes }` serves list, stat, read, write,

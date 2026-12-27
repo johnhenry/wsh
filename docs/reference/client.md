@@ -33,6 +33,9 @@ The client pings the host every `pingIntervalMs` (default 30000). If no pong has
 90000), checked at each ping, it stops pinging and calls `client.onError` with an `Error` (`peer stopped answering keepalive pings`).
 It does not close the connection itself; call `disconnect()` if you want it gone.
 
+A ping that cannot be sent, because the host has no room for more input (a command does not read it) or is gone, is not an unanswered one.
+After `pongTimeoutMs` of that `onError` is called once with `nothing could be sent`, and pings go on when there is room again.
+
 ```js
 const client = new WshClient({ pingIntervalMs: 10_000, pongTimeoutMs: 30_000 });
 ```

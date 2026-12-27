@@ -2,92 +2,92 @@
   "note": "Browser bundle budget: `npm run size -- --update` rewrites it. A bundle may exceed its gzip figure by 10% before the test fails.",
   "entries": {
     ".": {
-      "raw": 186245,
-      "gzip": 57692
+      "raw": 191119,
+      "gzip": 59501
     },
     "./memory": {
-      "raw": 268993,
-      "gzip": 85459
+      "raw": 286809,
+      "gzip": 92397
     },
     "./host": {
-      "raw": 143579,
-      "gzip": 47498
+      "raw": 149674,
+      "gzip": 50054
     },
     "./reverse": {
-      "raw": 256131,
-      "gzip": 80853
+      "raw": 265526,
+      "gzip": 84673
     },
     "./pipe-relay": {
       "raw": 8195,
       "gzip": 3430
     },
     "./testing": {
-      "raw": 292417,
-      "gzip": 93789
+      "raw": 319372,
+      "gzip": 103570
     },
     "./page": {
-      "raw": 373970,
-      "gzip": 120701
+      "raw": 392659,
+      "gzip": 128013
     },
     "./objects": {
-      "raw": 226867,
-      "gzip": 70970
+      "raw": 232162,
+      "gzip": 72983
     },
     "./objects-types": {
-      "raw": 10487,
-      "gzip": 4340
+      "raw": 10892,
+      "gzip": 4507
     },
     "./capabilities": {
-      "raw": 10845,
-      "gzip": 3874
+      "raw": 11117,
+      "gzip": 4012
     },
     "./identity": {
-      "raw": 16026,
-      "gzip": 5848
+      "raw": 16150,
+      "gzip": 5914
     },
     "./http-fetch": {
       "raw": 11398,
-      "gzip": 4830
+      "gzip": 4831
     },
     "./duplex": {
-      "raw": 160652,
-      "gzip": 49813
+      "raw": 165528,
+      "gzip": 51615
     },
     "./address-guard": {
       "raw": 10340,
       "gzip": 4048
     },
     "./gateway": {
-      "raw": 63495,
-      "gzip": 20259
+      "raw": 64578,
+      "gzip": 20664
     },
     "./relay-policy": {
-      "raw": 15740,
-      "gzip": 6209
+      "raw": 15810,
+      "gzip": 6291
     },
     "./wisp (createRelayGuard, createWispServer only)": {
-      "raw": 41148,
-      "gzip": 14972
+      "raw": 43915,
+      "gzip": 16239
     },
     "./testing (encodeRecord only)": {
-      "raw": 1887,
-      "gzip": 938
+      "raw": 1906,
+      "gzip": 950
     },
     ". (generateKeyPair only)": {
       "raw": 542,
       "gzip": 396
     },
     ". (WshClient only)": {
-      "raw": 156334,
-      "gzip": 48112
+      "raw": 161210,
+      "gzip": 50019
     },
     "./address-guard (isPublicAddress only)": {
       "raw": 3144,
       "gzip": 1333
     },
     "./host (createConnectionFactory only)": {
-      "raw": 117791,
-      "gzip": 38762
+      "raw": 123551,
+      "gzip": 41131
     }
   }
 }

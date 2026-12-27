@@ -177,6 +177,10 @@ pub fn start_listener_on(
         loop {
             match tcp_listener.accept().await {
                 Ok((stream, addr)) => {
+                    // As sshd: a client that is gone without a word is noticed in the end, on the system's schedule (2 hours by default).
+                    if let Err(e) = socket2::SockRef::from(&stream).set_keepalive(true) {
+                        debug!(remote = %addr, error = %e, "no TCP keepalive");
+                    }
                     let tx = tx.clone();
                     let wisp_guest_tx = wisp_guest_tx.clone();
                     let wisp_connect_tx = wisp_connect_tx.clone();

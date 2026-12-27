@@ -62,6 +62,20 @@ pub enum AnyTransport {
 pub struct TestTransport;
 
 impl AnyTransport {
+    /// What writes to the control stream without the transport itself, so that a write that waits for room does not keep
+    /// anybody from reading. `None`: write through the transport.
+    pub(crate) fn control_writer(
+        &self,
+    ) -> Option<(
+        std::sync::Arc<wsh_core::qmux_connection::QMuxConnection>,
+        u64,
+    )> {
+        match self {
+            Self::WebSocket(ws) => Some(ws.control_writer()),
+            _ => None,
+        }
+    }
+
     pub async fn send_control(&mut self, data: &[u8]) -> WshResult<()> {
         match self {
             Self::WebSocket(s) => s.send_control(data).await,

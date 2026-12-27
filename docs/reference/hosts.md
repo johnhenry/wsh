@@ -33,7 +33,8 @@ no gateway). Not available in memory: the unix-socket part of `gateway`, `relay`
 **Injected backends**, shaped like the Node host's, so a page can be a real host (#114):
 
 - `pty: { spawn, shell?, cwd?, env?, term? }` -- `spawn` is `node-pty`'s `spawn(file, args, { name, cols, rows, cwd, env })`
-  or anything shaped like it, returning `{ onData(cb), onExit(cb), write(data), resize(cols, rows), kill(signal?) }`.
+  or anything shaped like it, returning `{ onData(cb), onExit(cb), write(data), resize(cols, rows), kill(signal?) }`, and `pause()` and `resume()` if it can
+  stop while a client does not read.
   `write` receives a `Uint8Array` (there is no `Buffer` in a browser, and none is needed anywhere in the host). `shell` is
   the `file` your `spawn` is called with (default `/bin/sh`).
 - `fs: { operate, readWhole, writeWhole, writeAt, openRange?, maxFileBytes? }` -- an object of operations, **not** a root path

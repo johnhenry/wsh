@@ -78,6 +78,9 @@ class QMuxStream {
   #resetErrorCode = null;
   #outOfOrderChunks = new Map(); // offset -> data, for frames that arrive with gaps (shouldn't happen over an in-order transport, but guarded)
 
+  /** Bytes the application has received and not used yet ({@link hold}): the peer gets no room for them. */
+  #held = 0;
+
   onData = null;   // (Uint8Array) => void -- in-order delivery
   onEnd = null;     // () => void -- clean FIN, all data delivered
   onReset = null;  // (errorCode) => void -- peer aborted (after any reliable prefix delivered)
@@ -298,6 +301,24 @@ class QMuxStream {
   // ── Flow control (receive side) ─────────────────────────────────
 
   /**
+   * The application has `bytes` of what it received still to use: the peer is given room for them only when they are let go with `release()`.
+   * Without it, bytes count as used when `onData` returns.
+   */
+  hold(bytes) { this.#held += bytes; }
+
+  /** `bytes` that were held are used. */
+  release(bytes) {
+    this.#held -= bytes;
+    this.#maybeGrantMoreWindow();
+  }
+
+  /** How far the peer may be ahead of what was used. A larger one is told to the peer with the next data. With more `parts` it is topped up sooner. */
+  setReceiveWindow(bytes, parts = 2) { this.#recvWindow = bytes; this.#windowParts = parts; }
+
+  /** The window is topped up once one of so many parts of it is used. */
+  #windowParts = 1 / WINDOW_UPDATE_THRESHOLD;
+
+  /**
    * Handle an inbound STREAM frame's payload for this stream. Delivers
    * data to onData in order (the underlying transport is already
    * in-order, so out-of-order arrival here would itself be a protocol
@@ -365,9 +386,11 @@ class QMuxStream {
    */
   #maybeGrantMoreWindow() {
     this.#maybeCompleteReset();
-    const remaining = this.#recvWindowGranted - this.#recvBufferedUpTo;
-    if (remaining <= this.#recvWindow * (1 - WINDOW_UPDATE_THRESHOLD)) {
-      const newLimit = this.#recvBufferedUpTo + this.#recvWindow;
+    if (this.#recvState !== RECV_STATE.RECV) return;
+    const used = this.#recvBufferedUpTo - this.#held;
+    const remaining = this.#recvWindowGranted - used;
+    if (remaining <= this.#recvWindow * (1 - 1 / this.#windowParts)) {
+      const newLimit = used + this.#recvWindow;
       this.#recvWindowGranted = newLimit;
       this.#conn._sendFrame(encodeMaxStreamData({ streamId: this.id, maxStreamData: newLimit }), 0);
     }
