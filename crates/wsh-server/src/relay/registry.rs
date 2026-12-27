@@ -78,8 +78,6 @@ pub struct PeerEntry {
     pub record_signature: Vec<u8>,
     /// When the peer registered.
     pub registered_at: Instant,
-    /// Last heartbeat / activity.
-    pub last_seen: Instant,
     /// Opaque connection handle (index into an internal connection table).
     pub connection_id: u64,
 }
@@ -142,7 +140,6 @@ impl PeerRegistry {
             }
         };
 
-        let now = Instant::now();
         let entry = PeerEntry {
             fingerprint: fingerprint.clone(),
             username: username.clone(),
@@ -156,8 +153,7 @@ impl PeerRegistry {
             public_key: metadata.public_key,
             seq: metadata.seq,
             record_signature: metadata.record_signature,
-            registered_at: now,
-            last_seen: now,
+            registered_at: Instant::now(),
             connection_id: conn_id,
         };
 
@@ -193,14 +189,6 @@ impl PeerRegistry {
         self.peers.read().await.get(fingerprint).cloned()
     }
 
-    /// Touch a peer's last_seen timestamp.
-    pub async fn touch(&self, fingerprint: &str) {
-        let mut peers = self.peers.write().await;
-        if let Some(entry) = peers.get_mut(fingerprint) {
-            entry.last_seen = Instant::now();
-        }
-    }
-
     /// List all registered peers.
     pub async fn list(&self) -> Vec<PeerEntry> {
         let peers = self.peers.read().await;
@@ -217,29 +205,18 @@ impl PeerRegistry {
         }
     }
 
-    /// Remove peers that have been idle for more than `max_idle_secs`.
-    pub async fn gc(&self, max_idle_secs: u64) -> Vec<String> {
+    /// Remove the registrations whose connection is not there any more, should its end not have removed them. However old
+    /// one is, it stays while the host is connected: a host registers once.
+    pub async fn retain(&self, is_connected: impl Fn(u64) -> bool) {
         let mut peers = self.peers.write().await;
-        let mut removed = Vec::new();
-
+        let mut index = self.index.write().await;
         peers.retain(|fp, entry| {
-            if entry.last_seen.elapsed().as_secs() > max_idle_secs {
-                removed.push(fp.clone());
-                false
-            } else {
-                true
-            }
-        });
-
-        if !removed.is_empty() {
-            let mut index = self.index.write().await;
-            for fp in &removed {
+            let stays = is_connected(entry.connection_id);
+            if !stays {
                 index.remove(fp);
             }
-            debug!(count = removed.len(), "GC removed idle peers");
-        }
-
-        removed
+            stays
+        });
     }
 
     /// Number of registered peers.
@@ -251,6 +228,19 @@ impl PeerRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_registration_stays_as_long_as_its_connection() {
+        let registry = PeerRegistry::new();
+        let here = registry.register("fp1".into(), "a".into(), vec![]).await;
+        registry.register("fp2".into(), "b".into(), vec![]).await;
+        for _ in 0..2 {
+            registry.retain(|id| id == here).await;
+            assert_eq!(registry.count().await, 1);
+            assert!(registry.resolve("fp1").await.is_some());
+            assert!(registry.resolve("fp2").await.is_none());
+        }
+    }
 
     #[tokio::test]
     async fn a_peer_that_registers_again_is_listed_and_found_whenever_its_old_connection_ends() {
