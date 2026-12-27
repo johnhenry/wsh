@@ -59,8 +59,8 @@ wsh --version
 **From source** with a Rust toolchain, from a tag (the lockfile is committed, so use `--locked`):
 
 ```sh
-cargo install --git https://github.com/johnhenry/wsh --tag rust-v0.33.0 --locked wsh-cli      # installs `wsh`
-cargo install --git https://github.com/johnhenry/wsh --tag rust-v0.33.0 --locked wsh-server   # installs `wsh-server`
+cargo install --git https://github.com/johnhenry/wsh --tag rust-v0.35.1 --locked wsh-cli      # installs `wsh`
+cargo install --git https://github.com/johnhenry/wsh --tag rust-v0.35.1 --locked wsh-server   # installs `wsh-server`
 ```
 
 Or clone the repository and run `cargo build --release -p wsh-cli -p wsh-server`; the binaries are in `target/release/`.

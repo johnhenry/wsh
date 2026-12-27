@@ -59,6 +59,13 @@ export function rustTagProblems(file, text, workspaceVersion, forbid = false) {
   return problems;
 }
 
+/** Commands that install a release by its tag, and name another one than the workspace version: a reader would get an old release. */
+export function installTagProblems(file, text, workspaceVersion) {
+  return [...text.matchAll(/(?:--tag\s+|\b(?:WSH_VERSION|TAG)=)rust-v(\d+\.\d+\.\d+)/g)]
+    .filter((m) => m[1] !== workspaceVersion)
+    .map((m) => `${file}: "${m[0]}" does not install rust-v${workspaceVersion}`);
+}
+
 /** Long flags a `--help` text lists, one per option line. */
 export function helpFlags(help) {
   return [...new Set([...help.matchAll(/^\s+(?:-\w,\s+)?(--[\w-]+)/gm)].map((m) => m[1]))].filter((f) => f !== '--help');
@@ -161,6 +168,12 @@ describe('the Rust version', () => {
     const problems = [...rustTagProblems('README.md', read('README.md'), workspace, true)];
     for (const f of docsFiles().filter((x) => x !== 'README.md')) problems.push(...rustTagProblems(f, read(f), workspace));
     assert.deepEqual(problems, []);
+  });
+
+  it('the commands that install a release name the current one', () => {
+    const problems = ['scripts/install.sh', ...docsFiles()].flatMap((f) => installTagProblems(f, read(f), workspace));
+    assert.deepEqual(problems, []);
+    assert.equal(installTagProblems('a.md', 'cargo install --tag rust-v0.32.0; TAG=rust-v0.32.0; WSH_VERSION=rust-v0.33.0; since rust-v0.1.0', '0.33.0').length, 2);
   });
 
   it('a hard-coded tag is caught in the README and a future tag anywhere', () => {

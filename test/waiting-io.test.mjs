@@ -172,14 +172,22 @@ describe('what a command started ends with its session', () => {
   it('and nothing keeps the host running once the command has ended, although its client took nothing', async () => {
     const timers = () => process.getActiveResourcesInfo().filter((r) => r === 'Timeout').length;
     const before = timers();
-    await Promise.all(Array.from({ length: 20 }, async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'wsh-left-'));
+    const aborts = Array.from({ length: 20 }, (_, i) => {
       const abort = new AbortController();
       const io = { env: {}, signal: abort.signal, onInput() {}, onInputEnd() {}, onSignal() {}, write: () => new Promise(() => {}) };
-      await spawnRunner()('head -c 300000 /dev/zero', io);
-      abort.abort();
-    }));
+      // Whether its pipes end is up to the system: the last of the output may be held up for good.
+      void spawnRunner()(`head -c 300000 /dev/zero; echo $$ > ${dir}/${i}`, io);
+      return abort;
+    });
+    const pid = (i) => { try { return Number(readFileSync(path.join(dir, String(i)), 'utf8')); } catch { return 0; } };
+    await until('all have ended', () => aborts.every((_, i) => pid(i) > 0 && gone(pid(i))));
     await sleep(100);
-    assert.equal(timers(), before);
+    for (const abort of aborts) abort.abort();
+    await sleep(100);
+    const left = timers();
+    rmSync(dir, { recursive: true, force: true });
+    assert.equal(left, before);
   });
 });
 

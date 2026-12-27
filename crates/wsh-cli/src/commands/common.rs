@@ -651,6 +651,18 @@ pub fn apply_identity_policy(config: &mut ConnectConfig) {
     };
 }
 
+/// How the refusal of a host key nobody was asked about starts.
+const AUTHENTICITY: &str = "the authenticity of host";
+
+/// Whether a connection ended because the host's key is not known and was not accepted.
+fn is_unknown_host_key(err: &wsh_client::WshError) -> bool {
+    match err {
+        wsh_client::WshError::HostKeyUnknown { .. } => true,
+        wsh_client::WshError::Other(message) => message.starts_with(AUTHENTICITY),
+        _ => false,
+    }
+}
+
 /// Dial with the first-use rule of `StrictHostKeyChecking=ask`: a host key never seen before is
 /// shown and needs a yes -- typed at a terminal, or `--accept-new-host-key` for scripts. Without
 /// either the connection is refused before any credential is sent. A changed key never gets a
@@ -681,7 +693,7 @@ pub async fn connect_checked(
             }
         } else {
             return Err(wsh_client::WshError::Other(format!(
-                "the authenticity of host '{host}' cannot be established: its host key has \
+                "{AUTHENTICITY} '{host}' cannot be established: its host key has \
                  fingerprint {fingerprint} and is not in known_hosts. Check the fingerprint, then \
                  connect with --accept-new-host-key to trust it (or run wsh at a terminal to be asked)"
             )));
@@ -768,7 +780,14 @@ pub async fn connect_client_with(
                 crate::commands::share::start_configured(&client).await?;
                 return Ok(client);
             }
-            Err(err) => errors.push(format!("{label}: {err}")),
+            Err(err) => {
+                // The person said no, or a script was told how to say yes: another transport is the same question.
+                let answered = is_unknown_host_key(&err);
+                errors.push(format!("{label}: {err}"));
+                if answered {
+                    break;
+                }
+            }
         }
     }
 

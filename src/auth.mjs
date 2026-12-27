@@ -4,10 +4,11 @@
  */
 
 import { PROTOCOL_VERSION } from './messages.mjs';
+import { generateCurveKey, isRefusedKey } from './generate-key.mjs';
 
 // ── Capability detection ──────────────────────────────────────────────
 
-/** @type {Promise<boolean>|null} Memoized: the answer cannot change at runtime. */
+/** @type {Promise<boolean>|null} Memoized: the answer cannot change at runtime. Not kept when the keys were only refused. */
 let ed25519Support = null;
 
 /**
@@ -40,9 +41,10 @@ export async function isEd25519Supported() {
   if (ed25519Support === null) {
     ed25519Support = (async () => {
       try {
-        await crypto.subtle.generateKey('Ed25519', false, ['sign', 'verify']);
+        await generateCurveKey('Ed25519', false, ['sign', 'verify']);
         return true;
-      } catch {
+      } catch (err) {
+        if (isRefusedKey(err)) ed25519Support = null; // says nothing about the runtime: the next call asks again
         return false;
       }
     })();
@@ -63,7 +65,7 @@ export async function isEd25519Supported() {
  */
 export async function generateKeyPair(extractable = false) {
   try {
-    return await crypto.subtle.generateKey('Ed25519', extractable, ['sign', 'verify']);
+    return await generateCurveKey('Ed25519', extractable, ['sign', 'verify']);
   } catch (err) {
     // The platform's own message is typically "Unrecognized name" or a
     // bare "Type error", neither of which says which algorithm, which
