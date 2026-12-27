@@ -663,6 +663,18 @@ fn is_unknown_host_key(err: &wsh_client::WshError) -> bool {
     }
 }
 
+/// Whether the host refused the login for a reason that is the same over every transport, such as a key that is not authorized.
+/// A required channel binding is not: WebTransport has none to offer. Nor is a login that took too long.
+fn is_refused_everywhere(err: &wsh_client::WshError) -> bool {
+    match err {
+        wsh_client::WshError::LoginRefused(reason) => {
+            !reason.contains("channel binding required")
+                && !reason.contains("login was not completed")
+        }
+        _ => false,
+    }
+}
+
 /// Dial with the first-use rule of `StrictHostKeyChecking=ask`: a host key never seen before is
 /// shown and needs a yes -- typed at a terminal, or `--accept-new-host-key` for scripts. Without
 /// either the connection is refused before any credential is sent. A changed key never gets a
@@ -782,7 +794,8 @@ pub async fn connect_client_with(
             }
             Err(err) => {
                 // The person said no, or a script was told how to say yes: another transport is the same question.
-                let answered = is_unknown_host_key(&err);
+                // A host that refused the login has answered too, and one more attempt counts towards its limit of attempts.
+                let answered = is_unknown_host_key(&err) || is_refused_everywhere(&err);
                 errors.push(format!("{label}: {err}"));
                 if answered {
                     break;
@@ -941,6 +954,30 @@ fn transport_label(url: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_login_the_host_refused_is_tried_again_only_when_another_transport_can_change_the_answer() {
+        use wsh_client::WshError::{AuthFailed, LoginRefused, Timeout};
+        for reason in [
+            "authentication failed: key not authorized",
+            "invalid password",
+            "rate limited: too many auth attempts",
+        ] {
+            assert!(is_refused_everywhere(&LoginRefused(reason.into())));
+        }
+        for reason in [
+            "authentication failed: channel binding required: the signature is not bound to this connection",
+            "the login was not completed in time (login-timeout)",
+            "the login was not completed within 10000 ms of the connection",
+        ] {
+            assert!(!is_refused_everywhere(&LoginRefused(reason.into())), "{reason}");
+        }
+        // The client itself did not go on, or nobody answered.
+        assert!(!is_refused_everywhere(&AuthFailed(
+            "channel binding required but not available".into()
+        )));
+        assert!(!is_refused_everywhere(&Timeout));
+    }
 
     // ── WebTransport certificate flags ────────────────────────────────
 

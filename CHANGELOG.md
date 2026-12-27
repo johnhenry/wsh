@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Rust: `wsh` does not try a key or a password again over WebSocket that the host refused over WebTransport. It used two of the five login attempts that `wsh-server` allows in a minute (#410). A login that was refused for want of a channel binding, or that took
+  too long, is still tried over WebSocket. In `wsh-client`, a login that the host refused is now `WshError::LoginRefused`; `AuthFailed` is a login that the client itself did not go on with.
+
 ## 0.72.0 / Rust `rust-v0.37.0` (2026-12-27)
 
 ### Upgrading

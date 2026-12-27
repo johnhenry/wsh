@@ -12,6 +12,11 @@ pub enum WshError {
     #[error("authentication failed: {0}")]
     AuthFailed(String),
 
+    /// The host answered the login with `AuthFail`. [`WshError::AuthFailed`] on a client is the other case: the client itself
+    /// did not go on.
+    #[error("authentication failed: {0}")]
+    LoginRefused(String),
+
     #[error("unknown key: {0}")]
     UnknownKey(String),
 

@@ -139,6 +139,18 @@ describe('the Rust wsh logs in over WebTransport', () => {
     assert.deepEqual([paused.code, paused.raw.length, paused.raw.equals(bytes)], [0, bytes.length, true], paused.stderr);
   }));
 
+  // `wsh-server` allows five login attempts in a minute from one address (#410).
+  it('a key that the host refuses is tried once, so five commands are five attempts', async () => withServer(async (hash, port, target) => {
+    execFileSync(WSH_BIN, ['keygen', 'stranger'], { env, stdio: 'ignore' });
+    for (let i = 0; i < 5; i++) {
+      const r = await wsh(hash, ['-i', 'stranger', '-p', port, target, 'true']);
+      assert.notEqual(r.code, 0);
+      assert.match(r.stderr, /key not authorized/);
+      assert.doesNotMatch(r.stderr, /across transports|rate limited/);
+    }
+    assert.match((await wsh(hash, ['-i', 'stranger', '-p', port, target, 'true'])).stderr, /rate limited/);
+  }));
+
   it('a host key that is not accepted ends it: WebSocket is not tried with the same question', { skip: skipNpm }, async () => {
     const cert = generateSelfSignedCertificate();
     const server = createWshServer({ auth: { authorizedKeys }, hostKey: true, exec: true, webTransport: { cert: cert.cert, privKey: cert.privKey, path: '/' } });
