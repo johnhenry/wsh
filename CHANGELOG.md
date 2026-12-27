@@ -7,6 +7,8 @@
 - Rust: `wsh` and `wsh-client` can log in over WebTransport (`-t wt`, `https://`). Every control message went out with its length prefix twice, so a host could read none of them and the
   login ended in a timeout or an error, in every release up to now. Without `-t`, `wsh` tried WebTransport first and fell back to WebSocket, which hid it (#407). While a control message waits to go out, what the host sends is read, so that
   a command with much input and output (`wsh host cat < file`) does not stop with both sides waiting. A quiet connection stays: it was dropped after 30 s, and so was output whose reader pauses that long (`| less`). `wsh` stops when a new host key is not accepted, and does not ask again for WebSocket.
+- In WebKit on Linux, which refuses a single Ed25519 or X25519 key now and then ([WebKit bug 307095](https://bugs.webkit.org/show_bug.cgi?id=307095)), a key is tried up to five times (#435): in `generateKeyPair()`, `isEd25519Supported()`, `initiateE2E()` and the
+  host's side of an end-to-end encrypted session. `isEd25519Supported()` no longer keeps a `false` that comes only from such refusals.
 
 ## 0.70.2 / Rust `rust-v0.35.1` (2026-12-27)
 

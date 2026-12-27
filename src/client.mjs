@@ -44,6 +44,7 @@ import {
 } from './messages.mjs';
 import { resolveSigner, signChallengeWith, signPeerRecordWith, verifyPeerRecord, importPublicKeyRaw, fingerprint as computeFingerprint } from './auth.mjs';
 import { generateMlKemKeyPair, mlKemEncapsulate, mlKemDecapsulate } from './mlkem.mjs';
+import { generateCurveKey } from './generate-key.mjs';
 import { compareBytes, combineHybridSecret, verifyKeyExchangeSignature, initiatorTranscript } from './e2e-exchange.mjs';
 import { OPERATOR_PROOF_FEATURE, E2E_SEALED_FEATURE, GATEWAY_LOSSLESS_SIGNED_FEATURE, verifyReverseChallenge, createOperatorProof } from './operator-proof.mjs';
 import { SealedBridge } from './bridge-seal.mjs';
@@ -2576,7 +2577,7 @@ export class WshClient {
 
     // Generate ephemeral X25519 key pair (and, for hybrid, a fresh
     // ML-KEM-768 key pair too).
-    const ephemeral = await crypto.subtle.generateKey(
+    const ephemeral = await generateCurveKey(
       { name: 'X25519' },
       false,
       ['deriveBits']
