@@ -58,24 +58,24 @@ fn winding_down(elapsed: Duration) -> Duration {
     (elapsed * 9).clamp(WINDING_DOWN, WINDING_DOWN_AT_MOST)
 }
 
-/// The handshakes in progress, by address.
+/// How many of something there are at the moment, by address: handshakes in progress, or connections that are over ([`LastReads`]).
 #[derive(Clone, Default)]
-struct Handshakes(Arc<Mutex<HashMap<IpAddr, usize>>>);
+struct Places(Arc<Mutex<HashMap<IpAddr, usize>>>);
 
 /// What to do with a new connection.
 enum Answer {
-    /// Go on; it counts until this is dropped.
-    Accept(Handshake),
+    /// Go on; the handshake counts until this is dropped.
+    Accept(Place),
     Retry,
     Refuse,
 }
 
-struct Handshake {
-    all: Handshakes,
+struct Place {
+    all: Places,
     from: IpAddr,
 }
 
-impl Handshakes {
+impl Places {
     fn by_address(&self) -> MutexGuard<'_, HashMap<IpAddr, usize>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -92,14 +92,68 @@ impl Handshakes {
             return Answer::Refuse;
         }
         by_address.insert(from, of_this + 1);
-        Answer::Accept(Handshake {
+        Answer::Accept(Place {
             all: self.clone(),
             from,
         })
     }
 }
 
-impl Drop for Handshake {
+/// Connections at once that are over for the host and wait until the client has read the last message, such as the refusal of a login. Past it
+/// they are closed at once, and that message can get lost.
+const MAX_LAST_READS: usize = 64;
+/// The part of [`MAX_LAST_READS`] that one address can have.
+const MAX_LAST_READS_PER_ADDRESS: usize = 8;
+/// How long a client has to read the last message and close; then the host closes. Long enough for a lost packet to be sent again.
+const LAST_READ: Duration = Duration::from_secs(1);
+
+/// Refused connections waiting for their answer to be read are limited: this counts them.
+#[derive(Default)]
+pub struct LastReads(Places);
+
+/// A connection that stays open until this is dropped, also when the host is done with it. It counts as a session until then, not for
+/// [`MAX_UNFINISHED`].
+pub struct LastRead {
+    connection: wtransport::Connection,
+    from: IpAddr,
+    _session: Option<Arc<()>>,
+}
+
+impl WebTransportConnection {
+    pub fn last_read(&self) -> LastRead {
+        LastRead {
+            connection: self.connection.clone(),
+            from: self.remote_addr.ip(),
+            _session: self._session.clone(),
+        }
+    }
+}
+
+impl LastReads {
+    /// Dropping the last handle of a connection closes it and discards what was not sent yet. This waits until the client, which has read the
+    /// last message then, closes it; `None` when too many wait already.
+    pub fn wait(&self, last: LastRead) -> Option<impl std::future::Future<Output = ()>> {
+        let from = network(last.from);
+        let mut by_address = self.0.by_address();
+        let of_this = by_address.get(&from).copied().unwrap_or(0);
+        if by_address.values().sum::<usize>() >= MAX_LAST_READS
+            || of_this >= MAX_LAST_READS_PER_ADDRESS
+        {
+            return None;
+        }
+        by_address.insert(from, of_this + 1);
+        let place = Place {
+            all: self.0.clone(),
+            from,
+        };
+        Some(async move {
+            let _ = tokio::time::timeout(LAST_READ, last.connection.closed()).await;
+            drop((last, place));
+        })
+    }
+}
+
+impl Drop for Place {
     fn drop(&mut self) {
         let mut by_address = self.all.by_address();
         if let Some(n) = by_address.get_mut(&self.from) {
@@ -156,7 +210,7 @@ pub async fn start_listener(
     let listener_endpoint = endpoint.clone();
 
     tokio::spawn(async move {
-        let handshakes = Handshakes::default();
+        let handshakes = Places::default();
         let sessions = Arc::new(());
         loop {
             let incoming = listener_endpoint.accept().await;
@@ -274,7 +328,7 @@ mod tests {
         text.parse().unwrap()
     }
 
-    fn accepted(answer: Answer) -> Handshake {
+    fn accepted(answer: Answer) -> Place {
         match answer {
             Answer::Accept(handshake) => handshake,
             Answer::Retry => panic!("retry"),
@@ -284,7 +338,7 @@ mod tests {
 
     #[test]
     fn handshakes_in_progress_are_limited_in_all_and_for_an_address() {
-        let all = Handshakes::default();
+        let all = Places::default();
         let mut held: Vec<_> = (0..HANDSHAKES_WITHOUT_RETRY)
             .map(|_| accepted(all.start(ip("192.0.2.1"), false)))
             .collect();
@@ -339,6 +393,49 @@ mod tests {
             .with_no_cert_validation()
             .build();
         Endpoint::client(config).unwrap()
+    }
+
+    #[tokio::test]
+    async fn refused_connections_that_wait_are_limited_and_new_clients_get_in() {
+        let (endpoint, mut connections) = listener().await;
+        let url = format!(
+            "https://127.0.0.1:{}/",
+            endpoint.local_addr().unwrap().port()
+        );
+        let clients = client();
+        let mut open = Vec::new();
+        let mut over = Vec::new();
+        for _ in 0..MAX_LAST_READS + 1 {
+            open.push(clients.connect(&url).await.unwrap());
+            over.push(connections.recv().await.unwrap());
+        }
+        let last_reads = LastReads::default();
+        let last = |n: usize, from: &str| {
+            let mut last = over[n].last_read();
+            last.from = ip(from);
+            last_reads.wait(last)
+        };
+        // One address has its part only, all /64 of it.
+        let mut waiting: Vec<_> = (0..MAX_LAST_READS_PER_ADDRESS)
+            .map(|n| last(n, &format!("2001:db8::{n:x}")).unwrap())
+            .collect();
+        assert!(last(MAX_LAST_READS, "2001:db8::ffff").is_none());
+        for n in waiting.len()..MAX_LAST_READS {
+            waiting.push(last(n, &format!("192.0.2.{n}")).unwrap());
+        }
+        assert!(last(MAX_LAST_READS, "198.51.100.1").is_none());
+
+        // The share is full, and nobody reads: a new client gets in.
+        open.push(clients.connect(&url).await.unwrap());
+        assert!(connections.recv().await.is_some());
+
+        // Nobody closes either: after a while the host does.
+        drop(over);
+        futures_util::future::join_all(waiting).await;
+        assert!(last_reads.0.by_address().is_empty());
+        for connection in &open[..MAX_LAST_READS] {
+            connection.closed().await;
+        }
     }
 
     /// Starts connections to `server` that never hear its answers. Gives back how many were answered with a Retry.
