@@ -19,7 +19,7 @@
   host it is), and a request that ends while it waits asks nothing. When two or more hosts have slow lookups, others can still time out. A `lookup` of your own is asked at once, as before.
 - Rust: `wsh` does not try a key again over WebSocket that the host refused over WebTransport. It used two of the five login attempts that `wsh-server` allows in a minute (#410). A login that was refused for its signature or for want of a channel binding, or that
   took too long, is still tried over WebSocket.
-- Rust: over WebTransport, `wsh-server` often closed the connection before the refusal of a login was sent. The client saw a broken connection. It now waits up to a second for the client to have read it. With an older `wsh-server` the refusal can
+- Rust: over WebTransport, `wsh-server` often closed the connection before the refusal of a login was sent. The client saw a broken connection. It now waits up to a second for the client to have read it. Refused connections waiting for their answer to be read are limited to 64, and to 8 from one address; above that the server closes at once, as before. With an older `wsh-server` the refusal can
   still get lost, and `wsh` then tries WebSocket too.
 - Rust: `Resize` changes the size of the terminal on `wsh-server`, and the program hears it (`SIGWINCH`). Until now a session kept the size it was opened with (#432). When several clients are attached, the last size that one of them asked for counts for all; a client that only
   reads changes nothing. A restarted program gets the last size.
