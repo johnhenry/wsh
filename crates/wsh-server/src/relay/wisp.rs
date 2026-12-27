@@ -238,7 +238,15 @@ impl WispGuestSession {
                 WISP_DATA => {
                     let tx = self.reverse_streams.read().await.get(&stream_id).cloned();
                     if let Some(tx) = tx {
-                        let _ = tx.send(ReverseEvent::Data(frame.payload)).await;
+                        // Never wait here: one bridge whose external reader does not take what the guest sends must not
+                        // stop the guest's loop, which serves every other stream and answers the pings. With no room the
+                        // reader has not kept up; its stream ends, and the guest's tunnel goes on.
+                        if tx.try_send(ReverseEvent::Data(frame.payload)).is_err() {
+                            if let Some(tx) = self.reverse_streams.write().await.remove(&stream_id)
+                            {
+                                let _ = tx.try_send(ReverseEvent::Closed);
+                            }
+                        }
                     }
                 }
                 WISP_CLOSE => {
@@ -481,6 +489,39 @@ mod tests {
     }
 
     /// A guest that leaves while somebody does not read what it sent holds up nobody else.
+    #[tokio::test]
+    async fn one_bridge_whose_reader_stops_does_not_hold_up_the_guests_other_bridges() {
+        let (to_guest, _frames) = mpsc::channel(4);
+        let session = WispGuestSession::new("one".into(), to_guest);
+        let (stuck_id, mut stuck) = session.open_reverse(80).await;
+        let (live_id, mut live) = session.open_reverse(81).await;
+
+        // Nobody reads `stuck`. Far more than its queue of 64 arrives on it.
+        let flood = async {
+            for _ in 0..1000 {
+                let data = encode_frame(WISP_DATA, stuck_id, b"x");
+                session.handle_incoming(decode_frame(&data).unwrap()).await;
+            }
+            // The other bridge is served the whole time.
+            let data = encode_frame(WISP_DATA, live_id, b"y");
+            session.handle_incoming(decode_frame(&data).unwrap()).await;
+        };
+        // handle_incoming never waits for the reader that stopped: all of it is done at once.
+        tokio::time::timeout(std::time::Duration::from_secs(5), flood)
+            .await
+            .expect("the guest's loop is not held up");
+
+        assert!(matches!(live.recv().await, Some(ReverseEvent::Data(d)) if d == b"y"));
+        // `stuck` got its first 64 and then its end.
+        for _ in 0..64 {
+            assert!(matches!(stuck.recv().await, Some(ReverseEvent::Data(d)) if d == b"x"));
+        }
+        assert!(matches!(
+            stuck.recv().await,
+            None | Some(ReverseEvent::Closed)
+        ));
+    }
+
     #[tokio::test]
     async fn a_guest_leaves_although_what_it_sent_is_not_read() {
         let registry = WispRegistry::new();

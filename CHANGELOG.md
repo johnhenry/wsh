@@ -5,12 +5,12 @@
 ### Fixed
 
 - Rust: `wsh-server` could stop taking logins until it was started again, when a message for everybody in a session (end-to-end encryption, a suggestion) came at the same moment as its cleaning, once a minute, and as another client logged in or left.
-- Rust: a guest of a WISP tunnel (`wisp_tunnels`) that leaves while somebody outside does not read what it sent no longer holds up the other guests.
+- Rust: on a WISP tunnel (`wisp_tunnels`), a reader outside that does not take what the guest sends no longer holds up the guest: neither the other guests (a guest that then leaves was stuck before), nor the guest's own other readers or its pings. Such a reader's own stream ends instead.
 - Rust: a WebTransport handshake that failed counts for the limits until its connection is gone, a few round trips later.
 - Node host: what a command left behind when its session was closed ends after 30 s also when the client stays connected and takes nothing at all. It was held up until that client disconnected.
 - `http-fetch` operator: a host has one share of `maxConcurrent` over all its connections, so that lookups it left behind on closed ones cannot use up the places of others. It is told by its host key when that is pinned or known, or by a name:
   `operator.serve(client, { host })`, `operator.answer(channel, { host })`.
-- `http-fetch` operator and Node gateway: of a name with many addresses, the first 16 are tried. All of them are still checked first.
+- `http-fetch` operator and Node gateway: of a name with many addresses, the first 16 are dialled (`address-guard`'s `dialChecked`, which the gateway uses, now stops at 16 too). All of them are still checked first.
 - Rust: `wsh` running a command on a listening npm host (`createWshServer().listen()`) over `ws://` usually printed nothing and exited with 0, after 3 s; when the output did arrive, the exit code was
   lost (255). It waited for a lock before it opened the stream for the output, and did not wait for the exit status, which comes after the output's end (#405). A command that reads its stdin works
   there too (`echo hello | wsh host cat`): `WshSession` reads and writes a data stream independently, and `close_stdin()` ends its input. `dataStreams: false` is no longer needed for commands of the Rust client.
