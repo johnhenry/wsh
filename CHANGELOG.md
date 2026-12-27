@@ -4,10 +4,13 @@
 
 ### Upgrading
 
+- Rust: an upload to `wsh-server` replaces the target when it is complete. Until then the old file is there, or no file, and the disk needs room for both. The new file is a new inode: a program that has the old one open goes on reading that.
 - Rust: `wsh-server` takes up to about 3 s to end after SIGTERM or SIGINT when a program does not end after its hangup, and about 0.2 s otherwise. A second signal ends it at once.
 
 ### Fixed
 
+- Rust: an upload to `wsh-server` that is cut off leaves the file as it was (#458). It left the part that had come, and the old content was gone. This is for new files and for ordinary files of the server's account. Others, such as files with an ACL or hard links and files of
+  another account, are written as the data arrives, as before: the [security page](docs/reference/security.md) has the list.
 - Rust: `wsh-server` ends after SIGTERM and SIGINT whatever its programs do (#457). It stayed for as long as a program had a terminal without echo, as editors and other full-screen programs do, and at times with other terminals too.
 - Rust: programs have up to 2 s to end after the hangup, and the clients get their last output and exit code, then a `Shutdown`. The server was gone before that. A program on a terminal that ignores the hangup goes on without the server, as before. A command on pipes is ended with the server, also as
   before; it now gets the hangup first.

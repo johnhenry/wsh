@@ -16,6 +16,7 @@ mod rpc;
 mod server;
 mod session;
 mod transport;
+mod upload;
 
 use clap::Parser;
 use config::ServerConfig;

@@ -25,6 +25,7 @@ use crate::session::{
     Access, AttachError, Attachment, Caller, Invitation, Principal, Proof, SessionManager,
 };
 use crate::transport::{websocket, webtransport};
+use crate::upload::Upload;
 /// Why an operator's connection was ended: its host has more waiting than the relay holds.
 const FLOODED_HOST: &str = "the host does not keep up with what this connection sends it";
 /// How long an operator that is ended has to read the reason.
@@ -44,7 +45,6 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{mpsc, Mutex, RwLock};
 use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
 use tokio_tungstenite::tungstenite::Message;
@@ -156,7 +156,7 @@ struct ConnectionContext {
     channel_sessions: HashMap<u32, String>,
     /// Its uploads under way: opened by `Open { kind: File, command: "upload:<path>" }`, over with the last chunk, a Close, or
     /// the connection.
-    file_uploads: HashMap<u32, Arc<Mutex<FileUploadState>>>,
+    file_uploads: HashMap<u32, Arc<Mutex<Upload>>>,
 }
 
 /// A share link entry for session sharing.
@@ -307,12 +307,6 @@ pub struct WshServer {
     rpc: Option<Arc<RpcSettings>>,
     /// This server's own identity (`[server] host_key`); `None` = it proves nothing.
     identity: Option<Arc<crate::host_key::HostIdentity>>,
-}
-
-/// State for an in-progress file upload (Open{kind: File, command: "upload:..."}).
-struct FileUploadState {
-    file: tokio::fs::File,
-    path: PathBuf,
 }
 
 /// Which session a connection is in is kept only while the connection is there.
@@ -3983,15 +3977,10 @@ impl WshServer {
                         let path = path.to_string();
 
                         match op {
-                            "upload" => match tokio::fs::File::create(&path).await {
-                                Ok(file) => {
-                                    ctx.file_uploads.insert(
-                                        channel_id,
-                                        Arc::new(Mutex::new(FileUploadState {
-                                            file,
-                                            path: PathBuf::from(&path),
-                                        })),
-                                    );
+                            "upload" => match Upload::open(PathBuf::from(&path)).await {
+                                Ok(upload) => {
+                                    ctx.file_uploads
+                                        .insert(channel_id, Arc::new(Mutex::new(upload)));
                                     info!(channel_id, path = %path, "file upload channel opened");
                                     Ok(Some(Envelope {
                                         msg_type: MsgType::OpenOk,
@@ -5063,10 +5052,9 @@ impl WshServer {
 
                 let mut state = upload.lock().await;
                 let write_result = async {
-                    state.file.seek(std::io::SeekFrom::Start(p.offset)).await?;
-                    state.file.write_all(&p.data).await?;
+                    state.write(p.offset, &p.data).await?;
                     if p.is_final {
-                        state.file.flush().await?;
+                        state.finish().await?;
                     }
                     Ok::<(), std::io::Error>(())
                 }
@@ -5074,8 +5062,12 @@ impl WshServer {
 
                 if write_result.is_err() || p.is_final {
                     let channel_id = p.channel_id;
-                    let path = state.path.clone();
+                    let path = state.path().to_path_buf();
                     let ok = write_result.is_ok();
+                    let left_behind = (!ok).then(|| state.left_behind()).flatten();
+                    let left_behind = left_behind.map(|temporary| {
+                        format!("the upload to {path:?} failed, and its temporary file could not be removed: {temporary:?}")
+                    });
                     drop(state);
                     ctx.file_uploads.remove(&channel_id);
 
@@ -5089,6 +5081,13 @@ impl WshServer {
                     let peer_tx = ctx.peer_tx.clone();
                     let code = if ok { 0 } else { 1 };
                     tokio::spawn(async move {
+                        if let Some(message) = left_behind {
+                            let error = Envelope {
+                                msg_type: MsgType::Error,
+                                payload: Payload::Error(ErrorPayload { code: 1, message }),
+                            };
+                            let _ = peer_tx.send(error).await;
+                        }
                         let exit = Envelope {
                             msg_type: MsgType::Exit,
                             payload: Payload::Exit(ExitPayload { channel_id, code }),
@@ -5707,7 +5706,7 @@ mod wisp_reverse_connect_e2e_tests {
                         }
                     }
                 }
-                let _ = svc.shutdown().await;
+                let _ = tokio::io::AsyncWriteExt::shutdown(&mut svc).await;
                 return; // single reverse connection is enough to prove the path
             }
         }

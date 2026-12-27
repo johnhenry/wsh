@@ -106,7 +106,16 @@ out explicitly below rather than left to be discovered.
   - A grant names a user, letter for letter (`Bob` is not `bob`), or a key by all 64 hex digits of its fingerprint, in capitals or not. Anything else that looks like a fingerprint is refused.
   - **Taking a grant or an invitation back ends the attachments that rest on it at once**, an invitation also long after the guest came with it. If there is nothing to take back, the owner gets an error. Granting less makes them read-only. Taking a key out of `authorized_keys` changes nothing for a running host (the file
     is read when it starts): restart it to end that key's logins and attachments.
-  - An upload to the Rust server writes into the target file as it arrives, so one that is cut off leaves the part that came. Upload to another name and rename it when that matters.
+- **An upload replaces the file when it is complete, where that is possible.** One that is cut off then leaves the file as it was. The Node host keeps the data in memory until the last chunk (up to `maxFileBytes`) and then writes the file. The Rust server writes to a
+  temporary file beside the target (`.wsh-upload-...`) and renames it at the end:
+  - That is done for a new file, and for a regular file that belongs to the server's account and is none of those in the list below. It keeps its mode and group, a symlink to it stays, and on macOS it keeps its extended attributes. On Linux the flags that `chattr` sets are lost. Until it is complete, the temporary file for
+    an existing target can only be read by the server's account.
+  - **Every other target is written as the data arrives, so an upload that is cut off, or a full disk, damages the old file:** a file that belongs to another account, has more than one name (hard links), an ACL, a file flag (macOS), a set-user-ID or set-group-ID, or
+    extended attributes that a new file does not get (Linux); a file that the account can write but not read, or that is a mount point (as in a container); a symlink to nothing; anything that is no regular file (`/dev/null`); and any existing file in a folder where the
+    account cannot create or rename files, or whose ACL is passed on to new files.
+  - It needs room for the old file and the new one at once. If there is none, the upload fails and the old file stays.
+  - If the target becomes one of those others during the upload, the upload fails and the target stays. If the target is deleted during the upload, the new file has mode 0600.
+  - The temporary file is removed when an upload ends early. It stays when the server is killed, or when the system does not let it be removed, for example because the folder was made read-only meanwhile. In that case the server's log has its name. The client gets it as an error when a write or the last chunk failed; a client that closed the upload itself hears nothing.
 - **The lossless close and the answering-side watch (#286): what they do and do not protect.** With `gateway-lossless-close` negotiated,
   a host (and a client, for a reverse forward) also probes the socket of the ANSWERING side once it has half-closed, so a vanished origin
   or service no longer holds a connection slot until the idle bound. It protects a host's slots and bounded state from peers that vanish; it
