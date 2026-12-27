@@ -20,6 +20,9 @@ import {
   openTcp, openUdp, resolveDns, listenRequest,
 } from '@johnhenry/wsh';
 
+import { signPeerRecord } from '../src/auth.mjs';
+import { sessionData } from '../src/messages.gen.mjs';
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function until(cond, what, ms = 8000) {
   const t0 = Date.now();
@@ -369,11 +372,59 @@ describe('a relay carries the gateway of a reverse host that turned it on (#289)
       assert.ok(q.push(() => { sent.push(2); }, 40), 'queued behind the first, not run beside it');
       assert.deepEqual(sent, []);
       assert.ok(!q.push(() => { sent.push(3); }, 40), 'over the bound: refused');
-      assert.ok(q.dead);
       assert.ok(!q.push(() => { sent.push(4); }, 1), 'and everything after it');
       release();
       await sleep(20);
       assert.deepEqual(sent, [], 'the queue is dead: nothing more is sent, not even what was queued (the recipient is being closed)');
+    });
+
+    /** A peer whose link stands still, with operators bridged to it. */
+    async function slowPeer(...names) {
+      const hub = new RelayHub({ canRegister: () => true, canConnect: () => true, maxOperatorsPerPeer: 4 });
+      const got = []; let go; let still = false;
+      const gate = new Promise((r) => { go = r; });
+      const handle = (name, send) => { const h = { username: name, fingerprint: name.repeat(16), waiting: 0, closed: [], send, close: (why) => { h.closed.push(why); }, count: (n) => { h.waiting += n; } }; return h; };
+      const peer = handle('peer', async (m) => { if (still) await gate; got.push(m); });
+      const { privateKey, publicKey } = await generateKeyPair(true);
+      const raw = await exportPublicKeyRaw(publicKey);
+      peer.fingerprint = await fingerprint(raw);
+      const record = { username: 'peer', seq: 1, capabilities: ['shell'], peerType: 'host', shellBackend: 'pty' };
+      const { signature } = await signPeerRecord(privateKey, publicKey, record);
+      assert.ok(!await hub.register(peer, { type: MSG.REVERSE_REGISTER, username: 'peer', seq: 1, capabilities: ['shell'], peer_type: 'host', shell_backend: 'pty', public_key: raw, record_signature: signature }, peer));
+      const ops = [];
+      for (const name of names) {
+        const op = handle(name, () => {});
+        await hub.connect(op, { type: MSG.REVERSE_CONNECT, target_fingerprint: peer.fingerprint, username: name });
+        hub.answer(peer, { type: MSG.REVERSE_ACCEPT, target_fingerprint: name, features: ['relay-multi-operator'] });
+        assert.ok(hub.bridged(op));
+        ops.push(op);
+      }
+      got.length = 0; still = true;
+      return { hub, peer, ops, got, go };
+    }
+    const MIB = 1024 * 1024;
+
+    it('counts for the operator that sent it until the peer has it', async () => {
+      const { hub, peer, ops: [a], got, go } = await slowPeer('aaaa');
+      for (let i = 0; i < 20; i++) hub.forward(a, sessionData({ channelId: i, data: new Uint8Array(MIB) }));
+      assert.ok(a.waiting > 20 * MIB);
+      go();
+      await sleep(20);
+      assert.deepEqual([a.waiting, got.length, a.closed, peer.closed], [0, 20, [], []]);
+    });
+
+    it('ends the operator that sends on without room, not the peer or its other operators', async () => {
+      const { hub, peer, ops: [a, b], got, go } = await slowPeer('aaaa', 'bbbb');
+      hub.forward(b, sessionData({ channelId: 7, data: new Uint8Array(1) }));
+      for (let i = 0; i < 40; i++) hub.forward(a, sessionData({ channelId: i, data: new Uint8Array(MIB) }));
+      assert.deepEqual([a.closed, b.closed, peer.closed], [['the host does not keep up with what this connection sends it'], [], []]);
+      assert.equal(a.waiting, 0, 'nothing of it is kept');
+      hub.drop(a);
+      hub.forward(b, sessionData({ channelId: 8, data: new Uint8Array(1) }));
+      go();
+      await sleep(20);
+      assert.deepEqual(got.filter((m) => m.type === MSG.RELAY_FORWARD).map((m) => m.from_fingerprint), [b.fingerprint, b.fingerprint]);
+      assert.equal(b.waiting, 0);
     });
   });
 

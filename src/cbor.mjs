@@ -571,6 +571,8 @@ export class FrameSizeError extends Error {
  */
 export class FrameDecoder {
   #buffer = new Uint8Array(0);
+  /** Wire sizes of the messages of the last `feed()`. */
+  #sizes = [];
   #maxFrameSize;
   #decodeOptions;
 
@@ -600,6 +602,7 @@ export class FrameDecoder {
   feed(chunk) {
     this.#buffer = appendBuffer(this.#buffer, chunk);
     const messages = [];
+    this.#sizes = [];
     while (this.#buffer.length >= 4) {
       const view = new DataView(this.#buffer.buffer, this.#buffer.byteOffset, 4);
       const len = view.getUint32(0);
@@ -616,6 +619,7 @@ export class FrameDecoder {
       this.#buffer = this.#buffer.subarray(4 + len); // no copy for each frame: many small ones may come at once
       try {
         messages.push(cborDecode(payload, this.#decodeOptions));
+        this.#sizes.push(4 + len);
       } catch (err) {
         // The length prefix kept the stream in step: the bad frame is consumed and the frames after it stay buffered.
         // What was decoded before it travels with the error (`err.decoded`) so a caller that catches does not lose it.
@@ -632,18 +636,21 @@ export class FrameDecoder {
    * {@link CborError}; the frames after it are still read), and `fatal` set (a {@link FrameSizeError}, after which the buffer is empty) when a frame claims
    * more than the maximum. Callers dispatch `messages`, report `errors`, and end the connection if `fatal`.
    * @param {Uint8Array} chunk
-   * @returns {{ messages: Array, errors: Error[], fatal: FrameSizeError | null }}
+   * `sizes` holds the size of each message on the wire.
+   * @returns {{ messages: Array, sizes: number[], errors: Error[], fatal: FrameSizeError | null }}
    */
   feedAll(chunk) {
-    const messages = []; const errors = [];
+    const messages = []; const sizes = []; const errors = [];
     let next = chunk;
     for (;;) {
       try {
         for (const message of this.feed(next)) messages.push(message); // not a spread: one chunk can be more messages than a call takes arguments
-        return { messages, errors, fatal: null };
+        for (const n of this.#sizes) sizes.push(n);
+        return { messages, sizes, errors, fatal: null };
       } catch (err) {
         for (const message of err?.decoded ?? []) messages.push(message);
-        if (err instanceof FrameSizeError) return { messages, errors, fatal: err };
+        for (const n of this.#sizes) sizes.push(n);
+        if (err instanceof FrameSizeError) return { messages, sizes, errors, fatal: err };
         if (!(err instanceof CborError)) throw err;
         errors.push(err);
         next = new Uint8Array(0);

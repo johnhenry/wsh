@@ -32,10 +32,12 @@ import { OPERATOR_PROOF_FEATURE } from '../operator-proof.mjs';
 import { RELAY_GATEWAY_FEATURE } from '../features.mjs';
 import { GATEWAY_LOSSLESS_FEATURE, GATEWAY_LISTEN_END_FEATURE } from '../gateway-channel.mjs';
 
+import { Fifo, QUEUED_MESSAGE_COST } from './flow.mjs';
+
 export const DEFAULT_MAX_PEERS = 1024;
 export const DEFAULT_CONNECT_TIMEOUT_MS = 8000;
 const MAX_FORWARD_BYTES = 8 * 1024 * 1024;
-/** What the relay holds for one recipient that is slower than its senders (credit keeps one gateway connection to 256 KiB a direction, so this is more than a hundred of them). */
+/** What the relay holds of one sender for a recipient that is slower (credit keeps one gateway connection to 256 KiB a direction, so this is more than a hundred of them). */
 export const MAX_QUEUED_FORWARD_BYTES = 32 * 1024 * 1024;
 const MAX_REMEMBERED_SEQS = 4096;
 const MAX_CAPABILITIES = 32;
@@ -64,30 +66,61 @@ const isStr = (v, max) => typeof v === 'string' && v.length <= max;
  * A connection as the hub sees it.
  * @typedef {object} RelayHandle
  * @property {(msg: object) => unknown} send - deliver a message to that connection
- * @property {() => void} close - end that connection
+ * @property {(why?: string) => void} close - end that connection; `why` is told to it
+ * @property {(bytes: number) => void} [count] - so many more bytes (or, negative, fewer) that it sent are waiting here
  * @property {string} fingerprint - its authenticated key
  * @property {string} username
  */
 
+/** Why an operator is ended that sends on while it has no more room; it gets this as the reason of the close. */
+export const FLOODED_PEER = 'the host does not keep up with what this connection sends it';
+
 /**
  * What the relay holds for ONE recipient: sends run in the order they were pushed, one at a time (each waits for the transport to take
- * the one before), and what is waiting is bounded by bytes. Past the bound the queue is dead: it refuses this push and every later one
- * and sends nothing more, so the recipient never sees a message with a hole before it.
+ * the one before), and what is waiting is bounded by bytes for each sender. Past the bound the queue is dead for that sender: it refuses
+ * this push and every later one and sends nothing more of it, so the recipient never sees a message with a hole before it.
  */
 export class ForwardQueue {
-  #chain = Promise.resolve();
-  #bytes = 0;
-  #dead = false;
+  #next = new Fifo();
+  #running = false;
+  /** sender -> what waits from it */
+  #bytes = new Map();
+  #dead = new WeakSet();
   constructor(limitBytes) { this.limitBytes = limitBytes; }
-  get bytes() { return this.#bytes; }
-  get dead() { return this.#dead; }
-  /** @param {() => unknown} send @param {number} size @returns {boolean} false: over the bound (the queue is dead from now on) */
-  push(send, size) {
-    if (this.#dead) return false;
-    if (this.#bytes + size > this.limitBytes) { this.#dead = true; return false; }
-    this.#bytes += size;
-    this.#chain = this.#chain.then(() => (this.#dead ? undefined : send())).catch(() => {}).then(() => { this.#bytes -= size; });
+  get bytes() { return [...this.#bytes.values()].reduce((a, b) => a + b, 0); }
+  /**
+   * @param {() => unknown} send
+   * @param {number} size
+   * @param {object} [from] - who sends it: the bound is for each sender, and only the one over it can send nothing more
+   * @param {() => void} [done] - called when it was sent, or never will be
+   * @returns {boolean} false: over the bound
+   */
+  push(send, size, from = this, done = () => {}) {
+    const waiting = (this.#bytes.get(from) ?? 0) + size;
+    if (this.isStopped(from) || waiting > this.limitBytes) { this.stop(from); done(); return false; }
+    this.#bytes.set(from, waiting);
+    this.#next.push({ send, size, from, done });
+    if (!this.#running) { this.#running = true; void Promise.resolve().then(() => this.#run()); }
     return true;
+  }
+  /** Nothing more from this sender is sent, and what waits already is let go at once. */
+  stop(from) {
+    if (this.#dead.has(from)) return;
+    this.#dead.add(from);
+    for (const next of this.#next.remove((n) => n.from === from)) this.#settle(next);
+  }
+  isStopped(from) { return this.#dead.has(from); }
+  #settle({ size, from, done }) {
+    const left = this.#bytes.get(from) - size;
+    if (left > 0) this.#bytes.set(from, left); else this.#bytes.delete(from);
+    done();
+  }
+  async #run() {
+    for (let next; (next = this.#next.shift());) {
+      try { await next.send(); } catch { /* the recipient is gone */ }
+      this.#settle(next);
+    }
+    this.#running = false;
   }
 }
 
@@ -409,23 +442,36 @@ export class RelayHub {
       if (!crosses(msg.type)) return false;
       inner = cborEncode(msg);
     }
-    this.#deliver(partner, relayForward({ fromFingerprint: handle.fingerprint, inner }), inner.byteLength);
+    this.#deliver(partner, relayForward({ fromFingerprint: handle.fingerprint, inner }), inner.byteLength, handle);
     return true;
   }
 
   /**
    * Hand a forward to its recipient: in order, one at a time (the transport's own flow control is waited for, so a slow reader is not
-   * overrun and a later message cannot overtake an earlier one), with a bound on what is queued for it. A recipient that does not keep up
-   * past the bound is not given a hole in what it receives: its connection is ended, which ends the bridge and so both sides, each
-   * with a closed transport and no later frame.
+   * overrun and a later message cannot overtake an earlier one), with a bound on what is queued for it.
+   *
+   * An operator is held up at its window while its peer's link is behind, as if it were connected to the peer itself. One that sends on
+   * regardless is ended, and never the peer, which may serve others.
+   *
+   * A peer is not held up for one of its operators. An operator that does not keep up past the bound is not given a hole in what it
+   * receives: its connection is ended, with a closed transport and no later frame.
    */
-  #deliver(partner, message, size) {
+  #deliver(partner, message, size, from) {
     let q = this.#queues.get(partner);
     if (!q) this.#queues.set(partner, q = new ForwardQueue(MAX_QUEUED_FORWARD_BYTES));
-    if (!q.push(() => partner.send(message), size)) {
+    if (q.isStopped(from)) return; // it is being ended
+    const send = () => partner.send(message);
+    const cost = size + QUEUED_MESSAGE_COST;
+    if (!this.#operatorPeer.has(from)) {
+      if (q.push(send, cost, from)) return;
       this.log(`relay: ${partner.fingerprint.slice(0, 12)} is not keeping up with what is forwarded to it; ending its connection`);
       partner.close();
+      return;
     }
+    from.count?.(cost);
+    if (q.push(send, cost, from, () => from.count?.(-cost))) return;
+    this.log(`relay: ${from.fingerprint.slice(0, 12)} sends more than its peer takes; ending its connection`);
+    from.close(FLOODED_PEER);
   }
 
   /**
@@ -462,6 +508,7 @@ export class RelayHub {
     const peer = this.#operatorPeer.get(handle);
     if (peer) {
       this.#operatorPeer.delete(handle);
+      this.#queues.get(peer)?.stop(handle); // the peer hears that it left, and nothing of it after that
       const operators = this.#peerOperators.get(peer);
       operators?.delete(handle.fingerprint);
       if (this.maxOperatorsPerPeer > 1 && this.#multiPeers.has(peer)) {

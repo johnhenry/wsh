@@ -2,6 +2,7 @@
 
 pub mod bridges;
 pub mod broker;
+pub mod outbox;
 pub mod registry;
 
 // #38 Phase 2: WISP reverse-connect bridge, wired into the live relay via

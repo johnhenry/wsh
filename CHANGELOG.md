@@ -2,11 +2,40 @@
 
 ## Unreleased
 
+## 0.70.2 / Rust `rust-v0.35.1` (2026-12-27)
+
 ### Fixed
 
+- Node host: a command, and a `pty`, wait when their output is not read, as over `ssh`. The host kept all of it before. In a hosted session (`sessions`) only one
+  attachment is waited for: one that may type, the owner's first. Read-only clients and further ones never hold the output up. One that is more than 32 MiB behind is detached with an error that says so; it can attach again. 256 MiB of output may wait for all of them on a host; what is sent on attaching counts too. With only read-only clients attached, or nobody, the command runs on. A `pty` that has no `pause()` and `resume()` (`node-pty` has them) cannot wait: its client is ended once 32 MiB wait.
+- Node host: input that a command does not read waits, and the client is held up. A signal, a resize or a `Close` behind less than 3.5 MiB of it gets through. **What is not on a data stream of its own (a `pty`, or `dataStreams: false`)
+  holds the other sessions on the same connection up too** once about 4 MiB wait: use a second connection for a command that may leave much input unread. A client that sends on without regard to its window is ended once 32 MiB wait (over a relay bridge: the session).
+  A custom `exec` runner can take part: its `onInput` callback may return a promise. So may the `write()` of an injected `pty`.
+- Node host: many small writes that wait for a command are put together, and many small messages that wait count for more than their bytes. A client may have as much on the way on each of its data streams as the window allows, on all 64 channels at once.
+- Node host as a relay: an operator that sends faster than its host's link takes is held up at its window, like a client of the host itself. Before, the relay ended the connection of the **host** once 32 MiB waited for it, and with
+  it the bridge of every other operator. An operator that sends on without regard to its window is ended, with a reason; the host stays connected.
+- Node host: what a command started ends with its session when it writes on, as over `ssh`. Only the shell was ended; `cat /dev/zero; true` went on, and the host read its output until it was ended itself.
+- Node host: what is sent waits for the socket too, not only for the window that the client grants, and TCP keepalive is on (2 hours, as usual).
 - Rust: `wsh host command | head` ends when nobody reads its output any more, as `ssh` does (#412). It hangs up on the command and returns its exit status, or 255 when it reports none within 2 s.
   When stdout cannot be written for another reason, such as a full disk, it ends in the same way with a message. When only stderr cannot be written, stdout is still copied to its end. After a full disk on either
   of them, a status of 0 becomes 255. (A stdout that is closed from the start, `>&-`, is not an error, as with `ssh`.)
+- Rust: a relay (`wsh-server --enable-relay`) no longer leaves out output for an operator that reads slowly. It kept 512 messages for each connection and dropped what came after them, the end of a
+  command included, without a word to either side. It now keeps up to 32 MiB for each direction of a bridge, in order. An operator that is further behind is disconnected with a reason, and so is one that sends a host more
+  than it takes in; the host stays connected and goes on serving others. Before, a full queue ended the host's connection if the message belonged to a gateway connection.
+- Rust: a command on `wsh-server` waits when its output is not read, as over `ssh`. The server kept all of it before. When several clients are attached, only one is waited for: one that may type, the session's owner
+  first. Read-only clients and further ones never hold the output up. One that is more than 32 MiB behind is detached with an error that says so; it can attach again. 256 MiB of output may wait for all of them on a server. With
+  only read-only clients attached, or nobody, the command runs on. A client that is attached alone and may type is waited for however long it takes.
+- Rust: at most 64 clients can be attached to one session, and 8 more of the user who owns it that may type. Past that, Attach and Resume get an error. There was no limit before. (The Node host has 16.)
+- Rust: input for a command on `wsh-server` that does not read it waits, and the client is held up once about 4 MiB wait. No other client has to wait for it, and a signal, a resize or a `Close` behind less than 3.5 MiB gets through.
+  `^C` in a terminal drops the input that waits there, as the terminal itself does. **While a client is held up, the other sessions on the same connection stand still too**: use a second connection for a command that may leave much input unread.
+- Rust: `wsh` and `wsh-client` go on reading while they send, over WebSocket (#415). With much in both directions at once (`wsh host cat < large-file`, or a busy `wsh reverse`) the connection stood still for good.
+- JavaScript client: `disconnect()` waits at most 1 s for the sessions to close. It waited for ever behind input that the host had no room for.
+- JavaScript client: when nothing could be sent for longer than `pongTimeoutMs`, `onError` says so, and the keepalive goes on. It said that the host had stopped answering, which it had not been asked to.
+- Rust: a large upload to a slow place on a `wsh-server` no longer holds up the uploads of others.
+- Rust: `wsh-server` turns on TCP keepalive, as `sshd` does. A connection whose client is gone without a word ends after about 2 hours on the usual settings of the system; it stayed for good before.
+- Rust: a host that registers again with a relay (`wsh-server --enable-relay`) while its earlier connection has not ended yet can be reached, and stays in the list of peers when that one ends. Before, it could not be reached, and was missing from the list once the earlier connection had ended, until it registered once more.
+- Rust: looking up a relay's host at the moment when one registers or leaves no longer stops all registering and looking up of hosts until the server is restarted.
+- Rust: `wsh` and `wsh-client` give a host room for new data when the old has been read, not when it has arrived, over WebSocket. `wsh host command | less` no longer collects the output of the command in memory.
 
 ## 0.70.1 (2026-12-25; Rust unchanged at `rust-v0.35.0`)
 

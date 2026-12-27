@@ -10,6 +10,9 @@
 
 const CONNECTING = 0;
 const OPEN = 1;
+/** Bytes a socket may hold before the host waits for it, and how often it then looks (a WebSocket says no more than how much waits). */
+const MAX_SOCKET_BYTES = 1024 * 1024;
+const LOOK_AGAIN_MS = 5;
 /** Most bytes held for a socket that is still connecting (a handshake is a few hundred). */
 const MAX_WAITING_BYTES = 256 * 1024;
 /** Most that is taken in before the host has finished starting, each message counted as its bytes and `EARLY_MESSAGE_COST` more. */
@@ -79,6 +82,13 @@ export function bindSocket(socket, ready, { remote = {}, dataStreams, sealSessio
     if (socket.readyState === OPEN) { if (waiting.length) flush(); socket.send(bytes); return; }
     if (socket.readyState === CONNECTING && waitingBytes + bytes.byteLength <= MAX_WAITING_BYTES) { waiting.push(bytes); waitingBytes += bytes.byteLength; }
   };
+  let draining = null;
+  const full = () => !closed && socket.readyState === OPEN && socket.bufferedAmount > MAX_SOCKET_BYTES;
+  const drained = () => {
+    if (!full()) return undefined;
+    draining ??= (async () => { while (full()) await new Promise((r) => { setTimeout(r, LOOK_AGAIN_MS); }); draining = null; })();
+    return draining;
+  };
   // The far side is there when the relay says so (a promise), before the connection exists or after: remembered, then applied.
   let peerArrived = false;
   if (peerSignal) {
@@ -92,7 +102,8 @@ export function bindSocket(socket, ready, { remote = {}, dataStreams, sealSessio
       dataStreams,
       ...(sealSession !== undefined ? { sealSession } : {}),
       ...(waitForPeer ? { waitForPeer: true } : {}),
-      closeTransport: () => { try { socket.close(1000); } catch { /* already closed */ } },
+      closeTransport: (reason) => { try { if (reason) socket.close(1008, reason); else socket.close(1000); } catch { /* already closed */ } },
+      drained,
     });
     if (peerArrived) conn.startLoginClock?.();
   });

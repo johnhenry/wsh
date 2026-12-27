@@ -2575,6 +2575,29 @@ impl WshClient {
         gateway: Arc<GatewayHub>,
         seal: Arc<SealGate>,
     ) {
+        type Handling<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>>;
+        let mut handling: Option<Handling<'_>> = None;
+        // A write waits while the host has no room, and the host may have none until its output is read: the loop goes on reading.
+        let writer = transport.lock().await.control_writer();
+        let mut sending: Option<Handling<'_>> = None;
+        // Over WebTransport the write waits in place and nothing is read meanwhile, so that much in both directions would still stand
+        // still there. It needs a writer of its own as well once that login works (#407).
+        let start = |frame: Vec<u8>| -> Handling<'_> {
+            let (writer, transport) = (writer.clone(), transport.clone());
+            Box::pin(async move {
+                let sent = match writer {
+                    Some((qmux, stream)) => qmux
+                        .write_stream(stream, &frame)
+                        .await
+                        .map_err(WshError::from),
+                    None => transport.lock().await.send_control(&frame).await,
+                };
+                if let Err(e) = &sent {
+                    tracing::error!("failed to send control message: {}", e);
+                }
+                sent.is_ok()
+            })
+        };
         loop {
             let is_connected = { *connected.lock().await };
             if !is_connected {
@@ -2583,20 +2606,14 @@ impl WshClient {
 
             tokio::select! {
                 // Handle outgoing control messages
-                Some(frame) = outgoing_rx.recv() => {
+                Some(frame) = outgoing_rx.recv(), if sending.is_none() => {
                     // A sealed bridge: what leaves is sealed, in this (the sending) order.
                     let Some(frame) = seal.outgoing(frame) else { continue };
-                    let mut t = transport.lock().await;
-                    if let Err(e) = t.send_control(&frame).await {
-                        tracing::error!("failed to send control message: {}", e);
-                        let mut c = connected.lock().await;
-                        *c = false;
-                        break;
-                    }
+                    sending = Some(start(frame));
                 }
 
                 // Handle control actions from sessions (resize, signal, close)
-                Some(action) = action_rx.recv() => {
+                Some(action) = action_rx.recv(), if sending.is_none() => {
                     let envelope = match action {
                         ControlAction::Data { channel_id, data } => Envelope {
                             msg_type: MsgType::SessionData,
@@ -2632,10 +2649,7 @@ impl WshClient {
                     match frame_encode(&envelope) {
                         Ok(frame) => {
                             let Some(frame) = seal.outgoing(frame) else { continue };
-                            let mut t = transport.lock().await;
-                            if let Err(e) = t.send_control(&frame).await {
-                                tracing::error!("failed to send action: {}", e);
-                            }
+                            sending = Some(start(frame));
                         }
                         Err(e) => {
                             tracing::error!("failed to encode action: {}", e);
@@ -2643,67 +2657,25 @@ impl WshClient {
                     }
                 }
 
-                // Try to receive an incoming control message
+                // Try to receive an incoming control message, one at a time: the next is read when this one is dealt with.
                 result = async {
                     let mut t = transport.lock().await;
                     t.recv_control().await
-                } => {
+                }, if handling.is_none() && (sending.is_none() || writer.is_some()) => {
                     match result {
                         Ok(data) => {
-                            match decode_envelope(&data) {
-                                Ok(envelope) => {
-                                    tracing::trace!(msg_type = ?envelope.msg_type, "control message");
-                                    // A sealed session (#155): everything from the host but the keepalive is a frame.
-                                    let envelope = if seal.scope() == Some(crate::bridge_seal::Scope::Session) {
-                                        let gated = seal.incoming_direct(envelope);
-                                        for reply in gated.replies {
-                                            if let Ok(frame) = frame_encode(&reply) {
-                                                let _ = outgoing_tx.send(frame).await;
-                                            }
-                                        }
-                                        match gated.deliver {
-                                            Some(opened) => opened,
-                                            None => {
-                                                if seal.has_failed() && seal.closes_on_failure() {
-                                                    tracing::error!("the sealed session failed: closing the connection");
-                                                    let mut c = connected.lock().await;
-                                                    *c = false;
-                                                    break;
-                                                }
-                                                continue;
-                                            }
-                                        }
-                                    } else {
-                                        envelope
-                                    };
-                                    // A plain message a relay may forward is not heard on a bridge that is sealed.
-                                    if seal.drop_unwrapped(&envelope) {
-                                        tracing::warn!(msg_type = ?envelope.msg_type, "dropping an unwrapped plaintext message on a sealed bridge");
-                                        continue;
-                                    }
-                                    Self::handle_incoming(
-                                        envelope,
-                                        &response_tx,
-                                        &sessions,
-                                        &outgoing_tx,
-                                        &reverse_connect_tx,
-                                        &relay_message_tx,
-                                        &accepted_relay_peers,
-                                        &early,
-                                        &gateway,
-                                        &seal,
-                                    ).await;
-                                    if seal.has_failed() && seal.closes_on_failure() {
-                                        tracing::error!("the sealed bridge failed: closing the connection");
-                                        let mut c = connected.lock().await;
-                                        *c = false;
-                                        break;
-                                    }
-                                }
-                                Err(e) => {
-                                    tracing::warn!("failed to decode control message: {}", e);
-                                }
-                            }
+                            handling = Some(Box::pin(Self::take_in(
+                                data,
+                                &response_tx,
+                                &sessions,
+                                &outgoing_tx,
+                                &reverse_connect_tx,
+                                &relay_message_tx,
+                                &accepted_relay_peers,
+                                &early,
+                                &gateway,
+                                &seal,
+                            )));
                         }
                         Err(e) => {
                             // After a `Shutdown` the host closing the channel is the expected end, not an error (wsh #349).
@@ -2718,8 +2690,28 @@ impl WshClient {
                         }
                     }
                 }
+
+                sent = async { sending.as_mut().expect("guarded").await }, if sending.is_some() => {
+                    sending = None;
+                    if !sent {
+                        let mut c = connected.lock().await;
+                        *c = false;
+                        break;
+                    }
+                }
+
+                // The message being dealt with. The arms above go on meanwhile: it may wait for room in the queue they empty.
+                go_on = async { handling.as_mut().expect("guarded").await }, if handling.is_some() => {
+                    handling = None;
+                    if !go_on {
+                        let mut c = connected.lock().await;
+                        *c = false;
+                        break;
+                    }
+                }
             }
         }
+        drop(handling);
 
         // The connection is gone, so nothing more will ever arrive for these
         // sessions. Close them: a reader blocked in `read()` otherwise waits forever
@@ -2731,6 +2723,74 @@ impl WshClient {
 
         gateway.close_all();
         tracing::debug!("dispatch loop ended");
+    }
+
+    /// Deal with one frame from the host. `false`: the seal failed, and the connection must end.
+    #[allow(clippy::too_many_arguments)]
+    async fn take_in(
+        data: Vec<u8>,
+        response_tx: &Arc<Mutex<HashMap<u8, Vec<Waiter>>>>,
+        sessions: &Arc<Mutex<HashMap<u32, Arc<WshSession>>>>,
+        outgoing_tx: &mpsc::Sender<Vec<u8>>,
+        reverse_connect_tx: &Option<mpsc::Sender<Envelope>>,
+        relay_message_tx: &Option<mpsc::Sender<Envelope>>,
+        accepted_relay_peers: &Arc<Mutex<HashSet<String>>>,
+        early: &EarlyShared,
+        gateway: &Arc<GatewayHub>,
+        seal: &Arc<SealGate>,
+    ) -> bool {
+        let envelope = match decode_envelope(&data) {
+            Ok(envelope) => envelope,
+            Err(e) => {
+                tracing::warn!("failed to decode control message: {}", e);
+                return true;
+            }
+        };
+        tracing::trace!(msg_type = ?envelope.msg_type, "control message");
+        // A sealed session (#155): everything from the host but the keepalive is a frame.
+        let envelope = if seal.scope() == Some(crate::bridge_seal::Scope::Session) {
+            let gated = seal.incoming_direct(envelope);
+            for reply in gated.replies {
+                if let Ok(frame) = frame_encode(&reply) {
+                    let _ = outgoing_tx.send(frame).await;
+                }
+            }
+            match gated.deliver {
+                Some(opened) => opened,
+                None => {
+                    if seal.has_failed() && seal.closes_on_failure() {
+                        tracing::error!("the sealed session failed: closing the connection");
+                        return false;
+                    }
+                    return true;
+                }
+            }
+        } else {
+            envelope
+        };
+        // A plain message a relay may forward is not heard on a bridge that is sealed.
+        if seal.drop_unwrapped(&envelope) {
+            tracing::warn!(msg_type = ?envelope.msg_type, "dropping an unwrapped plaintext message on a sealed bridge");
+            return true;
+        }
+        Self::handle_incoming(
+            envelope,
+            response_tx,
+            sessions,
+            outgoing_tx,
+            reverse_connect_tx,
+            relay_message_tx,
+            accepted_relay_peers,
+            early,
+            gateway,
+            seal,
+        )
+        .await;
+        if seal.has_failed() && seal.closes_on_failure() {
+            tracing::error!("the sealed bridge failed: closing the connection");
+            return false;
+        }
+        true
     }
 
     /// Handle an incoming control message.
