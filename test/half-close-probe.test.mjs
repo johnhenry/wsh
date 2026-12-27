@@ -188,7 +188,7 @@ describe('a half-closed local peer that is killed is noticed with the far side s
     await sleep(1000); // the origin is long gone; what it sent is mostly unread
     assert.equal(await stateAfter(d.closed, 0), 'open', 'held for the reader');
     const reading = readAll(d);
-    await until(() => halfCloseWatchCount() >= 1, 'the origin to be watched (the watch starts when the host has read its end of file)');
+    await until(() => halfCloseWatchCount() >= 1, 'the origin to be watched (the watch starts when the host has read its end of file)', BOUND_MS);
     assert.equal(await reading, SIZE);
     assert.equal(await stateAfter(d.closed, BOUND_MS), 'released', 'and the host, which noticed the origin was gone, ended the connection by itself');
   });

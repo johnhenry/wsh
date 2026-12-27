@@ -82,8 +82,9 @@ describe('the Rust wsh when nobody reads its output any more', () => {
     assert.equal(r.stderr, '');
   });
 
+  // `wsh` hangs up when it cannot write "two". That must not reach the shell before its own end, here and below.
   it('returns the status of a command that had ended', async () => {
-    const r = await readOnce('echo one; sleep 1; echo two; exit 3');
+    const r = await readOnce("trap '' HUP; echo one; sleep 1; echo two; exit 3");
     assert.deepEqual([r.signal, r.code, r.stderr], [null, 3, '']);
   });
 
@@ -117,10 +118,10 @@ describe('the Rust wsh when nobody reads its output any more', () => {
   it('output that could not be written is no success, though the command was one', { skip: !existsSync('/dev/full') && 'no /dev/full here' }, async () => {
     const full = openSync('/dev/full', 'w');
     try {
-      const ok = await runWith('echo hi', full, 'pipe');
+      const ok = await runWith("trap '' HUP; echo hi", full, 'pipe');
       assert.deepEqual([ok.code, ok.signal], [255, null]);
       assert.match(ok.err, /failed (writing|flushing)/);
-      assert.equal((await runWith('echo hi; exit 3', full, 'pipe')).code, 3);
+      assert.equal((await runWith("trap '' HUP; echo hi; exit 3", full, 'pipe')).code, 3);
       // Only stderr: stdout is complete.
       const lost = await runWith('echo e >&2; sleep 0.3; echo out', 'pipe', full);
       assert.deepEqual([lost.code, lost.signal, lost.out], [255, null, 'out\n']);

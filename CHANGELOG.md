@@ -11,6 +11,7 @@
 - `http-fetch` operator: a host has one share of `maxConcurrent` over all its connections, so that lookups it left behind on closed ones cannot use up the places of others. It is told by its host key when that is pinned or known, or by a name:
   `operator.serve(client, { host })`, `operator.answer(channel, { host })`.
 - `http-fetch` operator and Node gateway: of a name with many addresses, the first 16 are dialled (`address-guard`'s `dialChecked`, which the gateway uses, now stops at 16 too). All of them are still checked first.
+- Rust: a host that is connected to a relay (`wsh-server --enable-relay`) stays in the list of peers. It was taken out an hour after it had registered, also while it was in use, and nobody could connect to it until it registered again (#443).
 - Rust: `wsh` running a command on a listening npm host (`createWshServer().listen()`) over `ws://` usually printed nothing and exited with 0, after 3 s; when the output did arrive, the exit code was
   lost (255). It waited for a lock before it opened the stream for the output, and did not wait for the exit status, which comes after the output's end (#405). A command that reads its stdin works
   there too (`echo hello | wsh host cat`): `WshSession` reads and writes a data stream independently, and `close_stdin()` ends its input. `dataStreams: false` is no longer needed for commands of the Rust client.
