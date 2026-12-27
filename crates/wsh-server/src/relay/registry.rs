@@ -172,10 +172,14 @@ impl PeerRegistry {
         conn_id
     }
 
-    /// Unregister a peer by fingerprint.
-    pub async fn unregister(&self, fingerprint: &str) {
+    /// The connection `conn_id` has ended: its registration goes, but not one that the same peer has made on another connection since.
+    pub async fn unregister(&self, fingerprint: &str, conn_id: u64) {
         let mut peers = self.peers.write().await;
-        if peers.remove(fingerprint).is_some() {
+        if peers
+            .get(fingerprint)
+            .is_some_and(|p| p.connection_id == conn_id)
+        {
+            peers.remove(fingerprint);
             let mut index = self.index.write().await;
             index.remove(fingerprint);
             debug!(fingerprint = %&fingerprint[..8.min(fingerprint.len())], "peer unregistered");
@@ -242,5 +246,22 @@ impl PeerRegistry {
     /// Number of registered peers.
     pub async fn count(&self) -> usize {
         self.peers.read().await.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_end_of_an_old_connection_leaves_the_registration_on_a_newer_one() {
+        let registry = PeerRegistry::new();
+        let register = || registry.register("fp".into(), "host".into(), vec![]);
+        let (old, new) = (register().await, register().await);
+        registry.unregister("fp", old).await;
+        assert_eq!(registry.get("fp").await.unwrap().connection_id, new);
+        assert!(registry.resolve("fp").await.is_some());
+        registry.unregister("fp", new).await;
+        assert_eq!(registry.count().await, 0);
     }
 }

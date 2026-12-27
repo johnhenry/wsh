@@ -1076,7 +1076,9 @@ impl WshServer {
                     self.clear_relay_links(cid).await;
                     self.sessions.detach_connection(cid).await;
                 }
-                self.peer_registry.unregister(&ctx.fingerprint).await;
+                self.peer_registry
+                    .unregister(&ctx.fingerprint, ctx.conn_id.unwrap_or(0))
+                    .await;
                 if let Err(e) = &result {
                     let code = wtransport::VarInt::from_u32(1);
                     conn.connection.close(code, e.to_string().as_bytes());
@@ -2381,7 +2383,9 @@ impl WshServer {
                 self.clear_relay_links(cid).await;
                 self.sessions.detach_connection(cid).await;
             }
-            self.peer_registry.unregister(&ctx.fingerprint).await;
+            self.peer_registry
+                .unregister(&ctx.fingerprint, ctx.conn_id.unwrap_or(0))
+                .await;
         }
 
         // The reason goes after all that was written, and this client is one that reads slowly: it gets some time.
