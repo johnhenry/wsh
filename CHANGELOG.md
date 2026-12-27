@@ -14,8 +14,10 @@
 ### Fixed
 
 - Rust: `wsh-server` could stop taking logins until it was started again, when a message for everybody in a session (end-to-end encryption, a suggestion) came at the same moment as its cleaning, once a minute, and as another client logged in or left.
-- Rust: a guest of a WISP tunnel (`wisp_tunnels`) that leaves while somebody outside does not read what it sent no longer holds up the other guests. A reader outside that takes nothing for 5 s loses its stream, so that the guest's other streams go on. One that is slow keeps it, and slows the guest down as before.
-- Rust: a WebTransport handshake that failed counts for the limits until its connection is gone, a few round trips later.
+- Rust: a guest of a WISP tunnel (`wisp_tunnels`) that leaves while somebody outside does not read what it sent no longer holds up the other guests.
+- Rust: a reader outside of a WISP tunnel that takes nothing for 30 s loses its stream, so that the guest's other streams go on. What it had not taken is lost. Its WebSocket closes with 1008 and a reason, and the guest is normally told with a
+  CLOSE of reason `0x47` (transfer timed out). A reader so slow that one frame takes it more than 30 s is cut off too. One that is slow otherwise, or pauses for less, keeps its stream and gets everything, and slows the guest down as before.
+- Rust: a WebTransport handshake that failed counts for the limits for the time its connection should need to go, at most 30 s.
 - Node host: what a command left behind when its session was closed ends after 30 s also when the client stays connected and takes nothing at all. It was held up until that client disconnected.
 - `http-fetch` operator: a host has one share of `maxConcurrent` over all its connections, so that lookups it left behind on closed ones cannot use up the places of others. It is told by its host key when that is pinned or known, or by a name:
   `operator.serve(client, { host })`, `operator.answer(channel, { host })`.

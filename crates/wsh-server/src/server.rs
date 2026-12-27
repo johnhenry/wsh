@@ -2597,7 +2597,12 @@ impl WshServer {
                             }
                         }
                         Some(wisp::ReverseEvent::Closed) | None => {
-                            let _ = ws_stream.close(None).await;
+                            // What is missing must not look like the normal end of a transfer.
+                            let reason = session.was_cut(stream_id).then(|| CloseFrame {
+                                code: CloseCode::Policy,
+                                reason: "output is missing: too little was read for 30 s".into(),
+                            });
+                            let _ = ws_stream.close(reason).await;
                             break;
                         }
                     }
@@ -2605,6 +2610,7 @@ impl WshServer {
             }
         }
 
+        session.was_cut(stream_id); // nobody asks any more
         info!(%fingerprint, stream_id, "WISP reverse-connect bridge closed");
     }
 
@@ -6226,5 +6232,94 @@ mod wisp_reverse_connect_e2e_tests {
         // fake_tcp_connect stand-in -> guest-local service -> back the
         // same path -> external client.
         assert_eq!(reply_bytes, b"EXEC-OK:hello guest");
+    }
+
+    /// A guest sends 1200 frames of 32 KiB and then CLOSE, to a reader that takes nothing for `pause`. What the reader got, the
+    /// close frame it saw, and the CLOSE that the guest saw.
+    async fn wisp_with_a_pause(
+        pause: std::time::Duration,
+    ) -> (usize, Option<CloseFrame<'static>>, Option<u8>) {
+        use crate::relay::wisp::{
+            decode_frame, encode_close, encode_frame, WISP_CLOSE, WISP_DATA, WISP_REVERSE_OPEN,
+        };
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (server, addr) = relay().await;
+        let dial = |path: &str| {
+            let url = format!("wss://127.0.0.1:{}{path}", addr.port());
+            connect_async_tls_with_config(url, None, false, Some(insecure_test_connector()))
+        };
+        let (mut guest, _) = dial("/wisp/pausing").await.unwrap();
+        while server.wisp_registry().get("pausing").await.is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let (mut reader, _) = dial("/wisp-connect/pausing?port=80").await.unwrap();
+        let stream_id = loop {
+            if let WsMessage::Binary(b) = guest.next().await.unwrap().unwrap() {
+                let frame = decode_frame(&b).unwrap();
+                assert_eq!(frame.frame_type, WISP_REVERSE_OPEN);
+                break frame.stream_id;
+            }
+        };
+        let (mut tx, mut rx) = guest.split();
+        let sending = tokio::spawn(async move {
+            let data = encode_frame(WISP_DATA, stream_id, &[7; 32 * 1024]);
+            for _ in 0..1200 {
+                tx.send(WsMessage::Binary(data.clone().into()))
+                    .await
+                    .unwrap();
+            }
+            let end = encode_close(stream_id, 2);
+            tx.send(WsMessage::Binary(end.into())).await.unwrap();
+            std::future::pending::<()>().await; // keeps the tunnel open
+        });
+        let told = Arc::new(std::sync::Mutex::new(None));
+        let hears = told.clone();
+        let hearing = tokio::spawn(async move {
+            while let Some(Ok(message)) = rx.next().await {
+                if let WsMessage::Binary(b) = message {
+                    let frame = decode_frame(&b).unwrap();
+                    if frame.frame_type == WISP_CLOSE {
+                        *hears.lock().unwrap() = frame.payload.first().copied();
+                    }
+                }
+            }
+        });
+
+        tokio::time::sleep(pause).await;
+        let mut got = 0;
+        let close = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            loop {
+                match reader.next().await {
+                    Some(Ok(WsMessage::Binary(_))) => got += 1,
+                    Some(Ok(WsMessage::Close(frame))) => break frame,
+                    Some(Ok(_)) => {}
+                    other => panic!("no close: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("no end");
+        sending.abort();
+        hearing.abort();
+        let told = *told.lock().unwrap();
+        (got, close, told)
+    }
+
+    #[tokio::test]
+    async fn a_wisp_reader_that_pauses_for_a_while_gets_everything() {
+        let (got, close, told) = wisp_with_a_pause(std::time::Duration::from_secs(8)).await;
+        assert_eq!(got, 1200);
+        assert!(close.is_none(), "{close:?}");
+        assert_eq!(told, None);
+    }
+
+    #[tokio::test]
+    async fn a_wisp_reader_that_pauses_too_long_and_its_guest_are_told_that_output_is_missing() {
+        let (got, close, told) = wisp_with_a_pause(std::time::Duration::from_secs(35)).await;
+        assert!(got < 1200, "nothing waited");
+        let close = close.expect("the reader sees a normal end");
+        assert_eq!(close.code, CloseCode::Policy);
+        assert!(close.reason.starts_with("output is missing"));
+        assert_eq!(told, Some(crate::relay::wisp::CLOSE_TRANSFER_TIMEOUT));
     }
 }
