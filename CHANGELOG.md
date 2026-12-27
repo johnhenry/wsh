@@ -4,6 +4,9 @@
 
 ### Fixed
 
+- Rust: `wsh` and `wsh-client` try all addresses of a name, each with a head start of 250 ms, over WebTransport and over WebSocket. `wsh localhost` took 10 s with a server that listens on IPv4 only, as `wsh-server` does, and
+  `-t wt` failed: WebTransport tried only the first address, usually `::1`. The certificate is checked against the name, as before (#454).
+- Rust: a server certificate that is not accepted is told as the reason also when another address of the name does not answer; it was a timeout before. For a server on this machine the message has the command that pins its certificate.
 - Rust: `wsh` does not try a key or a password again over WebSocket that the host refused over WebTransport. It used two of the five login attempts that `wsh-server` allows in a minute (#410). A login that was refused for want of a channel binding, or that took
   too long, is still tried over WebSocket. In `wsh-client`, a login that the host refused is now `WshError::LoginRefused`; `AuthFailed` is a login that the client itself did not go on with.
 

@@ -4,6 +4,7 @@
 //! - `wss://` or `ws://` → WebSocket
 //! - `https://` or `wt://` → WebTransport
 
+mod addresses;
 pub mod websocket;
 pub mod webtransport;
 
