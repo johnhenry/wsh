@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- In WebKit on Linux, which refuses a single Ed25519 or X25519 key now and then ([WebKit bug 307095](https://bugs.webkit.org/show_bug.cgi?id=307095)), a key is tried up to five times (#435): in `generateKeyPair()`, `isEd25519Supported()`, `initiateE2E()` and the
+  host's side of an end-to-end encrypted session. `isEd25519Supported()` no longer keeps a `false` that comes only from such refusals.
 - Rust: `wsh host command | head` ends when nobody reads its output any more, as `ssh` does (#412). It hangs up on the command and returns its exit status, or 255 when it reports none within 2 s.
   When stdout cannot be written for another reason, such as a full disk, it ends in the same way with a message. When only stderr cannot be written, stdout is still copied to its end. After a full disk on either
   of them, a status of 0 becomes 255. (A stdout that is closed from the start, `>&-`, is not an error, as with `ssh`.)

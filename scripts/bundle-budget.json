@@ -74,8 +74,8 @@
       "gzip": 938
     },
     ". (generateKeyPair only)": {
-      "raw": 404,
-      "gzip": 324
+      "raw": 542,
+      "gzip": 396
     },
     ". (WshClient only)": {
       "raw": 156334,

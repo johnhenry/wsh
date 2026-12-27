@@ -65,7 +65,7 @@ optional ML-KEM backend, is left out of the measurement. What a page ships is wh
 | `@johnhenry/wsh/relay-policy` (whole entry point) | 15.4 kB | 6.1 kB |
 | `import { createRelayGuard, createWispServer } from '@johnhenry/wsh/wisp'` | 40.2 kB | 14.6 kB |
 | `import { encodeRecord } from '@johnhenry/wsh/testing'` | 1.8 kB | 0.9 kB |
-| `import { generateKeyPair } from '@johnhenry/wsh'` | 0.4 kB | 0.3 kB |
+| `import { generateKeyPair } from '@johnhenry/wsh'` | 0.5 kB | 0.4 kB |
 | `import { WshClient } from '@johnhenry/wsh'` | 152.7 kB | 47.0 kB |
 | `import { isPublicAddress } from '@johnhenry/wsh/address-guard'` | 3.1 kB | 1.3 kB |
 | `import { createConnectionFactory } from '@johnhenry/wsh/host'` | 115.0 kB | 37.9 kB |
@@ -102,7 +102,9 @@ if (await isEd25519Supported()) {
 ```
 
 `isEd25519Supported()` measures by generating a key rather than sniffing a
-version string, and memoizes. `generateKeyPair()` throws with an
+version string, and memoizes. WebKit on Linux refuses a single key now and
+then, so a key is tried up to five times; a `false` that comes only from such
+refusals is not kept. `generateKeyPair()` throws with an
 actionable message where support is missing, rather than passing the
 platform's "Unrecognized name" straight through.
 

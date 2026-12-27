@@ -282,6 +282,49 @@ describe('Ed25519 capability floor', { skip: !hasEd25519 && 'Ed25519 not availab
     }
   });
 
+  /** The first `count` keys are refused with an error of this name. */
+  function refuse(t, count, name = 'OperationError') {
+    const original = crypto.subtle.generateKey;
+    const { mock } = t.mock.method(crypto.subtle, 'generateKey', function (...args) {
+      return mock.callCount() < count ? Promise.reject(new DOMException('refused', name)) : original.apply(this, args);
+    });
+    return mock;
+  }
+  /** A module of its own: the answer of isEd25519Supported() is kept in it. */
+  const fresh = (name) => import(`../src/auth.mjs?${name}`);
+
+  it('a key that is refused is tried again, five times in all', async (t) => {
+    const { isEd25519Supported } = await fresh('retry');
+    const probe = refuse(t, 4);
+    assert.equal(await isEd25519Supported(), true);
+    assert.equal(probe.callCount(), 5);
+    probe.restore();
+
+    const some = refuse(t, 4);
+    assert.ok((await auth.generateKeyPair()).privateKey);
+    assert.equal(some.callCount(), 5);
+    some.restore();
+
+    const all = refuse(t, Infinity);
+    await assert.rejects(auth.generateKeyPair(), (err) => err.cause?.name === 'OperationError');
+    assert.equal(all.callCount(), 5);
+  });
+
+  it('isEd25519Supported() does not keep a false that comes only from refused keys', async (t) => {
+    const { isEd25519Supported } = await fresh('refused');
+    refuse(t, 5);
+    assert.equal(await isEd25519Supported(), false);
+    assert.equal(await isEd25519Supported(), true);
+  });
+
+  it('isEd25519Supported() asks once where Ed25519 is not supported, and keeps the answer', async (t) => {
+    const { isEd25519Supported } = await fresh('unsupported');
+    const probe = refuse(t, 1, 'NotSupportedError');
+    assert.equal(await isEd25519Supported(), false);
+    assert.equal(await isEd25519Supported(), false);
+    assert.equal(probe.callCount(), 1);
+  });
+
   it('a working runtime is unaffected by that wrapping', async () => {
     const keyPair = await auth.generateKeyPair(true);
     assert.ok(keyPair.publicKey);
