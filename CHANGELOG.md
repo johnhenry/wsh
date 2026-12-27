@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `http-fetch` operator: slow name lookups of one host no longer make the requests of another host time out (#404). The operator asks the system resolver for one name at a time for each host, over all its connections (for each channel, when it cannot tell which
+  host it is), and a request that ends while it waits asks nothing. When two or more hosts have slow lookups, others can still time out. A `lookup` of your own is asked at once, as before.
+
 ## 0.72.0 / Rust `rust-v0.37.0` (2026-12-27)
 
 ### Upgrading
@@ -22,11 +29,6 @@
 - Rust: `RestartPty` works while somebody is attached: the session goes on with the new program, and everybody attached hears it (#433). It needs control of the session, keeps the environment of the session, and starts the `command=` of a key that has one.
 - Rust: channel numbers and uploads under way belong to their connection.
 - Rust: the session list shows the sessions that the login may attach to.
-
-### Fixed
-
-- `http-fetch` operator: slow name lookups of one host no longer make the requests of another host time out (#404). The operator asks the system resolver for one name at a time for each host, over all its connections (for each channel, when it cannot tell which
-  host it is), and a request that ends while it waits asks nothing. When two or more hosts have slow lookups, others can still time out. A `lookup` of your own is asked at once, as before.
 
 ## 0.71.0 / Rust `rust-v0.36.0` (2026-12-27)
 
