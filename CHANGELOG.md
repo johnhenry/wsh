@@ -7,6 +7,8 @@
 - Rust: `wsh` and `wsh-client` try all addresses of a name, each with a head start of 250 ms, over WebTransport and over WebSocket. `wsh localhost` took 10 s with a server that listens on IPv4 only, as `wsh-server` does, and
   `-t wt` failed: WebTransport tried only the first address, usually `::1`. The certificate is checked against the name, as before (#454).
 - Rust: a server certificate that is not accepted is told as the reason also when another address of the name does not answer; it was a timeout before. For a server on this machine the message has the command that pins its certificate.
+- `http-fetch` operator: slow name lookups of one host no longer make the requests of another host time out (#404). The operator asks the system resolver for one name at a time for each host, over all its connections (for each channel, when it cannot tell which
+  host it is), and a request that ends while it waits asks nothing. When two or more hosts have slow lookups, others can still time out. A `lookup` of your own is asked at once, as before.
 
 ## 0.72.0 / Rust `rust-v0.37.0` (2026-12-27)
 
