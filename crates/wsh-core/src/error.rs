@@ -2,6 +2,7 @@ use thiserror::Error;
 
 /// Errors produced by the wsh protocol layer.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum WshError {
     #[error("codec error: {0}")]
     Codec(String),

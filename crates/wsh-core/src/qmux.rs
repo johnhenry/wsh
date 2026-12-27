@@ -97,6 +97,7 @@ pub fn varint_length(value: u64) -> usize {
 // ── QUIC transport error codes (RFC 9000 §20.1, values used by wsh) ───
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ErrorCode {
     NoError,
     InternalError,

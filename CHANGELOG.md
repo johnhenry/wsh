@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Upgrading
+
+- Rust: a `match` on one of the crates' error enums needs an arm for the rest (`_ => ...`). They are now `#[non_exhaustive]`, so that a new variant is no break later on: `WshError`, `LookupError`, `AdmitRefusal`, `StreamRefusal`, `EndReason`, `StrictCode`, `FrameError`,
+  `qmux::ErrorCode` and `AddressRefusal` in `wsh-core`, `objects::ErrorKind` in `wsh-client`.
+- Rust: a login that the host refused is `WshError::LoginRefused` in `wsh-client`. `AuthFailed` is a login that the client itself did not go on with. The text of the error is the same.
+- `http-fetch` operator: the lookups of the system resolver for one host run one after the other; Node ran two at once. A host that asks for many slow names can reach its time limit sooner, and a name that never answers holds up the host's other requests. With a `lookup` of
+  your own nothing changes.
+
 ### Fixed
 
 - Rust: `wsh` and `wsh-client` try all addresses of a name, each with a head start of 250 ms, over WebTransport and over WebSocket. `wsh localhost` took 10 s with a server that listens on IPv4 only, as `wsh-server` does, and
@@ -10,7 +18,7 @@
 - `http-fetch` operator: slow name lookups of one host no longer make the requests of another host time out (#404). The operator asks the system resolver for one name at a time for each host, over all its connections (for each channel, when it cannot tell which
   host it is), and a request that ends while it waits asks nothing. When two or more hosts have slow lookups, others can still time out. A `lookup` of your own is asked at once, as before.
 - Rust: `wsh` does not try a key or a password again over WebSocket that the host refused over WebTransport. It used two of the five login attempts that `wsh-server` allows in a minute (#410). A login that was refused for want of a channel binding, or that took
-  too long, is still tried over WebSocket. In `wsh-client`, a login that the host refused is now `WshError::LoginRefused`; `AuthFailed` is a login that the client itself did not go on with.
+  too long, is still tried over WebSocket.
 
 ## 0.72.0 / Rust `rust-v0.37.0` (2026-12-27)
 

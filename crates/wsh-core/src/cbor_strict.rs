@@ -37,6 +37,7 @@ pub const MAX_CONTAINERS: usize = 1_000_000;
 
 /// Which rule an input broke (the same strings as `CborError.code` in `src/cbor.mjs`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum StrictCode {
     Truncated,
     LengthExceedsBuffer,
