@@ -1284,6 +1284,18 @@ export function createConnectionFactory(cfg) {
       return ch;
     }
 
+    /**
+     * Whether this connection may control a session that another principal opened (it came with the session's token). Typing into it
+     * is running commands in a terminal: its key must be allowed to open both a pty and an exec channel (where the session runs, if
+     * that is a target), and not be tied to one command. Otherwise it reads only. `max-sessions` does not matter: it opens none.
+     */
+    async function mayControl(s) {
+      const target = s.target;
+      const allowed = ['pty', 'exec'].every((channel) => permissionSets().every((p) => !checkKeyRequest(p, { kind: 'open', channel, target })));
+      if (!allowed) return false;
+      return target === undefined || !(await resolveTarget(target, s.kind)).refuse;
+    }
+
     async function handleAttach(m, isResume) {
       const reg = cfg.sessions;
       const fail = (code, message) => send(errorMsg({ code, message }));
@@ -1292,12 +1304,15 @@ export function createConnectionFactory(cfg) {
       const mine = !!s && s.owner.principal === principalKey();
       const tokenOk = !!s && m.token !== undefined && reg.checkToken(s, m.token);
       // Attach: the token OR ownership. Resume: the token AND ownership (the credentialed connection coming back).
-      if (!s || !(isResume ? tokenOk && mine : tokenOk || mine)) {
+      // A key past its `expires` gets nothing, whatever it holds.
+      if (!s || !(isResume ? tokenOk && mine : tokenOk || mine) || keyRefusal({ kind: 'login' })) {
         log(`${isResume ? 'resume' : 'attach'} refused for ${String(m.session_id).slice(0, 8)}`);
         return fail(2, 'unknown session or not authorized');
       }
       if ([...channels.values()].some((c) => c.session === s)) return fail(3, 'already attached to this session on this connection');
-      const mode = !isResume && /^(readonly|read|view|ro)$/i.test(String(m.mode ?? '')) ? 'readonly' : 'control';
+      const wantsToRead = !isResume && /^(readonly|read|view|ro)$/i.test(String(m.mode ?? ''));
+      const mode = !wantsToRead && (mine || await mayControl(s)) ? 'control' : 'readonly';
+      if (reg.get(m.session_id) !== s) return fail(2, 'unknown session or not authorized');
       const channelId = state.nextChannel + 1;
       const att = virtualAttachment(s, channelId, mode);
       const writerId = mode === 'control' ? m.writer_id : undefined;
@@ -1374,7 +1389,7 @@ export function createConnectionFactory(cfg) {
 
       const channelId = ++state.nextChannel;
       const abort = new AbortController();
-      const hosted = cfg.sessions ? cfg.sessions.create({ owner: ownerRecord(), kind: 'exec', command }) : null;
+      const hosted = cfg.sessions ? cfg.sessions.create({ owner: ownerRecord(), kind: 'exec', command, target: target ?? undefined }) : null;
       let stream = null;
       let primerChecked = false;
       let wq = Promise.resolve();
@@ -1669,7 +1684,7 @@ export function createConnectionFactory(cfg) {
       };
 
       if (cfg.sessions) {
-        const hosted = cfg.sessions.create({ owner: ownerRecord(), kind: 'pty', command: m.command });
+        const hosted = cfg.sessions.create({ owner: ownerRecord(), kind: 'pty', command: m.command, target: target ?? undefined });
         hosted.handlers = ctl;
         const att = virtualAttachment(hosted, channelId, 'control');
         attachedChannel(hosted, att);

@@ -144,6 +144,8 @@ async fn attach(
         channel_id: conn_id as u32,
         mode: mode.into(),
         username: "alice".into(),
+        identity: "fp".into(),
+        basis: None,
         tx,
         input: None,
         input_count: None,

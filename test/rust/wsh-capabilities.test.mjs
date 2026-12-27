@@ -131,8 +131,9 @@ describe('Rust wsh-server: per-key capabilities on Open and FileOp (#122)', () =
 });
 
 describe('Rust wsh-server: per-key capabilities on MCP and login (#122)', () => {
-  let s; const soon = Math.floor(Date.now() / 1000) + 3;
+  let s; let soon;
   before(async () => {
+    soon = Math.floor(Date.now() / 1000) + 10; // from here, not from when the file is loaded: the tests above take their time
     s = await startServer({
       caps: {
         exec: ['exec'], mcpAll: ['mcp:*'],
