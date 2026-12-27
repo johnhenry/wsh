@@ -185,7 +185,7 @@ Every message of the protocol, in opcode order. A message being defined does not
 | gateway | ListenUnix | 0x65 | `listenUnix` | `client.listenUnix()` | yes | yes | yes | yes | Sent by the client to ask the host to LISTEN on a unix-domain socket at `path` on the host's file system and hand each connection to the client (OpenSSH `-R /remote.sock:...`). |
 | guest | GuestInvite | 0x80 | `guestInvite` | `client.inviteGuest()` | - | yes | yes | - | Sent by the session owner to create an ephemeral guest token. |
 | guest | GuestJoin | 0x81 | `guestJoin` | `client.joinAsGuest()` | - | yes | yes | - | Sent by a guest to join a session using an ephemeral token. |
-| guest | GuestRevoke | 0x82 | `guestRevoke` | `client.revokeGuest()` | - | yes | yes | - | Sent by the session owner to revoke an outstanding guest token. |
+| guest | GuestRevoke | 0x82 | `guestRevoke` | `client.revokeGuest()` | - | yes | yes | - | Sent by the session owner to revoke a guest token, used or not. |
 | sharing | ShareSession | 0x83 | `shareSession` | `client.shareSession()` | - | yes | yes | - | Sent by the session owner to create a shareable read-only link. |
 | sharing | ShareRevoke | 0x84 | `shareRevoke` | `client.revokeShare()` | - | yes | yes | - | Sent by the session owner to revoke an active share link. |
 | compression | CompressBegin | 0x85 | `compressBegin` | `client.negotiateCompression()` | - | yes | yes | - | Propose stream compression. |

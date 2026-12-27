@@ -4,7 +4,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/johnhenry/wsh/main/scripts/install.sh | sh
 #
 # Settings (environment):
-#   WSH_VERSION=rust-v0.36.0   a release tag (default: the newest rust-v* release; the npm releases, v*, have no binaries)
+#   WSH_VERSION=rust-v0.37.0   a release tag (default: the newest rust-v* release; the npm releases, v*, have no binaries)
 #   WSH_INSTALL_DIR=DIR        where the binaries go (default: ~/.local/bin)
 #   WSH_SERVER=1               also install wsh-server
 #

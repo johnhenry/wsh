@@ -119,12 +119,12 @@ await client.resumeSession(session.sessionId, session.resumeToken, { lastSeq });
 
 // Any other authorized principal attaches without a token -- ownership
 // or an ACL grant is enough:
-await client.grantSessionAccess(session.sessionId, 'bob');  // by the owner
-await otherClient.attachSession(session.sessionId);         // by 'bob'
+await client.grantSessionAccess(session.sessionId, 'bob');  // by the owner; 'bob' may watch (['control']: type too)
+await otherClient.attachSession(session.sessionId);         // by 'bob' (a key with options: grant to its fingerprint)
 
 // Other session-management round trips:
 await client.detach(session.sessionId);   // leave it running server-side
-await client.listRemoteSessions();        // sessions this key can see
+await client.listRemoteSessions();        // sessions this key may attach to
 ```
 
 `@johnhenry/wsh/server` implements all of it with its [`sessions`

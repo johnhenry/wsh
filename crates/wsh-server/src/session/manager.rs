@@ -3,6 +3,7 @@
 //! Tracks all active sessions, handles creation, attachment, detachment,
 //! and garbage collection of expired/idle sessions.
 
+use super::access::{self, Access, Basis, Caller, Invitation, Principal, Proof};
 use super::input::{Input, InputChannel};
 use super::output_queue::{
     AttachmentQueue, Rest, MAX_LAGGING, MAX_LAGGING_TOTAL, MAX_LAST_OF_THE_FIRST,
@@ -12,7 +13,7 @@ use super::pipes::{PipeHandle, SessionIo, TOO_MUCH_INPUT};
 use super::pty::PtyHandle;
 use super::recording::{RecordingEvent, SessionRecorder};
 use super::ring_buffer::RingBuffer;
-use crate::auth::permissions::KeyPermissions;
+use crate::auth::permissions::{KeyPermissions, KeyRequest};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -61,7 +62,12 @@ pub struct Attachment {
     pub channel_id: u32,
     /// `"control"` or `"readonly"`.
     pub mode: String,
+    /// What its client calls itself. Who it is: `identity`.
     pub username: String,
+    /// The key of its login, or the user of a password login (see `access::identity`).
+    pub identity: String,
+    /// The grant or invitation it rests on: it ends with that.
+    pub basis: Option<Basis>,
     pub tx: AttachmentQueue,
     /// While it is attached its input counts for its connection (see `InputMeter::channel`).
     pub input: Option<Arc<InputChannel>>,
@@ -75,7 +81,7 @@ pub struct Attachment {
 /// input reached the process.
 #[derive(Debug)]
 pub struct InputWriter {
-    username: String,
+    identity: String,
     id: String,
     /// Input bytes passed to the process: `AttachmentInfo.input_seq`.
     count: Arc<AtomicU64>,
@@ -90,6 +96,10 @@ pub enum AttachError {
     Gap(String),
     /// As many are attached as may be.
     Full(String),
+    /// The caller may not.
+    Refused,
+    /// The invitation was used, taken back, or is too old.
+    Invitation,
 }
 
 /// Metadata about a single session.
@@ -104,6 +114,16 @@ pub struct Session {
     pub fingerprint: String,
     /// Permissions granted to this session.
     pub permissions: KeyPermissions,
+    /// Who else may do what (`SessionGrant`).
+    pub grants: HashMap<Principal, Access>,
+    /// By token.
+    pub invitations: HashMap<String, Invitation>,
+    /// The kind of channel that opened it: a restart needs the same permission.
+    pub kind: ChannelKind,
+    /// The variables that the program got.
+    pub env: Option<HashMap<String, String>>,
+    /// Which program runs in it: a restart starts the next one. What comes from an earlier one is ignored.
+    pub program: u64,
     /// What runs the process: a PTY, or plain pipes for `stdio: "pipes"` exec.
     pub io: SessionIo,
     /// Pipes sessions only: (opener's channel id, channel id carrying stderr).
@@ -129,6 +149,31 @@ pub struct Session {
     pub ttl_secs: u64,
     /// Idle timeout in seconds.
     pub idle_timeout_secs: u64,
+}
+
+impl Session {
+    /// Who it belongs to (see `access::identity`).
+    pub fn identity(&self) -> String {
+        access::identity(&self.username, &self.fingerprint)
+    }
+}
+
+/// What became of a change to who may use a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    Done,
+    /// There was nothing to take back.
+    Nothing,
+    /// The caller may not.
+    Refused,
+}
+
+/// What a restart starts.
+#[derive(Debug)]
+pub struct RestartPlan {
+    pub command: Option<String>,
+    pub size: (u16, u16),
+    pub env: Option<HashMap<String, String>>,
 }
 
 /// Information returned when listing sessions.
@@ -219,6 +264,11 @@ impl SessionManager {
             username,
             fingerprint,
             permissions,
+            grants: HashMap::new(),
+            invitations: HashMap::new(),
+            kind: ChannelKind::Pty,
+            env: env.cloned(),
+            program: 0,
             io,
             stderr_route: None,
             ring_buffer: RingBuffer::new(DEFAULT_RING_BUFFER_SIZE),
@@ -294,6 +344,146 @@ impl SessionManager {
         Ok(())
     }
 
+    /// What `caller` may do with a session: see `access`. An attachment that its connection holds counts.
+    pub async fn access(&self, session_id: &str, caller: &Caller) -> Option<Access> {
+        let sessions = self.sessions.read().await;
+        access::decide_attached(sessions.get(session_id)?, caller)
+    }
+
+    /// The sessions `caller` may at least read, for a list.
+    pub async fn list_for(&self, caller: &Caller) -> Vec<SessionInfo> {
+        let mut all = self.list().await;
+        let sessions = self.sessions.read().await;
+        all.retain(|info| {
+            let session = sessions.get(&info.id);
+            session.is_some_and(|s| access::decide_attached(s, caller).is_some())
+        });
+        all
+    }
+
+    /// Give `principal` this access to a session, or take it back (`None`), as `caller`. Attachments that rest on it follow at
+    /// once.
+    pub async fn grant(
+        &self,
+        session_id: &str,
+        caller: &Caller,
+        principal: &Principal,
+        access: Option<Access>,
+    ) -> Change {
+        let mut sessions = self.sessions.write().await;
+        let Some(session) = sessions.get_mut(session_id) else {
+            return Change::Refused;
+        };
+        if access::decide_attached(session, caller) != Some(Access::Own) {
+            return Change::Refused;
+        }
+        match access {
+            Some(access) => {
+                session.grants.insert(principal.clone(), access);
+            }
+            None => {
+                if session.grants.remove(principal).is_none() {
+                    return Change::Nothing;
+                }
+            }
+        }
+        limit_attachments(session, &Basis::Grant(principal.clone()), access);
+        Change::Done
+    }
+
+    /// Keep an invitation of `caller` to a session. Returns whether the caller may invite.
+    pub async fn invite(
+        &self,
+        session_id: &str,
+        caller: &Caller,
+        token: &str,
+        invitation: Invitation,
+    ) -> bool {
+        let mut sessions = self.sessions.write().await;
+        let Some(session) = sessions.get_mut(session_id) else {
+            return false;
+        };
+        if access::decide_attached(session, caller) != Some(Access::Own) {
+            return false;
+        }
+        session.invitations.insert(token.to_string(), invitation);
+        true
+    }
+
+    /// The session that an invitation is to. Whether it still counts: `attach_with_replay`, which uses it up.
+    pub async fn invited_to(&self, token: &str) -> Option<String> {
+        let sessions = self.sessions.read().await;
+        let session = sessions
+            .values()
+            .find(|s| s.invitations.contains_key(token));
+        session.map(|s| s.id.clone())
+    }
+
+    /// Take an invitation back, as `caller`: who came with it leaves, and nobody comes with it any more.
+    pub async fn take_invitation_back(&self, token: &str, caller: &Caller) -> Change {
+        let mut sessions = self.sessions.write().await;
+        let its = |s: &&mut Session| s.invitations.contains_key(token);
+        let Some(session) = sessions.values_mut().find(its) else {
+            return Change::Nothing;
+        };
+        if access::decide_attached(session, caller) != Some(Access::Own) {
+            return Change::Refused;
+        }
+        session.invitations.remove(token);
+        limit_attachments(session, &Basis::Guest(token.to_string()), None);
+        Change::Done
+    }
+
+    /// Whether this channel is attached to the session.
+    pub async fn is_attached(&self, session_id: &str, channel_id: u32) -> bool {
+        let sessions = self.sessions.read().await;
+        let session = sessions.get(session_id);
+        session.is_some_and(|s| s.attachments.iter().any(|a| a.channel_id == channel_id))
+    }
+
+    /// What a restart of the session would start for `caller`, who asked for `command`: what its key may open, and the command
+    /// its key is tied to instead of the one it named.
+    pub async fn plan_restart(
+        &self,
+        session_id: &str,
+        caller: &Caller,
+        command: Option<&str>,
+    ) -> WshResult<RestartPlan> {
+        let sessions = self.sessions.read().await;
+        let session = sessions
+            .get(session_id)
+            .ok_or_else(|| WshError::SessionNotFound(session_id.to_string()))?;
+        may_restart(session, caller)?;
+        let size = session.io.as_pty().map_or((80, 24), PtyHandle::size);
+        let forced = caller.permissions.forced_command.clone();
+        Ok(RestartPlan {
+            command: forced.or_else(|| command.map(str::to_string)),
+            size,
+            env: session.env.clone(),
+        })
+    }
+
+    /// Put `new` in the place of the program, if `caller` may (still) do that. Returns the old one, which the caller ends, and the
+    /// number of the new one; `new` comes back if it may not.
+    pub async fn replace_program(
+        &self,
+        session_id: &str,
+        caller: &Caller,
+        new: PtyHandle,
+    ) -> Result<(SessionIo, u64), (PtyHandle, WshError)> {
+        let mut sessions = self.sessions.write().await;
+        let Some(session) = sessions.get_mut(session_id) else {
+            return Err((new, WshError::SessionNotFound(session_id.to_string())));
+        };
+        if let Err(e) = may_restart(session, caller) {
+            return Err((new, e));
+        }
+        session.program += 1;
+        session.last_activity = Instant::now();
+        let old = std::mem::replace(&mut session.io, SessionIo::Pty(new));
+        Ok((old, session.program))
+    }
+
     /// Attach (`from: None`, the retained output) or resume (`from: Some(last_seq)`,
     /// only the bytes after it) a connection to a session.
     ///
@@ -308,6 +498,9 @@ impl SessionManager {
     /// `Resume.last_seq`): a `last_seq` older than the ring still holds, or
     /// newer than the session produced, is refused with a `Gap` naming it.
     ///
+    /// `access::decide` says whether `caller` may, and whether only to read: `att.mode` is what it asked for, and the Presence says
+    /// what it got.
+    ///
     /// `writer_id` names the writer the attachment types for (wsh #384). If
     /// the session knows it, its earlier attachment is removed (and told
     /// `Close`) in the same critical section that reads its count, so the
@@ -315,12 +508,32 @@ impl SessionManager {
     pub async fn attach_with_replay(
         &self,
         session_id: &str,
+        caller: &Caller,
+        proof: Proof<'_>,
         mut att: Attachment,
         from: Option<u64>,
         writer_id: Option<&str>,
     ) -> Result<u64, AttachError> {
         let mut sessions = self.sessions.write().await;
         let session = sessions.get_mut(session_id).ok_or(AttachError::NotFound)?;
+        let mut allowed = access::decide(session, caller, proof).ok_or(AttachError::Refused);
+        if let Proof::Guest(token) = proof {
+            // Who comes with an invitation has what that gives, also if they have more without it, and leaves with it.
+            let open = session.invitations.get(token).filter(|i| i.is_open());
+            let invitation = open.ok_or(AttachError::Invitation)?;
+            if let Ok(allowed) = &mut allowed {
+                if !invitation.control {
+                    allowed.access = Access::View;
+                }
+                allowed.basis = Some(Basis::Guest(token.to_string()));
+            }
+        }
+        let allowed = allowed?;
+        if allowed.access < Access::Control {
+            att.mode = Access::View.mode().to_string();
+        }
+        att.identity = caller.identity();
+        att.basis = allowed.basis;
         let start = session.ring_buffer.start_seq();
         let end = session.ring_buffer.total_written();
         let from = match from {
@@ -342,6 +555,11 @@ impl SessionManager {
             return Err(AttachError::Full(format!(
                 "too many clients are attached to this session ({most})"
             )));
+        }
+        if let Proof::Guest(token) = proof {
+            if let Some(invitation) = session.invitations.get_mut(token) {
+                invitation.used = true;
+            }
         }
 
         let input_seq = take_writer(session, &mut att, writer_id);
@@ -509,8 +727,16 @@ impl SessionManager {
     /// room for more, so that the process waits for a client that does not
     /// read, as with ssh, and what waits here is bounded.
     pub async fn push_output(&self, session_id: &str, data: &[u8]) -> bool {
+        self.push_output_of(session_id, 0, data).await
+    }
+
+    /// As `push_output`, from the `program`th program of the session. `false` too once another one has taken its place.
+    pub async fn push_output_of(&self, session_id: &str, program: u64, data: &[u8]) -> bool {
         let mut sessions = self.sessions.write().await;
-        let Some(session) = sessions.get_mut(session_id) else {
+        let Some(session) = sessions
+            .get_mut(session_id)
+            .filter(|s| s.program == program)
+        else {
             return false;
         };
         session.last_activity = Instant::now();
@@ -667,8 +893,16 @@ impl SessionManager {
     /// is dropped; if nobody is attached it lingers (with the exit code) so a
     /// later Attach/Resume can still replay the output and report the exit.
     pub async fn finish(&self, session_id: &str, code: i32) {
+        self.finish_of(session_id, 0, code).await;
+    }
+
+    /// As `finish`, of the `program`th program of the session: nothing ends if another one has taken its place.
+    pub async fn finish_of(&self, session_id: &str, program: u64, code: i32) {
         let mut sessions = self.sessions.write().await;
-        let Some(session) = sessions.get_mut(session_id) else {
+        let Some(session) = sessions
+            .get_mut(session_id)
+            .filter(|s| s.program == program)
+        else {
             return;
         };
         session.last_activity = Instant::now();
@@ -768,6 +1002,8 @@ impl SessionManager {
                 return false;
             }
 
+            // One that was used stays: it can be taken back.
+            session.invitations.retain(|_, i| i.used || i.is_open());
             true
         });
 
@@ -829,7 +1065,8 @@ fn pace_setter(session: &Session) -> Option<&Attachment> {
     let limit = limit_of(session);
     let all = session.attachments.iter();
     let controls = all.filter(|a| a.mode == "control" && !a.tx.is_closed());
-    let (owners, guests): (Vec<_>, Vec<_>) = controls.partition(|a| a.username == session.username);
+    let (owners, guests): (Vec<_>, Vec<_>) =
+        controls.partition(|a| a.identity == session.identity());
     let ranked = if owners.is_empty() { guests } else { owners };
     let awake = ranked.iter().find(|a| !a.tx.is_passed_over(limit));
     awake.or(ranked.first()).copied()
@@ -865,9 +1102,9 @@ fn most_attached(
     writer_id: Option<&str>,
 ) -> Option<usize> {
     session.attachments.retain(|a| !a.tx.is_closed());
-    let owner = att.mode == "control" && att.username == session.username;
+    let owner = att.mode == "control" && att.identity == session.identity();
     let most = MAX_ATTACHMENTS + if owner { MORE_FOR_THE_OWNER } else { 0 };
-    let is_its = |w: &&InputWriter| Some(w.id.as_str()) == writer_id && w.username == att.username;
+    let is_its = |w: &&InputWriter| Some(w.id.as_str()) == writer_id && w.identity == att.identity;
     let comes_back = att.mode == "control"
         && session.writers.iter().find(is_its).is_some_and(|w| {
             let mut all = session.attachments.iter();
@@ -898,6 +1135,60 @@ fn cut_off(session: &mut Session, queue: &AttachmentQueue) {
     warn!(session_id = %id, conn_id = a.conn_id, behind, "cutting off a client that has not kept up");
 }
 
+/// Whether `caller` may start a program in this session: it controls the session, and its key may open such a channel.
+fn may_restart(session: &Session, caller: &Caller) -> WshResult<()> {
+    if access::decide_attached(session, caller) < Some(Access::Control) {
+        return Err(WshError::AuthFailed(
+            "not authorized to restart PTY for this session".into(),
+        ));
+    }
+    let request = match session.kind {
+        ChannelKind::Exec => KeyRequest::OpenExec,
+        _ => KeyRequest::OpenPty,
+    };
+    if let Err(refusal) = caller.permissions.check(request, 0) {
+        return Err(WshError::AuthFailed(refusal.reason));
+    }
+    if session.io.as_pty().is_none() {
+        return Err(WshError::Other(
+            "cannot restart a pipes (non-PTY) exec session".into(),
+        ));
+    }
+    if session.exit_code.is_some() {
+        return Err(WshError::Other("the session is over".into()));
+    }
+    Ok(())
+}
+
+/// The attachments that rest on `basis` may do no more than `access` from now on.
+fn limit_attachments(session: &mut Session, basis: &Basis, access: Option<Access>) {
+    let mut changed = false;
+    session.attachments.retain_mut(|a| {
+        if a.basis.as_ref() != Some(basis) {
+            return true;
+        }
+        match access {
+            None => {
+                let _ = a.tx.send(close_envelope(a.channel_id));
+                a.tx.cut(None);
+                changed = true;
+                false
+            }
+            Some(access) => {
+                if access < Access::Control && a.mode == "control" {
+                    a.mode = access.mode().to_string();
+                    changed = true;
+                }
+                true
+            }
+        }
+    });
+    if changed {
+        let id = session.id.clone();
+        broadcast_presence(session, &id, None);
+    }
+}
+
 /// Remove the attachments that `leaves` picks. What still waits for them is not sent.
 fn detach(session: &mut Session, leaves: impl Fn(&Attachment) -> bool) {
     session.attachments.retain(|a| {
@@ -919,11 +1210,11 @@ fn take_writer(session: &mut Session, att: &mut Attachment, id: Option<&str>) ->
     let known = session
         .writers
         .iter()
-        .position(|w| w.id == id && w.username == att.username)
+        .position(|w| w.id == id && w.identity == att.identity)
         .map(|i| session.writers.remove(i));
     let seq = known.as_ref().map(|w| w.count.load(Ordering::Relaxed));
     let writer = known.unwrap_or_else(|| InputWriter {
-        username: att.username.clone(),
+        identity: att.identity.clone(),
         id: id.to_string(),
         count: Arc::default(),
     });
@@ -1023,6 +1314,432 @@ mod tests {
         }
     }
 
+    /// The key "fp" is alice's, and opens the sessions of these tests.
+    fn caller(user: &str, options: Option<&str>) -> Caller {
+        let fingerprint = if user == "alice" { "fp" } else { user };
+        Caller {
+            username: user.into(),
+            fingerprint: fingerprint.into(),
+            conn_id: Some(7),
+            permissions: KeyPermissions::from_options(fingerprint.into(), options),
+            restricted: options.is_some(),
+        }
+    }
+
+    impl SessionManager {
+        /// Attach with the session's token, as `att.username`.
+        async fn join(
+            &self,
+            id: &str,
+            att: Attachment,
+            from: Option<u64>,
+            writer: Option<&str>,
+        ) -> Result<u64, AttachError> {
+            let who = caller(&att.username, None);
+            self.attach_with_replay(id, &who, Proof::Token, att, from, writer)
+                .await
+        }
+    }
+
+    fn named(principal: &str) -> Principal {
+        Principal::parse(principal).unwrap()
+    }
+
+    fn invitation(control: bool) -> Invitation {
+        Invitation {
+            control,
+            until: Instant::now() + std::time::Duration::from_secs(60),
+            used: false,
+        }
+    }
+
+    fn login(user: &str, fingerprint: &str, options: Option<&str>) -> Caller {
+        Caller {
+            username: user.into(),
+            fingerprint: fingerprint.into(),
+            conn_id: None,
+            permissions: KeyPermissions::from_options(fingerprint.into(), options),
+            restricted: options.is_some(),
+        }
+    }
+
+    /// Who gets what in a session that the key "fp" opened as alice, with these grants.
+    #[tokio::test]
+    async fn who_may_do_what_with_a_session() {
+        use Access::{Control, Own, View};
+        let mgr = SessionManager::new(8, 3600, 3600);
+        let id = session_with_output(&mgr, b"").await;
+        let owner = login("alice", "fp", None);
+        let key = &"abcd".repeat(16);
+        let shout = &key.to_uppercase();
+        let grants = [("bob", Control), ("reader", View), (shout, Control)];
+        for (principal, access) in grants {
+            let given = mgr
+                .grant(&id, &owner, &named(principal), Some(access))
+                .await;
+            assert_eq!(given, Change::Done);
+        }
+        for (token, control) in [("g", true), ("r", false)] {
+            assert!(mgr.invite(&id, &owner, token, invitation(control)).await);
+        }
+        let guest = |control| Proof::Guest(if control { "g" } else { "r" });
+        let rows: &[(&str, &str, Option<&str>, Proof<'_>, Option<Access>)] = &[
+            // The key that opened it, whatever it calls itself and whatever its options are.
+            ("alice", "fp", None, Proof::None, Some(Own)),
+            ("mallory", "fp", Some("restrict"), Proof::None, Some(Own)),
+            (
+                "alice",
+                "fp",
+                Some("expires=2001-01-01T00:00:00Z"),
+                Proof::None,
+                None,
+            ),
+            // The same name.
+            ("alice", "k", None, Proof::None, Some(Control)),
+            ("alice", "", None, Proof::None, Some(Control)),
+            ("alice", "k", Some("restrict"), Proof::None, None),
+            ("alice", "k", Some("max-sessions=3"), Proof::None, None),
+            ("alice", "k", Some("no-port-forwarding"), Proof::None, None),
+            (
+                "alice",
+                "k",
+                Some("capabilities=\"pty,exec\""),
+                Proof::None,
+                None,
+            ),
+            // Nothing.
+            ("mallory", "k", None, Proof::None, None),
+            ("mallory", "", None, Proof::None, None),
+            // The token, up to what the key may do.
+            ("mallory", "k", None, Proof::Token, Some(Control)),
+            ("mallory", "k", Some("restrict"), Proof::Token, Some(View)),
+            ("mallory", "k", Some("no-pty"), Proof::Token, Some(View)),
+            (
+                "mallory",
+                "k",
+                Some("restrict,permit-exec"),
+                Proof::Token,
+                Some(View),
+            ),
+            (
+                "mallory",
+                "k",
+                Some("restrict,permit-pty"),
+                Proof::Token,
+                Some(Control),
+            ),
+            (
+                "mallory",
+                "k",
+                Some("restrict,permit-pty,permit-exec"),
+                Proof::Token,
+                Some(Control),
+            ),
+            (
+                "mallory",
+                "k",
+                Some("command=\"date\""),
+                Proof::Token,
+                Some(View),
+            ),
+            (
+                "mallory",
+                "k",
+                Some("capabilities=\"pty\""),
+                Proof::Token,
+                Some(View),
+            ),
+            (
+                "mallory",
+                "k",
+                Some("capabilities=\"pty,exec\""),
+                Proof::Token,
+                Some(Control),
+            ),
+            (
+                "mallory",
+                "k",
+                Some("expires=2001-01-01T00:00:00Z"),
+                Proof::Token,
+                None,
+            ),
+            // A guest.
+            ("mallory", "k", None, guest(false), Some(View)),
+            ("mallory", "k", None, guest(true), Some(Control)),
+            ("mallory", "k", Some("restrict"), guest(true), Some(View)),
+            ("mallory", "k", None, Proof::Guest("other"), None),
+            // Grants: a name for who proves it or gains nothing by it, a fingerprint for that key.
+            ("bob", "k", None, Proof::None, Some(Control)),
+            ("bob", "", None, Proof::None, Some(Control)),
+            ("bob", "k", Some("restrict"), Proof::None, None),
+            ("reader", "k", None, Proof::None, Some(View)),
+            ("reader", "k", None, Proof::Token, Some(Control)),
+            ("Bob", "k", None, Proof::None, None),
+            ("x", key, None, Proof::None, Some(Control)),
+            ("x", key, Some("restrict"), Proof::None, Some(View)),
+            (key, "k", None, Proof::None, None),
+        ];
+        for (user, key, options, proof, expected) in rows {
+            let who = login(user, key, *options);
+            let decided = mgr
+                .with_session(&id, |s| Ok(access::decide(s, &who, *proof)))
+                .await
+                .unwrap();
+            assert_eq!(
+                decided.map(|a| a.access),
+                *expected,
+                "{user} {key:?} {options:?} {proof:?}"
+            );
+        }
+    }
+
+    /// A session of a password login belongs to that user, not to a key that says the name.
+    #[tokio::test]
+    async fn a_password_login_owns_its_sessions() {
+        let mgr = SessionManager::new(8, 3600, 3600);
+        let id = session_with_output(&mgr, b"").await;
+        mgr.with_session_mut(&id, |s| {
+            s.fingerprint = String::new();
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let access = async |who: Caller| mgr.access(&id, &who).await;
+        assert_eq!(access(login("alice", "", None)).await, Some(Access::Own));
+        let key = login("alice", "k", None);
+        assert_eq!(access(key.clone()).await, Some(Access::Control));
+        assert_eq!(
+            mgr.grant(&id, &key, &named("bob"), Some(Access::View))
+                .await,
+            Change::Refused
+        );
+        assert_eq!(access(login("alice", "k", Some("restrict"))).await, None);
+        assert_eq!(access(login("password:alice", "k", None)).await, None);
+        assert_eq!(access(login("bob", "", None)).await, None);
+    }
+
+    /// What rests on a grant or an invitation ends, or shrinks, with it.
+    #[tokio::test]
+    async fn an_attachment_follows_its_grant() {
+        let mgr = SessionManager::new(8, 3600, 3600);
+        let id = session_with_output(&mgr, b"").await;
+        let owner = login("alice", "fp", None);
+        let mut bob = login("bob", "k", None);
+        bob.conn_id = Some(7);
+        let write = async |channel| {
+            let input = typed(b"x");
+            mgr.write_input(&id, Some(7), channel, input).await.unwrap()
+        };
+        assert_eq!(
+            mgr.grant(&id, &owner, &named("bob"), Some(Access::Control))
+                .await,
+            Change::Done
+        );
+        let (att, mut rx) = attachment(3, "control");
+        mgr.attach_with_replay(&id, &bob, Proof::None, att, None, None)
+            .await
+            .unwrap();
+        assert!(write(3).await);
+        assert_eq!(
+            mgr.grant(&id, &bob, &named("carol"), Some(Access::View))
+                .await,
+            Change::Refused
+        );
+        assert_eq!(
+            mgr.grant(&id, &owner, &named("bob"), Some(Access::View))
+                .await,
+            Change::Done
+        );
+        assert!(!write(3).await);
+        assert!(mgr.push_output(&id, b"more").await);
+        assert_eq!(
+            mgr.grant(&id, &owner, &named("bob"), None).await,
+            Change::Done
+        );
+        assert_eq!(mgr.access(&id, &bob).await, None);
+        while rx.try_recv().is_some() {}
+        assert!(mgr.push_output(&id, b"secret").await);
+        assert!(rx.try_recv().is_none());
+
+        let (att, _rx) = attachment(4, "control");
+        assert!(mgr.invite(&id, &owner, "g", invitation(true)).await);
+        let proof = Proof::Guest("g");
+        mgr.attach_with_replay(&id, &bob, proof, att, None, None)
+            .await
+            .unwrap();
+        assert!(write(4).await);
+        mgr.gc().await;
+        let back = async |who| mgr.take_invitation_back("g", who).await;
+        assert_eq!(back(&bob).await, Change::Refused);
+        assert_eq!(back(&owner).await, Change::Done);
+        assert_eq!(back(&owner).await, Change::Nothing);
+        assert!(!write(4).await);
+    }
+
+    /// Taking an invitation back while the guest is on the way in: after the server found the session of the token, before the guest
+    /// is attached.
+    #[tokio::test]
+    async fn an_invitation_taken_back_while_the_guest_joins_lets_nobody_in() {
+        let mgr = SessionManager::new(8, 3600, 3600);
+        let id = session_with_output(&mgr, b"").await;
+        let owner = login("alice", "fp", None);
+        // Also somebody who may attach without it: with a token that is no longer good they do not.
+        for who in [login("bob", "k", None), login("alice", "k", None)] {
+            assert!(mgr.invite(&id, &owner, "g", invitation(true)).await);
+            assert_eq!(mgr.invited_to("g").await.as_ref(), Some(&id));
+            let back = mgr.take_invitation_back("g", &owner).await;
+            assert_eq!(back, Change::Done);
+            let (att, mut rx) = attachment(3, "control");
+            let joined = mgr
+                .attach_with_replay(&id, &who, Proof::Guest("g"), att, None, None)
+                .await;
+            assert!(matches!(joined, Err(AttachError::Invitation)));
+            assert!(rx.try_recv().is_none());
+            assert!(!mgr.is_attached(&id, 3).await);
+        }
+    }
+
+    /// An invitation is for one guest and until its time; whom it lets in, it gives what it says, and it is used only by who came in.
+    #[tokio::test]
+    async fn an_invitation_is_used_once() {
+        let mgr = SessionManager::new(8, 3600, 3600);
+        let id = session_with_output(&mgr, b"").await;
+        let owner = login("alice", "fp", None);
+        let over = login("bob", "k", Some("expires=2001-01-01T00:00:00Z"));
+        let bob = login("bob", "k", None);
+        let second = login("alice", "k", None); // may control the session without an invitation
+        let mut old = invitation(true);
+        old.until = Instant::now();
+        assert!(!mgr.invite(&id, &second, "x", invitation(true)).await);
+        assert!(mgr.invite(&id, &owner, "old", old).await);
+        assert!(mgr.invite(&id, &owner, "g", invitation(true)).await);
+        assert!(mgr.invite(&id, &owner, "r", invitation(false)).await);
+        let join = async |who, token, channel| {
+            let (att, rx) = attachment(channel, "control");
+            mgr.attach_with_replay(&id, who, Proof::Guest(token), att, None, None)
+                .await
+                .map(|_| rx) // who hears nothing any more counts as gone
+        };
+        assert!(matches!(
+            join(&bob, "old", 1).await,
+            Err(AttachError::Invitation)
+        ));
+        assert!(matches!(
+            join(&over, "g", 1).await,
+            Err(AttachError::Refused)
+        ));
+        let _bob = join(&bob, "g", 2).await.unwrap();
+        assert!(mgr.may_write(&id, Some(7), 2).await);
+        assert!(matches!(
+            join(&bob, "g", 3).await,
+            Err(AttachError::Invitation)
+        ));
+        let _second = join(&second, "r", 4).await.unwrap();
+        assert!(!mgr.may_write(&id, Some(7), 4).await);
+        mgr.gc().await;
+        assert_eq!(mgr.invited_to("old").await, None);
+        for (token, channel) in [("g", 2), ("r", 4)] {
+            assert!(mgr.is_attached(&id, channel).await);
+            let back = mgr.take_invitation_back(token, &owner).await;
+            assert_eq!(back, Change::Done);
+            assert!(!mgr.is_attached(&id, channel).await);
+        }
+    }
+
+    /// One form for who a grant is for, whoever writes it; what is neither a name nor a whole fingerprint is nobody.
+    #[tokio::test]
+    async fn a_grant_is_taken_back_however_its_fingerprint_is_written() {
+        let mgr = SessionManager::new(8, 3600, 3600);
+        let id = session_with_output(&mgr, b"").await;
+        let owner = login("alice", "fp", None);
+        let key = "0123456789abcdef".repeat(4);
+        let forms = [key.clone(), key.to_uppercase()];
+        let who = login("x", &key, None);
+        for given in &forms {
+            for back in &forms {
+                let access = Some(Access::Control);
+                assert_eq!(
+                    mgr.grant(&id, &owner, &named(given), access).await,
+                    Change::Done
+                );
+                let (att, _rx) = attachment(3, "control");
+                mgr.attach_with_replay(&id, &who, Proof::None, att, None, None)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    mgr.grant(&id, &owner, &named(back), None).await,
+                    Change::Done
+                );
+                assert!(!mgr.is_attached(&id, 3).await);
+                assert_eq!(
+                    mgr.grant(&id, &owner, &named(back), None).await,
+                    Change::Nothing
+                );
+            }
+        }
+        assert_eq!(
+            mgr.grant(&id, &owner, &named("bob"), Some(Access::View))
+                .await,
+            Change::Done
+        );
+        assert_eq!(
+            mgr.grant(&id, &owner, &named("Bob"), None).await,
+            Change::Nothing
+        );
+        let coloned = "01:23:45:67:89:ab:cd:ef:".repeat(4);
+        for nobody in [
+            "",
+            " bob",
+            "bob\n",
+            &key[..63],
+            &key[..40],
+            &format!("{key}0"),
+            &format!("{key} "),
+            &coloned,
+            "SHA256:abcd",
+        ] {
+            assert_eq!(Principal::parse(nobody), None, "{nobody:?}");
+        }
+        for name in [
+            "bob",
+            "Bob",
+            "deadbeef",
+            "a:b",
+            "bob@example.com",
+            &key[..32],
+        ] {
+            assert_eq!(Principal::parse(name), Some(Principal::Name(name.into())));
+        }
+    }
+
+    /// Every type of message has a rule, and one that names a session can be asked for it.
+    #[test]
+    fn every_message_has_a_rule() {
+        use access::{rule, Rule};
+        // They name no session: the connection's own id is asked for, which is never one.
+        let nameless = [
+            MsgType::Snapshot,
+            MsgType::EchoAck,
+            MsgType::EchoState,
+            MsgType::TermSync,
+            MsgType::TermDiff,
+            MsgType::SessionUnlink,
+            MsgType::NodeAnnounce,
+            MsgType::TerminalConfig,
+        ];
+        let source = include_str!("access.rs");
+        let of_session = &source[source.find("pub fn session_of").unwrap()..];
+        let mut seen = 0;
+        for t in (0..=255u8).filter_map(|n| MsgType::try_from(n).ok()) {
+            seen += 1;
+            if matches!(rule(t), Rule::Session(..)) {
+                let named = of_session.contains(&format!("Payload::{t:?}(p)"));
+                assert_ne!(named, nameless.contains(&t), "{t:?}");
+            }
+        }
+        assert!(seen > 100);
+    }
+
     async fn session_with_output(mgr: &SessionManager, output: &[u8]) -> String {
         let id = mgr
             .create(
@@ -1050,6 +1767,8 @@ mod tests {
                 channel_id,
                 mode: mode.into(),
                 username: "alice".into(),
+                identity: "fp".into(),
+                basis: None,
                 tx,
                 input: None,
                 input_count: None,
@@ -1081,10 +1800,7 @@ mod tests {
         let id = session_with_output(&mgr, b"hello world").await;
 
         let (att, mut rx) = attachment(5, "control");
-        let from = mgr
-            .attach_with_replay(&id, att, Some(6), None)
-            .await
-            .unwrap();
+        let from = mgr.join(&id, att, Some(6), None).await.unwrap();
         assert_eq!(from, 6);
         let (own, data, _) = drain(&mut rx);
         let own = own.expect("the caller's Presence entry");
@@ -1103,14 +1819,10 @@ mod tests {
         let mgr = SessionManager::new(8, 3600, 3600);
         let id = session_with_output(&mgr, b"abc").await;
         let (att, mut rx) = attachment(1, "control");
-        mgr.attach_with_replay(&id, att, Some(0), None)
-            .await
-            .unwrap();
+        mgr.join(&id, att, Some(0), None).await.unwrap();
         assert_eq!(drain(&mut rx).1, b"abc");
         let (att, mut rx) = attachment(2, "control");
-        mgr.attach_with_replay(&id, att, Some(3), None)
-            .await
-            .unwrap();
+        mgr.join(&id, att, Some(3), None).await.unwrap();
         assert_eq!(drain(&mut rx).1, b"");
     }
 
@@ -1119,7 +1831,7 @@ mod tests {
         let mgr = SessionManager::new(8, 3600, 3600);
         let id = session_with_output(&mgr, b"abc").await;
         let (att, _rx) = attachment(1, "control");
-        match mgr.attach_with_replay(&id, att, Some(10), None).await {
+        match mgr.join(&id, att, Some(10), None).await {
             Err(AttachError::Gap(m)) => assert!(m.contains("ahead of the session"), "{m}"),
             other => panic!("expected a gap, got {other:?}"),
         }
@@ -1129,7 +1841,7 @@ mod tests {
                 .await
         );
         let (att, _rx) = attachment(2, "control");
-        match mgr.attach_with_replay(&id, att, Some(1), None).await {
+        match mgr.join(&id, att, Some(1), None).await {
             Err(AttachError::Gap(m)) => {
                 assert!(m.contains("starts at seq 3"), "{m}");
                 assert!(m.contains("last_seq is 1"), "{m}");
@@ -1138,10 +1850,7 @@ mod tests {
         }
         // Attach (no last_seq) still gets the retained tail, from its start.
         let (att, mut rx) = attachment(3, "control");
-        assert_eq!(
-            mgr.attach_with_replay(&id, att, None, None).await.unwrap(),
-            3
-        );
+        assert_eq!(mgr.join(&id, att, None, None).await.unwrap(), 3);
         assert_eq!(drain(&mut rx).1.len(), DEFAULT_RING_BUFFER_SIZE);
     }
 
@@ -1150,7 +1859,7 @@ mod tests {
         let mgr = SessionManager::new(8, 3600, 3600);
         let (att, _rx) = attachment(1, "control");
         assert!(matches!(
-            mgr.attach_with_replay("nope", att, None, None).await,
+            mgr.join("nope", att, None, None).await,
             Err(AttachError::NotFound)
         ));
     }
@@ -1171,9 +1880,7 @@ mod tests {
         );
         // ...but the output was retained for a later resume.
         let (att, mut rx) = attachment(2, "control");
-        mgr.attach_with_replay(&id, att, Some(1), None)
-            .await
-            .unwrap();
+        mgr.join(&id, att, Some(1), None).await.unwrap();
         assert_eq!(drain(&mut rx).1, b"b");
     }
 
@@ -1199,9 +1906,7 @@ mod tests {
         let (first, mut first_rx) = attachment(1, "control");
         let (other, mut other_rx) = attachment(2, "control");
         mgr.add_attachment(&id, first, Some("w1")).await.unwrap();
-        mgr.attach_with_replay(&id, other, None, Some("w2"))
-            .await
-            .unwrap();
+        mgr.join(&id, other, None, Some("w2")).await.unwrap();
         let own = drain(&mut other_rx).0.unwrap();
         assert_eq!(own.input_seq, None, "a new writer has no count to report");
         assert!(mgr
@@ -1215,9 +1920,7 @@ mod tests {
 
         // The old connection still looks alive when its writer comes back.
         let (back, mut back_rx) = attachment(3, "control");
-        mgr.attach_with_replay(&id, back, Some(0), Some("w1"))
-            .await
-            .unwrap();
+        mgr.join(&id, back, Some(0), Some("w1")).await.unwrap();
         assert_eq!(drain(&mut back_rx).0.unwrap().input_seq, Some(3));
         assert_eq!(drain(&mut first_rx).2, vec![MsgType::Close]);
         assert!(
@@ -1232,9 +1935,7 @@ mod tests {
 
         for (channel, writer, count) in [(4, "w1", 4), (5, "w2", 6)] {
             let (att, mut rx) = attachment(channel, "control");
-            mgr.attach_with_replay(&id, att, Some(0), Some(writer))
-                .await
-                .unwrap();
+            mgr.join(&id, att, Some(0), Some(writer)).await.unwrap();
             assert_eq!(drain(&mut rx).0.unwrap().input_seq, Some(count));
         }
     }
@@ -1248,9 +1949,7 @@ mod tests {
             att.username = user.into();
             let (mgr, id) = (&mgr, &id);
             async move {
-                mgr.attach_with_replay(id, att, None, writer.as_deref())
-                    .await
-                    .unwrap();
+                mgr.join(id, att, None, writer.as_deref()).await.unwrap();
                 mgr.detach_channel(id, Some(7), 9).await.unwrap();
                 drain(&mut rx).0.unwrap().input_seq
             }
@@ -1284,9 +1983,7 @@ mod tests {
         );
 
         let (att, mut rx) = attachment(9, "control");
-        mgr.attach_with_replay(&id, att, Some(0), None)
-            .await
-            .unwrap();
+        mgr.join(&id, att, Some(0), None).await.unwrap();
         let (_, data, rest) = drain(&mut rx);
         assert_eq!(data, b"bye");
         assert_eq!(rest, vec![MsgType::Exit, MsgType::Close]);
@@ -1315,6 +2012,8 @@ mod tests {
             channel_id: 2,
             mode: "control".into(),
             username: "bob".into(),
+            identity: "bob".into(),
+            basis: None,
             tx,
             input: None,
             input_count: None,
@@ -1376,7 +2075,7 @@ mod tests {
     ) -> Arc<Mutex<(usize, Vec<Envelope>)>> {
         let (mut att, rx) = attachment(channel, mode);
         att.username = user.into();
-        mgr.attach_with_replay(id, att, None, None).await.unwrap();
+        mgr.join(id, att, None, None).await.unwrap();
         let (to, mut connection) = tokio::sync::mpsc::channel(4);
         tokio::spawn(rx.forward(to));
         let got = Arc::new(Mutex::new((0, Vec::new())));
@@ -1620,7 +2319,7 @@ mod tests {
         let (mgr, id) = manager_with_session().await;
         let _owner = client(&mgr, &id, 1, "control", "alice", FAST).await;
         let (att, rx) = attachment(2, "readonly");
-        mgr.attach_with_replay(&id, att, None, None).await.unwrap();
+        mgr.join(&id, att, None, None).await.unwrap();
         let (to, mut connection) = tokio::sync::mpsc::channel(1);
         let forwarding = tokio::spawn(rx.forward(to));
         pump(&mgr, &id, 20 * MIB).await;
@@ -1744,7 +2443,7 @@ mod tests {
         let join = async |channel, mode: &str, user: &str, writer| {
             let (mut att, rx) = attachment(channel, mode);
             att.username = user.into();
-            let done = mgr.attach_with_replay(&id, att, None, writer).await;
+            let done = mgr.join(&id, att, None, writer).await;
             done.map(|_| rx)
         };
         let mut all = vec![join(1, "control", "bob", Some("w")).await.unwrap()];

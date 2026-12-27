@@ -86,14 +86,27 @@ out explicitly below rather than left to be discovered.
   grant):** one timer for the connection, armed by its first request that opens something, ends every TCP, UDP, unix and endpoint
   connection with `GatewayClose` "key expired" and then "discarded", and stops its listeners; a connect still in flight when it
   passes is ended as soon as it is there. What it does NOT end: a running command (`exec`, a shell), a forwarded stream that is not a
-  gateway connection, a hosted session, a file transfer under way, a login (use `connectionTtlMs` to end the whole connection), and an
-  `Attach` / `Resume` / `Signal` / `Resize` of a session the key already owns, session sharing, recordings and `Detach` are not gated
-  by capabilities. The timer follows what the host knows when it fires (a key list reloaded meanwhile decides), and a clock that is
+  gateway connection, a hosted session, a file transfer under way, a login (use `connectionTtlMs` to end the whole connection), and what is attached already. What a key may do with a session is under
+  [Who may do what with a session](#who-may-do-what-with-a-session). The timer follows what the host knows when it fires (a key list reloaded meanwhile decides), and a clock that is
   wrong ends them at the wrong time. A released peer sees the first close as an ordinary half-close (its own bounds free it). (3) **Host names are compared as the client wrote them**:
   `gateway:tcp:db.internal:5432` constrains the name a client sends, not where a granted name resolves (the gateway's address
   policy does that). (4) **Password logins** are not narrowed (no key). (5) **Clock:** `expires` trusts the host's clock. (6) A key
   file is read when the host starts (Rust) or is built (Node): editing it does not change a running host. (7) The Rust server has no
   endpoints or targets: `endpoint:` and `target:` are accepted in a key line (so one file serves both hosts) and grant nothing there.
+- <a id="who-may-do-what-with-a-session"></a>**Who may do what with a session.** The key that opened a session owns it: it may attach, resume, type, restart, share and let others in. (A
+  password login owns what the same user opened with a password.) On both hosts somebody else has what the session's token gives, and never more than their own key allows: only a
+  key that may open both a `pty` and an `exec` channel, and has no `command=`, types into a session of another key. Any other key only reads (the attachment
+  says `readonly`, whatever was asked for). A key past its `expires` gets nothing. An id (a channel, an upload, a gateway connection, a call) counts only on the connection it was given to.
+  - The Rust server also has grants, guest invitations, and the user name. **The user name of a key login is what the client says**, so it counts only for a key with no option at all: such a key may run
+    anything as the server's own account anyway. A key with any option (`restrict`, `command=`, `max-sessions=`, ...) does not reach a session by saying its owner's name, and **a grant to
+    it must name its full fingerprint**, not a user name. A name also counts for a password login, which proves it.
+  - `read` lets somebody watch; `write` and `control` are the same and let them type, signal, rename and restart. Only the owner grants, revokes, invites and shares.
+    A guest invited with `control` may do the same (as far as its own key allows); any other guest only watches.
+  - `RestartPty` starts what `Open` would: a key's `command=` runs in place of the command the client names.
+  - A grant names a user, letter for letter (`Bob` is not `bob`), or a key by all 64 hex digits of its fingerprint, in capitals or not. Anything else that looks like a fingerprint is refused.
+  - **Taking a grant or an invitation back ends the attachments that rest on it at once**, an invitation also long after the guest came with it. If there is nothing to take back, the owner gets an error. Granting less makes them read-only. Taking a key out of `authorized_keys` changes nothing for a running host (the file
+    is read when it starts): restart it to end that key's logins and attachments.
+  - An upload to the Rust server writes into the target file as it arrives, so one that is cut off leaves the part that came. Upload to another name and rename it when that matters.
 - **The lossless close and the answering-side watch (#286): what they do and do not protect.** With `gateway-lossless-close` negotiated,
   a host (and a client, for a reverse forward) also probes the socket of the ANSWERING side once it has half-closed, so a vanished origin
   or service no longer holds a connection slot until the idle bound. It protects a host's slots and bounded state from peers that vanish; it
