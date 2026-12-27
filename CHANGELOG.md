@@ -5,7 +5,7 @@
 ### Upgrading
 
 - Rust: an upload to `wsh-server` replaces the target when it is complete. Until then the old file is there, or no file, and the disk needs room for both. The new file is a new inode: a program that has the old one open goes on reading that.
-- Rust: `wsh-server` takes up to about 3 s to end after SIGTERM or SIGINT when a program does not end after its hangup, and about 0.2 s otherwise. A second signal ends it at once.
+- Rust: `wsh-server` takes up to about 3 s to end after SIGTERM or SIGINT when a program does not end after its hangup, and about 0.2 s otherwise. A second signal ends it within half a second.
 
 ### Fixed
 
