@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.72.0 / Rust `rust-v0.37.0` (2026-12-27)
 
 ### Upgrading
 
