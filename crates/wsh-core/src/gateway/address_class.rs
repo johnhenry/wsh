@@ -269,6 +269,7 @@ pub fn is_public_address(ip: IpAddr) -> bool {
 
 /// Why [`check_address`] refuses an address; the words of `checkAddress` in the Node host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum AddressRefusal {
     /// Its class is not [`AddressClass::Public`].
     Class,

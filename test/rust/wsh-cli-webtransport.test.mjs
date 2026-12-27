@@ -39,13 +39,13 @@ describe('the Rust wsh logs in over WebTransport', () => {
     for (const bin of [WSH_BIN, SERVER_BIN]) assert.ok(existsSync(bin), `expected the built binary at ${bin}`);
     home = mkdtempSync(path.join(tmpdir(), 'wsh-cli-wt-'));
     env = { PATH: process.env.PATH, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: path.join(home, '.config'), USER: 'tester', TERM: 'xterm' };
-    execFileSync(WSH_BIN, ['keygen', 'default'], { env, stdio: 'ignore' });
+    for (const key of ['default', 'stranger']) execFileSync(WSH_BIN, ['keygen', key], { env, stdio: 'ignore' });
     authorizedKeys = readFileSync(path.join(home, '.wsh', 'keys', 'default.pub'), 'utf8').trim();
   });
   after(() => { if (home) rmSync(home, { recursive: true, force: true }); });
 
-  const wsh = (hash, args, { input, accept = true, pause = 0 } = {}) => new Promise((resolve) => {
-    const proc = spawn(WSH_BIN, [...(accept ? ['--accept-new-host-key'] : []), '--cert-hash', hash, ...args], { env, stdio: [input ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
+  const wsh = (hash, args, { input, accept = true, pause = 0, extraEnv = {} } = {}) => new Promise((resolve) => {
+    const proc = spawn(WSH_BIN, [...(accept ? ['--accept-new-host-key'] : []), ...(hash ? ['--cert-hash', hash] : []), ...args], { env: { ...env, ...extraEnv }, stdio: [input ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
     proc.stdin?.on('error', () => {});
     proc.stdin?.end(input);
     const out = []; const err = [];
@@ -78,11 +78,11 @@ describe('the Rust wsh logs in over WebTransport', () => {
   });
 
   /** Run `fn(certificate hash, port, user@host)` with a `wsh-server` of its own; its log goes with a failure. */
-  async function withServer(fn) {
+  async function withServer(fn, { hosts } = {}) {
     const dir = mkdtempSync(path.join(home, 'server-'));
     mkdirSync(path.join(dir, '.wsh'), { recursive: true, mode: 0o700 });
     writeFileSync(path.join(dir, '.wsh', 'authorized_keys'), `${authorizedKeys}\n`, { mode: 0o600 });
-    const cert = generateSelfSignedCertificate();
+    const cert = generateSelfSignedCertificate(hosts ? { hosts } : {});
     writeFileSync(path.join(dir, 'cert.pem'), cert.cert);
     writeFileSync(path.join(dir, 'key.pem'), cert.privKey, { mode: 0o600 });
     const proc = spawn(SERVER_BIN, ['--port', '0', '--cert', path.join(dir, 'cert.pem'), '--key', path.join(dir, 'key.pem')], {
@@ -102,7 +102,7 @@ describe('the Rust wsh logs in over WebTransport', () => {
         proc.once('exit', (code) => { clearTimeout(timer); reject(new Error(`wsh-server exited (${code}): ${log}`)); });
       });
       const user = execFileSync('id', ['-un'], { encoding: 'utf8' }).trim();
-      await fn(cert.hashHex, String(port), `${user}@127.0.0.1`);
+      await fn(cert.hashHex, String(port), `${user}@127.0.0.1`, path.join(dir, 'cert.pem'));
     } catch (err) {
       err.message += `\n${log}`;
       throw err;
@@ -117,6 +117,38 @@ describe('the Rust wsh logs in over WebTransport', () => {
     const r = await wsh(hash, ['-t', 'wt', '-p', port, target, 'echo', 'over-quic']);
     assert.deepEqual([r.code, r.stdout.trim()], [0, 'over-quic'], r.stderr);
   }));
+
+  // `localhost` is usually ::1 and 127.0.0.1; `wsh-server` listens on IPv4 only (#454).
+  it('to wsh-server as `localhost`, without waiting for the address where nobody listens', async () => withServer(async (hash, port, target) => {
+    const at = target.replace('127.0.0.1', 'localhost');
+    for (const transport of [['-t', 'wt'], []]) {
+      const began = Date.now();
+      const r = await wsh(hash, [...transport, '-p', port, at, 'echo', 'by-name']);
+      assert.deepEqual([r.code, r.stdout.trim()], [0, 'by-name'], r.stderr);
+      assert.ok(Date.now() - began < 8000, `${Date.now() - began} ms`);
+    }
+  }));
+
+  it('a certificate that nobody signed is told as the reason, with what to do about it', async () => withServer(async (_hash, port, target) => {
+    for (const at of [target, target.replace('127.0.0.1', 'localhost')]) {
+      for (const transport of [['-t', 'wt'], ['-t', 'ws'], []]) {
+        const r = await wsh(null, [...transport, '-p', port, at, 'true']);
+        assert.notEqual(r.code, 0);
+        assert.match(r.stderr, /UnknownIssuer/);
+        assert.match(r.stderr, /--cert-hash "\$\(openssl x509 /);
+        assert.doesNotMatch(r.stderr, /timeout/);
+      }
+    }
+  }));
+
+  it('a trusted certificate must be for the name that was asked for', async () => withServer(async (_hash, port, target, certFile) => {
+    const run = (host) => wsh(null, ['-t', 'ws', '-p', port, target.replace('127.0.0.1', host), 'echo', 'hi'], { extraEnv: { SSL_CERT_FILE: certFile } });
+    const right = await run('127.0.0.1');
+    assert.deepEqual([right.code, right.stdout.trim()], [0, 'hi'], right.stderr);
+    const wrong = await run('localhost');
+    assert.notEqual(wrong.code, 0);
+    assert.match(wrong.stderr, /not valid for name/);
+  }, { hosts: ['127.0.0.1'] }));
 
   // `wsh-server` handles one control message at a time, and its answer waits while the client does not read.
   for (const transport of [['-t', 'wt'], []]) {
@@ -138,6 +170,37 @@ describe('the Rust wsh logs in over WebTransport', () => {
     assert.deepEqual([quiet.code, quiet.stdout.trim()], [0, 'still-here'], quiet.stderr);
     assert.deepEqual([paused.code, paused.raw.length, paused.raw.equals(bytes)], [0, bytes.length, true], paused.stderr);
   }));
+
+  // `wsh-server` allows five login attempts in a minute from one address (#410).
+  it('a key that the host refuses is tried once, so five commands are five attempts', async () => withServer(async (hash, port, target) => {
+    for (let i = 0; i < 5; i++) {
+      const r = await wsh(hash, ['-i', 'stranger', '-p', port, target, 'true']);
+      assert.notEqual(r.code, 0);
+      assert.match(r.stderr, /key not authorized/);
+      assert.doesNotMatch(r.stderr, /across transports|rate limited/);
+    }
+    assert.match((await wsh(hash, ['-i', 'stranger', '-p', port, target, 'true'])).stderr, /rate limited/);
+  }));
+
+  // The host closes after it refused: the refusal has to be out by then. `wsh-server` lost one of four or more.
+  const REFUSALS = 30;
+  async function refusedEveryTime(hash, port, target) {
+    const other = [];
+    for (let i = 0; i < REFUSALS; i++) {
+      const r = await wsh(hash, ['-t', 'wt', '-i', 'stranger', '-p', port, target, 'true']);
+      if (r.code === 0 || !/authentication failed|not authorized|rate limited/.test(r.stderr)) other.push(`${i}: ${r.code} ${r.stderr}`);
+    }
+    assert.deepEqual(other, []);
+  }
+  it('every refusal of wsh-server arrives', async () => withServer((hash, port, target) => refusedEveryTime(hash, port, target)));
+  it('every refusal of a listening npm host arrives', { skip: skipNpm }, async () => {
+    const cert = generateSelfSignedCertificate();
+    const server = createWshServer({ auth: { authorizedKeys }, exec: true, webTransport: { cert: cert.cert, privKey: cert.privKey, path: '/' } });
+    try {
+      await server.listen();
+      await refusedEveryTime(cert.hashHex, new URL(server.webTransport().url).port, 'tester@127.0.0.1');
+    } finally { await server.close(); }
+  });
 
   it('a host key that is not accepted ends it: WebSocket is not tried with the same question', { skip: skipNpm }, async () => {
     const cert = generateSelfSignedCertificate();

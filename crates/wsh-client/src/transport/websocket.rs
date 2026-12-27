@@ -30,7 +30,7 @@ use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, Mutex};
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{connect_async, Connector, MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
 
 use wsh_core::codec::FrameDecoder;
 use wsh_core::error::{WshError, WshResult};
@@ -242,14 +242,9 @@ fn tls_trust(requested: bool, peer: std::net::IpAddr) -> TlsTrust {
     }
 }
 
-/// Connect a `wss://` URL with [`INSECURE_LOOPBACK_TLS_ENV`] set: open the socket first, look at the address it
-/// reached, and only then choose how the certificate is checked.
-async fn connect_wss_checked(
-    url: &str,
-) -> WshResult<(
-    WebSocketStream<MaybeTlsStream<TcpStream>>,
-    tokio_tungstenite::tungstenite::handshake::client::Response,
-)> {
+/// Open the WebSocket: the socket first, on the first of the name's addresses that takes it, and then TLS and the upgrade
+/// for the name in the URL.
+async fn open_websocket(url: &str) -> WshResult<WebSocketStream<MaybeTlsStream<TcpStream>>> {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     let transport = |e: String| WshError::Transport(format!("WebSocket connect error: {e}"));
     let request = url
@@ -262,15 +257,47 @@ async fn connect_wss_checked(
         .trim_start_matches('[')
         .trim_end_matches(']')
         .to_string();
-    let port = uri.port_u16().unwrap_or(443);
-    let socket = TcpStream::connect((host.as_str(), port))
+    let secure = uri.scheme_str() == Some("wss");
+    let port = uri.port_u16().unwrap_or(if secure { 443 } else { 80 });
+    let addresses = super::addresses::resolve(&host, port)
         .await
-        .map_err(|e| transport(e.to_string()))?;
-    let peer = socket
-        .peer_addr()
-        .map_err(|e| transport(e.to_string()))?
-        .ip();
-    let connector = match tls_trust(true, peer) {
+        .map_err(|e| transport(format!("IO error: {e}")))?;
+    let socket = open_socket(&addresses).await.map_err(&transport)?;
+    let connector = if secure {
+        connector_for(&host, &socket).map_err(|e| transport(e.to_string()))?
+    } else {
+        None
+    };
+    let (stream, _response) =
+        tokio_tungstenite::client_async_tls_with_config(request, socket, None, connector)
+            .await
+            .map_err(|e| {
+                let e = e.to_string();
+                let hint = if e.contains("UnknownIssuer") {
+                    " (the server's certificate is validated against the system trust store; for a self-signed \
+                     server use WebTransport with --cert-hash <sha256>, or name its certificate in SSL_CERT_FILE)"
+                } else {
+                    ""
+                };
+                transport(format!("{e}{hint}"))
+            })?;
+    Ok(stream)
+}
+
+/// A TCP connection to the first of `addresses` that takes one, see [`super::addresses`].
+async fn open_socket(addresses: &[std::net::SocketAddr]) -> Result<TcpStream, String> {
+    // A refused connection says nothing about the other addresses, so none of these errors ends the wait for them.
+    super::addresses::race(addresses, TcpStream::connect, |_| false)
+        .await
+        .map_err(|e| format!("IO error: {e}"))
+}
+
+/// How the certificate of a `wss://` server is checked: `None` is the usual check against the system trust store. With
+/// [`INSECURE_LOOPBACK_TLS_ENV`] set, the address that the socket reached decides.
+fn connector_for(host: &str, socket: &TcpStream) -> std::io::Result<Option<Connector>> {
+    let peer = socket.peer_addr()?.ip();
+    Ok(match tls_trust(insecure_loopback_tls_requested(), peer) {
+        TlsTrust::Verify => None,
         TlsTrust::SkipLoopback => {
             tracing::warn!(
                 "{} is set and {host} is a loopback address: skipping wss:// certificate verification",
@@ -278,7 +305,7 @@ async fn connect_wss_checked(
             );
             Some(build_insecure_loopback_connector())
         }
-        _ => {
+        TlsTrust::VerifyIgnored => {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| {
                 eprintln!(
@@ -287,10 +314,33 @@ async fn connect_wss_checked(
             });
             None
         }
-    };
-    tokio_tungstenite::client_async_tls_with_config(request, socket, None, connector)
-        .await
-        .map_err(|e| transport(e.to_string()))
+    })
+}
+
+#[cfg(test)]
+mod address_tests {
+    use super::*;
+    use std::net::{Ipv6Addr, SocketAddr};
+
+    #[tokio::test]
+    async fn a_server_on_one_kind_of_address_is_found_whichever_is_tried_first() {
+        for here in ["127.0.0.1:0", "[::1]:0"] {
+            let server = tokio::net::TcpListener::bind(here).await.unwrap();
+            let port = server.local_addr().unwrap().port();
+            let v4: SocketAddr = ([127, 0, 0, 1], port).into();
+            let v6: SocketAddr = (Ipv6Addr::LOCALHOST, port).into();
+            for order in [[v6, v4], [v4, v6]] {
+                let socket = open_socket(&order).await.unwrap();
+                assert_eq!(socket.peer_addr().unwrap(), server.local_addr().unwrap());
+            }
+            drop(server);
+            let e = open_socket(&[v6, v4]).await.unwrap_err();
+            assert!(
+                e.contains(&v4.to_string()) && e.contains(&v6.to_string()),
+                "{e}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -460,19 +510,7 @@ impl WebSocketSession {
     /// Connect to a wsh server over WebSocket.
     pub async fn connect(url: &str) -> WshResult<Self> {
         super::install_crypto_provider();
-        let (ws_stream, _response) = if insecure_loopback_tls_requested()
-            && url
-                .get(..6)
-                .is_some_and(|s| s.eq_ignore_ascii_case("wss://"))
-        {
-            // See INSECURE_LOOPBACK_TLS_ENV's doc comment: skipping verification applies only when the socket
-            // connected to a loopback address.
-            connect_wss_checked(url).await?
-        } else {
-            connect_async(url)
-                .await
-                .map_err(|e| WshError::Transport(format!("WebSocket connect error: {e}")))?
-        };
+        let ws_stream = open_websocket(url).await?;
 
         tracing::info!("WebSocket connected to {}", redact_rendezvous(url));
 

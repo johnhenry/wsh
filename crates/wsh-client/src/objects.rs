@@ -390,6 +390,7 @@ pub struct Description {
 /// What kind of failure, from the code and reason the host gave (`spec/objects.md`, section 8) or from the local
 /// check that refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ErrorKind {
     /// The host's rules said no (`always-refused`, `not-allowed`, `needs-listing`, `authorize`, `not-permitted`, `gone`).
     Refused,

@@ -83,6 +83,9 @@ SIGINT, SIGTERM and SIGHUP sent to `wsh` are forwarded to the command, and the s
 disconnects. `wsh connect` ends when the remote session does. Diagnostics go to stderr (`-v` for more),
 never into the command's stdout. A plain `ws://` URL is accepted only for a loopback host.
 
+**A name with several addresses** (`localhost` is usually `::1` and `127.0.0.1`) is tried on all of them, over both transports: each address gets a head start of 250 ms, or less when it
+refuses at once, and the first that connects is used. The certificate is checked against the name whichever address answers.
+
 **The server's certificate is verified**, on both transports. `wss://` and `https://` (WebTransport) use the platform trust store; `SSL_CERT_FILE` points the
 `wss://` check at another certificate. A WebTransport server with a self-signed certificate (`wsh-server --generate-cert`) is reached by pinning it:
 
@@ -90,7 +93,7 @@ never into the command's stdout. A plain `ws://` URL is accepted only for a loop
 wsh --cert-hash "$(openssl x509 -fingerprint -sha256 -noout -in ~/.wsh/cert.pem)" alice@host ls   # also: 64 hex digits, colons optional
 ```
 
-`wsh-server` prints the same hash at start-up. `--cert-hash` is repeatable (the current and the next certificate across a rotation) and has the semantics of
+`wsh-server` prints the same hash at start-up. `wsh localhost` needs one of the two as well: that a server runs on this machine does not say whose it is. `--cert-hash` is repeatable (the current and the next certificate across a rotation) and has the semantics of
 `serverCertificateHashes`: the certificate's SHA-256 must be one of the pins, with an ECDSA P-256 key and a validity of at most 14 days (the dev certificate is
 13), and no certificate authority is consulted. It applies to `https://` only: with a `wss://` URL it is refused rather than ignored. A single pin is also the
 `cert-hash` [channel binding](security.md#security-model) kind, which `--require-channel-binding` can then be satisfied by. `ConnectConfig.cert_hash` / `cert_hashes` are the

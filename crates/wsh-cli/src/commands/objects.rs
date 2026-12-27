@@ -274,6 +274,7 @@ fn kind_word(k: ErrorKind) -> &'static str {
         ErrorKind::Unsupported => "unsupported",
         ErrorKind::Closed => "closed",
         ErrorKind::Protocol => "protocol",
+        _ => "failed", // a kind added later: give it a word here
     }
 }
 
@@ -284,7 +285,7 @@ pub fn exit_code(e: &ObjectsError) -> i32 {
         ErrorKind::NotFound => 4,
         ErrorKind::Unsupported => 5,
         ErrorKind::Invalid => 2,
-        ErrorKind::Failed | ErrorKind::Closed | ErrorKind::Protocol => 1,
+        _ => 1, // failed, closed, protocol
     }
 }
 

@@ -663,6 +663,24 @@ fn is_unknown_host_key(err: &wsh_client::WshError) -> bool {
     }
 }
 
+/// Whether the host refused the login for a reason that is the same over every transport, such as a key that is not authorized.
+/// Not the same are the channel binding and what is signed with it, which depend on what the transport offers, and a login that took too long.
+fn is_refused_everywhere(err: &wsh_client::WshError) -> bool {
+    match err {
+        wsh_client::WshError::LoginRefused(reason) => {
+            ![
+                "channel binding required",
+                "signature verification failed", // wsh-server
+                "signature does not verify",     // the npm host
+                "login was not completed",
+            ]
+            .iter()
+            .any(|depends| reason.contains(depends))
+        }
+        _ => false,
+    }
+}
+
 /// Dial with the first-use rule of `StrictHostKeyChecking=ask`: a host key never seen before is
 /// shown and needs a yes -- typed at a terminal, or `--accept-new-host-key` for scripts. Without
 /// either the connection is refused before any credential is sent. A changed key never gets a
@@ -727,6 +745,22 @@ pub async fn connect_client(resolved: &ResolvedTarget, identity: &str) -> Result
     connect_client_with(resolved, identity, |_| {}).await
 }
 
+/// What to do about a server on this machine whose certificate no authority signed: most likely it is the person's own
+/// `wsh-server --generate-cert`, and the certificate to pin is at hand.
+fn own_certificate_hint(host: &str, errors: &[String]) -> &'static str {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let local = host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    if local && errors.iter().any(|e| e.contains("UnknownIssuer")) {
+        "\nIf this is your own `wsh-server --generate-cert`, pin its certificate (over WebTransport, so without `-t ws`):\n  \
+         --cert-hash \"$(openssl x509 -fingerprint -sha256 -noout -in ~/.wsh/cert.pem)\""
+    } else {
+        ""
+    }
+}
+
 /// [`connect_client`] with the connection settings adjusted first (`wsh mcp --host-key`, `--timeout`).
 pub async fn connect_client_with(
     resolved: &ResolvedTarget,
@@ -782,7 +816,8 @@ pub async fn connect_client_with(
             }
             Err(err) => {
                 // The person said no, or a script was told how to say yes: another transport is the same question.
-                let answered = is_unknown_host_key(&err);
+                // A host that refused the login has answered too, and one more attempt counts towards its limit of attempts.
+                let answered = is_unknown_host_key(&err) || is_refused_everywhere(&err);
                 errors.push(format!("{label}: {err}"));
                 if answered {
                     break;
@@ -791,16 +826,17 @@ pub async fn connect_client_with(
         }
     }
 
+    let hint = own_certificate_hint(&resolved.host, &errors);
     if errors.len() == 1 {
         anyhow::bail!(
-            "failed to connect to {} ({})",
+            "failed to connect to {} ({}){hint}",
             redact_rendezvous(&resolved.url),
             redact_rendezvous(&errors[0])
         );
     }
 
     anyhow::bail!(
-        "failed to connect to {}:{} across transports ({})",
+        "failed to connect to {}:{} across transports ({}){hint}",
         resolved.host,
         resolved.port,
         redact_rendezvous(&errors.join("; "))
@@ -941,6 +977,46 @@ fn transport_label(url: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_login_the_host_refused_is_tried_again_only_when_another_transport_can_change_the_answer() {
+        use wsh_client::WshError::{AuthFailed, LoginRefused, Timeout};
+        for reason in [
+            "authentication failed: key not authorized",
+            "invalid password",
+            "rate limited: too many auth attempts",
+        ] {
+            assert!(is_refused_everywhere(&LoginRefused(reason.into())));
+        }
+        for reason in [
+            "authentication failed: channel binding required: the signature is not bound to this connection",
+            "authentication failed: signature verification failed",
+            "signature does not verify over the transcript",
+            "the login was not completed in time (login-timeout)",
+            "the login was not completed within 10000 ms of the connection",
+        ] {
+            assert!(!is_refused_everywhere(&LoginRefused(reason.into())), "{reason}");
+        }
+        // The client itself did not go on, or nobody answered.
+        assert!(!is_refused_everywhere(&AuthFailed(
+            "channel binding required but not available".into()
+        )));
+        assert!(!is_refused_everywhere(&Timeout));
+    }
+
+    #[test]
+    fn a_server_on_this_machine_with_its_own_certificate_gets_the_command_that_pins_it() {
+        let refused = ["wt: invalid peer certificate: UnknownIssuer".to_string()];
+        for host in ["localhost", "LOCALHOST", "127.0.0.1", "::1", "[::1]"] {
+            let hint = own_certificate_hint(host, &refused);
+            assert!(hint.contains("--cert-hash \"$(openssl x509"), "{host}");
+        }
+        assert_eq!(own_certificate_hint("example.com", &refused), "");
+        assert_eq!(
+            own_certificate_hint("localhost", &["wt: timeout".to_string()]),
+            ""
+        );
+    }
 
     // ── WebTransport certificate flags ────────────────────────────────
 

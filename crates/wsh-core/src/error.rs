@@ -2,6 +2,7 @@ use thiserror::Error;
 
 /// Errors produced by the wsh protocol layer.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum WshError {
     #[error("codec error: {0}")]
     Codec(String),
@@ -11,6 +12,11 @@ pub enum WshError {
 
     #[error("authentication failed: {0}")]
     AuthFailed(String),
+
+    /// The host answered the login with `AuthFail`. [`WshError::AuthFailed`] on a client is the other case: the client itself
+    /// did not go on.
+    #[error("authentication failed: {0}")]
+    LoginRefused(String),
 
     #[error("unknown key: {0}")]
     UnknownKey(String),

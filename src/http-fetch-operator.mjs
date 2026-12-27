@@ -15,6 +15,7 @@
  *  - mail ports are never dialled, and certificates are always checked.
  *
  * A lookup cannot be called back once it is asked for, so a request keeps its place in `maxConcurrent` until what it started has settled, also when the host cancelled it.
+ * The system resolver is asked for one name at a time for each host: Node runs two of its lookups at once by default, and one host must not take both.
  */
 
 import http from 'node:http';
@@ -131,11 +132,12 @@ const pairsOf = (raw) => Array.from({ length: raw.length / 2 }, (_, i) => [raw[2
  * @param {number} [options.maxConcurrent=16] requests at once, over every channel of this operator. A request that is over still counts while a lookup or
  *   a `dial` that it started has not settled (`unsettled`)
  * @param {number} [options.maxConcurrentPerChannel] the share one host may take of those, over all its channels (see `serve`); default: half, rounded up. On each channel
- *   a request that is over also counts while the host has not taken what was written to it
+ *   a request that is over also counts while the host has not taken what was written to it. A number above `maxConcurrent` means no share limit
  * @param {number} [options.headTimeoutMs=30000] to the final response head, every hop together
  * @param {number} [options.timeoutMs=30000] the whole of one request
  * @param {string} [options.userAgent='wsh-http-fetch']
- * @param {(name: string, o: { family: 0 | 4 | 6 }) => Promise<Array<string | { address: string }>>} [options.lookup] every answer for a name; default: the system resolver
+ * @param {(name: string, o: { family: 0 | 4 | 6 }) => Promise<Array<string | { address: string }>>} [options.lookup] every answer for a name; default: the system resolver,
+ *   asked for one name at a time for each host
  * @param {(t: { address: string, port: number, family: 4 | 6, signal: AbortSignal }) => Promise<import('node:net').Socket>} [options.dial] connect a TCP socket to THIS address, which
  *   has been checked; default: Node's own
  * @param {(event: object) => void} [options.onEvent] one record for each request, when it is over: `{ method, host, port, status, bytes, redirects, refused, ended, unsettled }`. The host and
@@ -181,7 +183,34 @@ export function createHttpFetchOperator(options = {}) {
     Promise.resolve(work).then(done, done);
     return work;
   }
-  const resolver = lookup ?? ((name, o) => dns.lookup(name, { ...o, all: true, verbatim: true }));
+  /** For each host: is a lookup of the system resolver not settled yet, and the requests that wait for it. @type {Map<unknown, { busy: boolean, waiting: Array<() => void> }>} */
+  const lines = new Map();
+  /** Ask the system resolver when the host's lookup before this one has settled. A request that ends while it waits asks nothing. */
+  function systemLookup(name, o, { signal, place }) {
+    const whose = place.host === UNKNOWN_HOST ? place.channel : place.host; // hosts that cannot be told apart must not wait for each other
+    const line = lines.get(whose) ?? { busy: false, waiting: [] };
+    lines.set(whose, line);
+    return new Promise((resolve, reject) => {
+      const drop = () => {
+        const i = line.waiting.indexOf(start);
+        if (i >= 0) line.waiting.splice(i, 1);
+        reject(signal.reason ?? new Ended('over'));
+      };
+      const next = () => { line.busy = false; if (line.waiting.length) line.waiting.shift()(); else lines.delete(whose); };
+      const start = () => {
+        signal.removeEventListener('abort', drop);
+        place.leave = undefined;
+        line.busy = true;
+        const work = track(place, 'open', (async () => dns.lookup(name, { ...o, all: true, verbatim: true }))()); // rejects, also where `lookup` throws
+        work.then(resolve, reject);
+        work.then(next, next);
+      };
+      if (!line.busy) { start(); return; }
+      line.waiting.push(start);
+      place.leave = drop; // `resolveChecked` has a time limit of its own: a request can end before its signal says so
+      signal.addEventListener('abort', drop, { once: true });
+    });
+  }
 
   /** The checks of spec section 1 that need no network, for the first request. */
   function read(params) {
@@ -198,11 +227,13 @@ export function createHttpFetchOperator(options = {}) {
 
   /** A connected socket to an address of `target` that a rule allows and the guard passed. `followed`: a redirect led here. */
   async function connect(target, followed, { signal, place }) {
+    if (signal.aborted) throw signal.reason; // between two hops: nobody would listen to what is started now
     const denied = () => new Refused(followed ? 'redirect-refused' : 'no-grant');
     const may = gatewayRulesAllow(rules, target.host, target.port);
     if (!may) throw denied();
     if (MAIL_PORTS.includes(target.port)) throw new Refused('port-blocked');
-    const found = (await until(resolveChecked(target.host, { lookup: (name, o) => track(place, 'open', resolver(name, o)), refuseMixed: true, timeoutMs: limit.headTimeoutMs, signal }), signal)).filter((a) => may(a.address));
+    const ask = lookup ? (name, o) => track(place, 'open', lookup(name, o)) : (name, o) => systemLookup(name, o, { signal, place });
+    const found = (await until(resolveChecked(target.host, { lookup: ask, refuseMixed: true, timeoutMs: limit.headTimeoutMs, signal }), signal)).filter((a) => may(a.address));
     if (!found.length) throw denied();
     let last;
     for (const checked of found.slice(0, MAX_DIALLED)) {
@@ -304,6 +335,7 @@ export function createHttpFetchOperator(options = {}) {
       clearTimeout(headTimer);
       clearTimeout(timer);
       ctx.signal.removeEventListener('abort', onCancel);
+      place.leave?.();
       onStop();
       event.unsettled = unsettled();
       if (onEvent) { try { onEvent(Object.freeze(event)); } catch { /* an observer's error is not the operator's */ } }
