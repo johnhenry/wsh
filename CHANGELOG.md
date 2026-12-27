@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.73.1 / Rust `rust-v0.39.0` (2026-12-27)
+
+This release is about the Rust side. In the npm package only the docs and the text of the spec change; a range such as `^0.73.0` takes it in.
 
 ### Upgrading
 
