@@ -209,12 +209,10 @@ impl PeerRegistry {
 
     /// Look up a peer by fingerprint prefix.
     pub async fn resolve(&self, prefix: &str) -> Option<PeerEntry> {
+        let peers = self.peers.read().await; // first, as everywhere else: in the other order they wait for each other
         let index = self.index.read().await;
         match index.resolve(prefix) {
-            Ok(Some((fp, _))) => {
-                let peers = self.peers.read().await;
-                peers.get(fp).cloned()
-            }
+            Ok(Some((fp, _))) => peers.get(fp).cloned(),
             _ => None,
         }
     }
@@ -275,5 +273,26 @@ mod tests {
             assert_eq!(registry.count().await, 0, "{old_ends}");
             assert!(registry.resolve("fp").await.is_none(), "{old_ends}");
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn looking_up_and_registering_at_the_same_time_do_not_wait_for_each_other() {
+        let registry = Arc::new(PeerRegistry::new());
+        let tasks = (0..8).map(|n| {
+            let registry = registry.clone();
+            tokio::spawn(async move {
+                for _ in 0..20_000 {
+                    if n % 2 == 0 {
+                        registry.resolve("fp").await;
+                    } else {
+                        let id = registry.register("fp1".into(), "host".into(), vec![]).await;
+                        registry.unregister("fp1", id).await;
+                    }
+                }
+            })
+        });
+        let all = futures_util::future::join_all(tasks);
+        let done = tokio::time::timeout(std::time::Duration::from_secs(60), all).await;
+        assert!(done.is_ok(), "they wait for each other");
     }
 }
