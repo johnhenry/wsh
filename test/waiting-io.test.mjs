@@ -148,6 +148,27 @@ describe('what a command started ends with its session', () => {
     } finally { if (pid && !gone(pid)) process.kill(pid, 'SIGKILL'); rmSync(dir, { recursive: true, force: true }); }
   });
 
+  it('and it ends after 30 s when the client takes nothing at all', async (t) => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'wsh-left-')); const file = path.join(dir, 'pid');
+    const session = new AbortController(); let ready; const wrote = new Promise((r) => { ready = r; });
+    const io = { env: {}, signal: session.signal, onInput() {}, onInputEnd() {}, onSignal() {}, write: () => { ready(); return new Promise(() => {}); } };
+    t.mock.timers.enable({ apis: ['setInterval'] });
+    let pid;
+    try {
+      const ended = spawnRunner()(`sh -c 'echo $$ > ${file}; exec cat /dev/zero' & wait`, io);
+      await wrote;
+      pid = Number(readFileSync(file, 'utf8'));
+      session.abort();
+      await sleep(500); // the shell is gone
+      t.mock.timers.tick(29_000);
+      await sleep(100);
+      assert.equal(gone(pid), false, 'a client may stand still for a while');
+      t.mock.timers.tick(2000);
+      await until('the end of what the command left behind', () => gone(pid));
+      await ended;
+    } finally { if (pid && !gone(pid)) process.kill(pid, 'SIGKILL'); rmSync(dir, { recursive: true, force: true }); }
+  });
+
   it('and nothing keeps the host running once the command has ended, although its client took nothing', async () => {
     const timers = () => process.getActiveResourcesInfo().filter((r) => r === 'Timeout').length;
     const before = timers();

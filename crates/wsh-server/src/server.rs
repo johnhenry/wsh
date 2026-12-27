@@ -326,6 +326,18 @@ struct FileUploadState {
     path: PathBuf,
 }
 
+/// Which session a connection is in is kept only while the connection is there.
+async fn forget_the_gone(
+    peer_senders: &RwLock<HashMap<u64, Outbox>>,
+    conn_session_map: &RwLock<HashMap<u64, String>>,
+) {
+    let senders = peer_senders.read().await;
+    conn_session_map
+        .write()
+        .await
+        .retain(|cid, _| senders.contains_key(cid));
+}
+
 impl WshServer {
     /// Does `password` match the configured hash for `username`?
     ///
@@ -721,13 +733,7 @@ impl WshServer {
                 }
 
                 // GC conn_session_map entries for connections no longer in peer_senders
-                {
-                    let senders = gc_peer_senders.read().await;
-                    gc_conn_session_map
-                        .write()
-                        .await
-                        .retain(|cid, _| senders.contains_key(cid));
-                }
+                forget_the_gone(&gc_peer_senders, &gc_conn_session_map).await;
 
                 // GC relay bridges of connections no longer in peer_senders
                 {
@@ -2509,6 +2515,8 @@ impl WshServer {
                         Ok(Some(bytes)) => {
                             if let Some(frame) = wisp::decode_frame(&bytes) {
                                 session.handle_incoming(frame).await;
+                                // It may have waited for a reader: that was not the guest's silence.
+                                heard = tokio::time::Instant::now();
                             } else {
                                 debug!(%fingerprint, "malformed WISP frame from guest, dropping");
                             }
@@ -2591,7 +2599,12 @@ impl WshServer {
                             }
                         }
                         Some(wisp::ReverseEvent::Closed) | None => {
-                            let _ = ws_stream.close(None).await;
+                            // What is missing must not look like the normal end of a transfer.
+                            let reason = session.was_cut(stream_id).then(|| CloseFrame {
+                                code: CloseCode::Policy,
+                                reason: "output is missing: too little was read for 30 s".into(),
+                            });
+                            let _ = ws_stream.close(reason).await;
                             break;
                         }
                     }
@@ -2599,6 +2612,7 @@ impl WshServer {
             }
         }
 
+        session.was_cut(stream_id); // nobody asks any more
         info!(%fingerprint, stream_id, "WISP reverse-connect bridge closed");
     }
 
@@ -2920,6 +2934,31 @@ impl WshServer {
             return session_acl.contains_key(username);
         }
         false
+    }
+
+    /// Give `message` to every connection of a session but the one it comes from.
+    async fn send_to_session(&self, session_id: &str, from: Option<u64>, message: &Envelope) {
+        let size = wire_size(message);
+        // In this order everywhere: in the other one they can wait for each other for good.
+        let senders = self.peer_senders.read().await;
+        let conn_map = self.conn_session_map.read().await;
+        for (&conn_id, its_session) in conn_map.iter() {
+            if its_session != session_id || Some(conn_id) == from {
+                continue;
+            }
+            let Some(sender) = senders.get(&conn_id) else {
+                continue;
+            };
+            if sender
+                .push(from.unwrap_or(SERVER), message.clone(), size)
+                .is_err()
+            {
+                warn!(
+                    conn_id,
+                    "a message for a client that has not kept up was left out"
+                );
+            }
+        }
     }
 
     /// Sanitize a session_id to prevent path traversal attacks.
@@ -4909,8 +4948,6 @@ impl WshServer {
                 }
                 debug!(session_id = %p.session_id, "copilot suggestion");
                 // Forward suggestion only to connections attached to this session (not globally)
-                let conn_map = self.conn_session_map.read().await;
-                let senders = self.peer_senders.read().await;
                 let suggestion = Envelope {
                     msg_type: MsgType::CopilotSuggest,
                     payload: Payload::CopilotSuggest(CopilotSuggestPayload {
@@ -4919,21 +4956,8 @@ impl WshServer {
                         confidence: p.confidence,
                     }),
                 };
-                let size = wire_size(&suggestion);
-                let sender_conn_id = ctx.conn_id;
-                for (&conn_id, session_id) in conn_map.iter() {
-                    if session_id == &p.session_id && Some(conn_id) != sender_conn_id {
-                        if let Some(sender) = senders.get(&conn_id) {
-                            let from = sender_conn_id.unwrap_or(SERVER);
-                            if sender.push(from, suggestion.clone(), size).is_err() {
-                                warn!(
-                                    conn_id,
-                                    "a message for a client that has not kept up was left out"
-                                );
-                            }
-                        }
-                    }
-                }
+                self.send_to_session(&p.session_id, ctx.conn_id, &suggestion)
+                    .await;
                 Ok(None)
             }
 
@@ -4982,23 +5006,7 @@ impl WshServer {
                     msg_type: MsgType::KeyExchange,
                     payload: Payload::KeyExchange(p.clone()),
                 };
-                let conn_map = self.conn_session_map.read().await;
-                let senders = self.peer_senders.read().await;
-                let size = wire_size(&fwd);
-                let sender_conn_id = ctx.conn_id;
-                for (&conn_id, session_id) in conn_map.iter() {
-                    if session_id == &p.session_id && Some(conn_id) != sender_conn_id {
-                        if let Some(sender) = senders.get(&conn_id) {
-                            let from = sender_conn_id.unwrap_or(SERVER);
-                            if sender.push(from, fwd.clone(), size).is_err() {
-                                warn!(
-                                    conn_id,
-                                    "a message for a client that has not kept up was left out"
-                                );
-                            }
-                        }
-                    }
-                }
+                self.send_to_session(&p.session_id, ctx.conn_id, &fwd).await;
                 Ok(None)
             }
 
@@ -5027,23 +5035,7 @@ impl WshServer {
                         ciphertext: p.ciphertext.clone(),
                     }),
                 };
-                let conn_map = self.conn_session_map.read().await;
-                let senders = self.peer_senders.read().await;
-                let size = wire_size(&fwd);
-                let sender_conn_id = ctx.conn_id;
-                for (&conn_id, session_id) in conn_map.iter() {
-                    if session_id == &p.session_id && Some(conn_id) != sender_conn_id {
-                        if let Some(sender) = senders.get(&conn_id) {
-                            let from = sender_conn_id.unwrap_or(SERVER);
-                            if sender.push(from, fwd.clone(), size).is_err() {
-                                warn!(
-                                    conn_id,
-                                    "a message for a client that has not kept up was left out"
-                                );
-                            }
-                        }
-                    }
-                }
+                self.send_to_session(&p.session_id, ctx.conn_id, &fwd).await;
                 Ok(None)
             }
 
@@ -6135,6 +6127,41 @@ mod wisp_reverse_connect_e2e_tests {
         }
     }
 
+    /// What takes the list of connections and the list of their sessions goes on while connections come and go.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn messages_for_a_session_and_the_cleaning_do_not_wait_for_each_other() {
+        let server = Arc::new(WshServer::new(test_server_config(0)).unwrap());
+        let message = Envelope {
+            msg_type: MsgType::IdleWarning,
+            payload: Payload::IdleWarning(IdleWarningPayload { expires_in: 1 }),
+        };
+        let mut tasks = Vec::new();
+        for n in 0..3u64 {
+            let (server, message) = (server.clone(), message.clone());
+            tasks.push(tokio::spawn(async move {
+                for i in 0..20_000 {
+                    match n {
+                        0 => server.send_to_session("s", None, &message).await,
+                        1 => forget_the_gone(&server.peer_senders, &server.conn_session_map).await,
+                        _ if i % 2 == 0 => {
+                            let (outbox, _queue, _end) = Outbox::new();
+                            server.peer_senders.write().await.insert(n, outbox);
+                        }
+                        _ => {
+                            server.peer_senders.write().await.remove(&n);
+                        }
+                    }
+                }
+            }));
+        }
+        for task in tasks {
+            tokio::time::timeout(std::time::Duration::from_secs(20), task)
+                .await
+                .expect("they wait for each other")
+                .unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn external_wsh_connect_reaches_guest_service_via_reverse_open() {
         // Normally installed once in `main()`; tests bypass main, so install
@@ -6207,5 +6234,94 @@ mod wisp_reverse_connect_e2e_tests {
         // fake_tcp_connect stand-in -> guest-local service -> back the
         // same path -> external client.
         assert_eq!(reply_bytes, b"EXEC-OK:hello guest");
+    }
+
+    /// A guest sends 1200 frames of 32 KiB and then CLOSE, to a reader that takes nothing for `pause`. What the reader got, the
+    /// close frame it saw, and the CLOSE that the guest saw.
+    async fn wisp_with_a_pause(
+        pause: std::time::Duration,
+    ) -> (usize, Option<CloseFrame<'static>>, Option<u8>) {
+        use crate::relay::wisp::{
+            decode_frame, encode_close, encode_frame, WISP_CLOSE, WISP_DATA, WISP_REVERSE_OPEN,
+        };
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (server, addr) = relay().await;
+        let dial = |path: &str| {
+            let url = format!("wss://127.0.0.1:{}{path}", addr.port());
+            connect_async_tls_with_config(url, None, false, Some(insecure_test_connector()))
+        };
+        let (mut guest, _) = dial("/wisp/pausing").await.unwrap();
+        while server.wisp_registry().get("pausing").await.is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let (mut reader, _) = dial("/wisp-connect/pausing?port=80").await.unwrap();
+        let stream_id = loop {
+            if let WsMessage::Binary(b) = guest.next().await.unwrap().unwrap() {
+                let frame = decode_frame(&b).unwrap();
+                assert_eq!(frame.frame_type, WISP_REVERSE_OPEN);
+                break frame.stream_id;
+            }
+        };
+        let (mut tx, mut rx) = guest.split();
+        let sending = tokio::spawn(async move {
+            let data = encode_frame(WISP_DATA, stream_id, &[7; 32 * 1024]);
+            for _ in 0..1200 {
+                tx.send(WsMessage::Binary(data.clone().into()))
+                    .await
+                    .unwrap();
+            }
+            let end = encode_close(stream_id, 2);
+            tx.send(WsMessage::Binary(end.into())).await.unwrap();
+            std::future::pending::<()>().await; // keeps the tunnel open
+        });
+        let told = Arc::new(std::sync::Mutex::new(None));
+        let hears = told.clone();
+        let hearing = tokio::spawn(async move {
+            while let Some(Ok(message)) = rx.next().await {
+                if let WsMessage::Binary(b) = message {
+                    let frame = decode_frame(&b).unwrap();
+                    if frame.frame_type == WISP_CLOSE {
+                        *hears.lock().unwrap() = frame.payload.first().copied();
+                    }
+                }
+            }
+        });
+
+        tokio::time::sleep(pause).await;
+        let mut got = 0;
+        let close = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            loop {
+                match reader.next().await {
+                    Some(Ok(WsMessage::Binary(_))) => got += 1,
+                    Some(Ok(WsMessage::Close(frame))) => break frame,
+                    Some(Ok(_)) => {}
+                    other => panic!("no close: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("no end");
+        sending.abort();
+        hearing.abort();
+        let told = *told.lock().unwrap();
+        (got, close, told)
+    }
+
+    #[tokio::test]
+    async fn a_wisp_reader_that_pauses_for_a_while_gets_everything() {
+        let (got, close, told) = wisp_with_a_pause(std::time::Duration::from_secs(8)).await;
+        assert_eq!(got, 1200);
+        assert!(close.is_none(), "{close:?}");
+        assert_eq!(told, None);
+    }
+
+    #[tokio::test]
+    async fn a_wisp_reader_that_pauses_too_long_and_its_guest_are_told_that_output_is_missing() {
+        let (got, close, told) = wisp_with_a_pause(std::time::Duration::from_secs(35)).await;
+        assert!(got < 1200, "nothing waited");
+        let close = close.expect("the reader sees a normal end");
+        assert_eq!(close.code, CloseCode::Policy);
+        assert!(close.reason.starts_with("output is missing"));
+        assert_eq!(told, Some(crate::relay::wisp::CLOSE_TRANSFER_TIMEOUT));
     }
 }

@@ -21,6 +21,8 @@ pub struct WebTransportConnection {
     pub remote_addr: SocketAddr,
     /// When the QUIC connection was accepted: the clock of the login deadline (wsh #248) starts here.
     pub accepted_at: tokio::time::Instant,
+    /// Counts this session, for [`MAX_UNFINISHED`].
+    _session: Option<Arc<()>>,
 }
 
 /// Shared endpoint handle used to keep the listener alive.
@@ -30,7 +32,7 @@ pub type WebTransportEndpoint = Arc<Endpoint<endpoint_side::Server>>;
 const UNREAD_BEFORE_LOGIN: u32 = 1024 * 1024;
 
 /// Connections at once whose handshake, or request for a session, is not complete. Each costs about 25 to 40 kB, for one packet of 1.2 kB.
-/// Past it a connection is refused: four addresses that are their own can hold all places, for up to [`HANDSHAKE_TIMEOUT`] at a time, and
+/// Past it a connection is refused: four addresses that are their own can hold all places, for up to twice [`HANDSHAKE_TIMEOUT`] at a time, and
 /// new WebTransport clients then have to use `wss://`.
 const MAX_HANDSHAKES: usize = 512;
 /// With as many in progress, a peer first has to show that it receives what is sent to its address (a Retry, one more round trip): a
@@ -42,6 +44,19 @@ const HANDSHAKES_WITHOUT_RETRY: usize = 64;
 const MAX_HANDSHAKES_PER_ADDRESS: usize = 128;
 /// How long a handshake and the request for a session may take together. A peer can keep an idle connection open for good.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
+/// `quinn` keeps a connection that failed while it winds down, for three probe timeouts: this long when no round trip was measured.
+/// `wtransport` gives no handle for it, so its place is kept for the time it should take ([`winding_down`]).
+const WINDING_DOWN: Duration = Duration::from_secs(3);
+/// A place is kept no longer than this after a handshake failed, whatever its round trips were.
+const WINDING_DOWN_AT_MOST: Duration = Duration::from_secs(30);
+/// Connections at once that are not a session, however long their peers make them wind down: past it a new one is refused.
+const MAX_UNFINISHED: usize = 2 * MAX_HANDSHAKES;
+
+/// How long a connection stays after its handshake failed, `elapsed` after its start. A round trip that took all of that time makes a
+/// probe timeout of three times as much.
+fn winding_down(elapsed: Duration) -> Duration {
+    (elapsed * 9).clamp(WINDING_DOWN, WINDING_DOWN_AT_MOST)
+}
 
 /// The handshakes in progress, by address.
 #[derive(Clone, Default)]
@@ -142,9 +157,18 @@ pub async fn start_listener(
 
     tokio::spawn(async move {
         let handshakes = Handshakes::default();
+        let sessions = Arc::new(());
         loop {
             let incoming = listener_endpoint.accept().await;
             let from = incoming.remote_address().ip();
+            let unfinished = listener_endpoint
+                .open_connections()
+                .saturating_sub(Arc::strong_count(&sessions) - 1);
+            if unfinished >= MAX_UNFINISHED {
+                debug!(%from, "refused a WebTransport connection: too many are not finished");
+                incoming.refuse();
+                continue;
+            }
             let handshake = match handshakes.start(from, incoming.remote_address_validated()) {
                 Answer::Accept(handshake) => handshake,
                 Answer::Retry => {
@@ -158,24 +182,29 @@ pub async fn start_listener(
                 }
             };
             let tx = tx.clone();
+            let sessions = Arc::downgrade(&sessions);
             let accepted_at = tokio::time::Instant::now();
             tokio::spawn(async move {
                 let accepted = tokio::time::timeout(HANDSHAKE_TIMEOUT, accept(incoming)).await;
-                drop(handshake);
                 match accepted {
                     Ok(Some((connection, remote_addr))) => {
+                        drop(handshake);
                         let wt_conn = WebTransportConnection {
                             connection,
                             remote_addr,
                             accepted_at,
+                            _session: sessions.upgrade(),
                         };
                         if tx.send(wt_conn).await.is_err() {
                             warn!("WebTransport connection channel closed");
                         }
+                        return;
                     }
                     Ok(None) => {}
                     Err(_) => debug!(%from, "WebTransport handshake timed out"),
                 }
+                tokio::time::sleep(winding_down(accepted_at.elapsed())).await;
+                drop(handshake);
             });
         }
     });
@@ -292,7 +321,9 @@ mod tests {
         let key = rcgen::KeyPair::generate().unwrap();
         let params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
         let cert = params.self_signed(&key).unwrap();
-        let dir = std::env::temp_dir().join(format!("wsh-wt-{}", std::process::id()));
+        static LISTENERS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let nth = LISTENERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("wsh-wt-{}-{nth}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (cert_path, key_path) = (dir.join("cert.pem"), dir.join("key.pem"));
         std::fs::write(&cert_path, cert.pem()).unwrap();
@@ -343,6 +374,54 @@ mod tests {
         retries
     }
 
+    /// A client that breaks a handshake off leaves a connection that `quinn` keeps for some round trips.
+    #[tokio::test]
+    async fn handshakes_that_fail_count_as_long_as_their_connections_are_there() {
+        let (endpoint, _connections) = listener().await;
+        let server = endpoint.local_addr().unwrap();
+        // Each packet takes 100 ms on its way.
+        let relay = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let port = relay.local_addr().unwrap().port();
+        let slow = tokio::spawn(async move {
+            let mut packet = [0u8; 2048];
+            let mut client = None;
+            while let Ok((n, from)) = relay.recv_from(&mut packet).await {
+                if from != server {
+                    client = Some(from);
+                }
+                let to = if from == server {
+                    client.unwrap()
+                } else {
+                    server
+                };
+                let (relay, packet) = (relay.clone(), packet[..n].to_vec());
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    let _ = relay.send_to(&packet, to).await;
+                });
+            }
+        });
+        // It does not accept the certificate.
+        let config = wtransport::ClientConfig::builder()
+            .with_bind_address("127.0.0.1:0".parse().unwrap())
+            .with_server_certificate_hashes([])
+            .build();
+        let clients = Endpoint::client(config).unwrap();
+        let mut open = vec![];
+        for _ in 0..4 {
+            let one = |_| clients.connect(format!("https://127.0.0.1:{port}/"));
+            let ended = futures_util::future::join_all((0..60).map(one)).await;
+            assert!(ended.iter().all(Result::is_err));
+            open.push(endpoint.open_connections());
+        }
+        slow.abort();
+        let most = *open.iter().max().unwrap();
+        assert!(
+            most > 0 && most <= MAX_HANDSHAKES_PER_ADDRESS,
+            "{open:?} open"
+        );
+    }
+
     #[tokio::test]
     async fn unfinished_handshakes_are_limited_and_end_and_others_still_connect() {
         let (endpoint, mut connections) = listener().await;
@@ -368,6 +447,13 @@ mod tests {
         })
         .await
         .expect("the unfinished ones end");
-        assert_eq!(unfinished(server, 10).await, 0);
+        // Their places are free some time later.
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while unfinished(server, 1).await > 0 {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        })
+        .await
+        .expect("their places are free");
     }
 }
