@@ -378,6 +378,41 @@ describe('budgets', () => {
     for (const r of stuck) r([]);
   });
 
+  it('a host has one share however often it connects; what hosts without a known key leave behind counts for all of them', async () => {
+    const open = [];
+    const operator = createHttpFetchOperator({ allow: ['*.example'], maxConcurrent: 6, timeoutMs: 10, headTimeoutMs: 10, lookup: () => new Promise((_r, no) => open.push(no)) });
+    /** One connection, one request whose lookup never settles, and it is closed again. */
+    const once = async (hostKey, options) => {
+      let fn; const channel = { closed: false, onRequest: (_n, f) => { fn = f; }, release() {} };
+      await operator.serve({ hostKey, openRpc: async () => channel }, options);
+      const got = await fn({ url: 'http://a.example/', method: 'GET', headers: [], redirect: 'follow' }, { signal: new AbortController().signal, channel, progress: async () => {} }).catch((e) => e.data?.reason);
+      channel.closed = true;
+      return got;
+    };
+    const times = async (n, ...a) => { const all = []; for (let i = 0; i < n; i++) all.push(await once(...a)); return all.filter((r) => r !== 'budget-exceeded').length; };
+    const free = async () => { for (const no of open.splice(0)) no(new Error('x')); await new Promise((r) => setImmediate(r)); assert.equal(operator.unsettled, 0); };
+    const known = (n) => ({ fingerprint: `SHA256:${n}`, status: 'known' });
+    assert.deepEqual([await times(20, known(1)), await times(20, known(2))], [3, 3]);
+    await free();
+    let served = 0;
+    for (const key of [null, { fingerprint: 'SHA256:3', status: 'unpinned' }, { fingerprint: 'SHA256:4', status: 'unknown' }, { fingerprint: 'SHA256:5', status: 'unpinned' }]) served += await times(3, key);
+    assert.deepEqual([served, await times(3, { ...known(6), status: 'pinned' })], [3, 3]);
+    await free();
+    assert.deepEqual([await times(4, null, { host: 'a' }), await times(4, null, { host: 'b' })], [3, 3]);
+    await free();
+    for (const host of ['', 5]) await assert.rejects(once(null, { host }), TypeError);
+  });
+
+  it('of a name with very many addresses all are checked and the first 16 are dialled', async () => {
+    const many = Array.from({ length: 300 }, (_, i) => `93.184.${i >> 8}.${i & 255}`);
+    const all = await setup({ lookup: async () => many });
+    await assert.rejects(all.web.fetch('http://a.example/'), code('connect-failed', { detail: 'refused' }));
+    assert.deepEqual(all.dialled, many.slice(0, 16).map((a) => `${a}:80`));
+    const mixed = await setup({ lookup: async () => [...many, '127.0.0.1'] });
+    await assert.rejects(mixed.web.fetch('http://a.example/'), code('destination-refused', { addressClass: 'loopback' }));
+    assert.deepEqual(mixed.dialled, []);
+  });
+
   it('a real host that stops reading does not lock out another one', async () => {
     const big = await server((_q, r) => { r.writeHead(200); const more = () => { while (!r.destroyed && r.write(Buffer.alloc(65536))); }; r.on('drain', more); more(); });
     const s = await server(text('ok'));

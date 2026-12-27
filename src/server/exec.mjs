@@ -14,8 +14,10 @@ import { pausing } from './flow.mjs';
 const MAX_IN_A_PIPE = 1024 * 1024;
 /** Pipes that bring nothing for this long, and at most twice as long, are closed when the session is over and the shell is gone. */
 const QUIET_MS = 500;
-/** One that writes little, but often, is read for this many times `QUIET_MS`. The time that the client stands still does not count. */
+/** One that writes little, but often, is read for this many times `QUIET_MS`. The time that the client stands still does not count for it. */
 const MAX_TURNS = 10;
+/** A client that takes nothing for this many times `QUIET_MS` (30 s) then is not waited for any longer. */
+const MAX_TURNS_HELD = 60;
 
 /**
  * @param {{ cwd?: string, env?: object, shell?: boolean | string }} [opts]
@@ -55,11 +57,12 @@ export function spawnRunner({ cwd, env, shell = true } = {}) {
     let closed = false;
     const letGo = () => {
       if (closed) return; // the pipes have ended before
-      let left = MAX_IN_A_PIPE; let quiet = false; let turns = 0;
+      let left = MAX_IN_A_PIPE; let quiet = false; let turns = 0; let turnsHeld = 0;
       const over = () => { clearInterval(timer); for (const p of [proc.stdin, proc.stdout, proc.stderr]) p.destroy(); };
       const more = (chunk) => { quiet = false; left -= chunk.length; if (left < 0) over(); };
       const timer = setInterval(() => {
-        if (held) { quiet = false; return; }
+        if (held) { quiet = false; if (++turnsHeld === MAX_TURNS_HELD) over(); return; }
+        turnsHeld = 0;
         if (quiet || ++turns === MAX_TURNS) over();
         quiet = true;
       }, QUIET_MS);

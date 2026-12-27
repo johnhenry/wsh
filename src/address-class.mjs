@@ -386,3 +386,6 @@ export function checkCompiled(address, compiled) {
 export function checkAddress(address, policy) {
   return checkCompiled(address, compileAddressPolicy(policy));
 }
+
+/** Of the addresses of one name, how many are tried. All of them are checked. */
+export const MAX_DIALLED = 16;
