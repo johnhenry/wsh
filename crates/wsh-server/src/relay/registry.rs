@@ -165,6 +165,7 @@ impl PeerRegistry {
         peers.insert(fingerprint.clone(), entry);
 
         let mut index = self.index.write().await;
+        index.remove(&fingerprint); // twice, it would be ambiguous
         index.insert(fingerprint.clone(), username.clone());
 
         info!(fingerprint = %&fingerprint[..8.min(fingerprint.len())], username = %username, "peer registered");
@@ -254,14 +255,25 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn the_end_of_an_old_connection_leaves_the_registration_on_a_newer_one() {
-        let registry = PeerRegistry::new();
-        let register = || registry.register("fp".into(), "host".into(), vec![]);
-        let (old, new) = (register().await, register().await);
-        registry.unregister("fp", old).await;
-        assert_eq!(registry.get("fp").await.unwrap().connection_id, new);
-        assert!(registry.resolve("fp").await.is_some());
-        registry.unregister("fp", new).await;
-        assert_eq!(registry.count().await, 0);
+    async fn a_peer_that_registers_again_is_listed_and_found_whenever_its_old_connection_ends() {
+        for old_ends in ["before", "after", "never"] {
+            let registry = PeerRegistry::new();
+            let register = || registry.register("fp1".into(), "host".into(), vec![]);
+            let old = register().await;
+            if old_ends == "before" {
+                registry.unregister("fp1", old).await;
+                assert!(registry.resolve("fp").await.is_none());
+            }
+            let new = register().await;
+            if old_ends == "after" {
+                registry.unregister("fp1", old).await;
+            }
+            assert_eq!(registry.list().await.len(), 1, "{old_ends}");
+            let found = registry.resolve("fp").await.map(|p| p.connection_id);
+            assert_eq!(found, Some(new), "{old_ends}");
+            registry.unregister("fp1", new).await;
+            assert_eq!(registry.count().await, 0, "{old_ends}");
+            assert!(registry.resolve("fp").await.is_none(), "{old_ends}");
+        }
     }
 }

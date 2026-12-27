@@ -21,7 +21,7 @@
 - JavaScript client: when nothing could be sent for longer than `pongTimeoutMs`, `onError` says so, and the keepalive goes on. It said that the host had stopped answering, which it had not been asked to.
 - Rust: a large upload to a slow place on a `wsh-server` no longer holds up the uploads of others.
 - Rust: `wsh-server` turns on TCP keepalive, as `sshd` does. A connection whose client is gone without a word ends after about 2 hours on the usual settings of the system; it stayed for good before.
-- Rust: a host that registers again with a relay (`wsh-server --enable-relay`) while its earlier connection has not ended yet stays in the list of peers when that one ends.
+- Rust: a host that registers again with a relay (`wsh-server --enable-relay`) while its earlier connection has not ended yet can be reached, and stays in the list of peers when that one ends.
 - Rust: `wsh` and `wsh-client` give a host room for new data when the old has been read, not when it has arrived, over WebSocket. `wsh host command | less` no longer collects the output of the command in memory.
 
 ## 0.70.1 (2026-12-25; Rust unchanged at `rust-v0.35.0`)
