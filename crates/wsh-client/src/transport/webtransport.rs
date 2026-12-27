@@ -4,9 +4,12 @@
 //! session so browser clients and Rust clients speak the same transport.
 
 use std::future::Future;
+use std::net::SocketAddr;
 use std::pin::Pin;
 
+use wtransport::config::{DnsLookupFuture, DnsResolver};
 use wtransport::endpoint::endpoint_side;
+use wtransport::error::{ConnectingError, ConnectionError};
 use wtransport::{ClientConfig, Connection, Endpoint, RecvStream, SendStream};
 
 use wsh_core::codec::FrameDecoder;
@@ -211,6 +214,46 @@ pub fn insecure_warning(url: &str) -> String {
     )
 }
 
+tokio::task_local! {
+    /// The address this attempt is for, see [`ChosenAddress`].
+    static ADDRESS: SocketAddr;
+}
+
+/// Gives `wtransport` the address that the attempt was made for. The URL, and with it the name that the certificate is
+/// checked against, stays as it is.
+#[derive(Debug)]
+struct ChosenAddress;
+
+impl DnsResolver for ChosenAddress {
+    fn resolve(&self, _host: &str) -> Pin<Box<dyn DnsLookupFuture>> {
+        let address = ADDRESS.try_with(|a| *a).ok();
+        Box::pin(async move { Ok(address) })
+    }
+}
+
+/// The addresses of the host in a WebTransport URL.
+async fn addresses_of(url: &str) -> Result<Vec<SocketAddr>, String> {
+    let url = url::Url::parse(url).map_err(|e| format!("invalid URL: {e}"))?;
+    let port = url.port_or_known_default().unwrap_or(443);
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => Ok(vec![(ip, port).into()]),
+        Some(url::Host::Ipv6(ip)) => Ok(vec![(ip, port).into()]),
+        Some(url::Host::Domain(name)) => super::addresses::resolve(name, port)
+            .await
+            .map_err(|e| format!("cannot resolve domain: {e}")),
+        None => Err("invalid URL: no host".into()),
+    }
+}
+
+/// Whether a host said no, in contrast to an address where nothing answers.
+fn host_answered(e: &ConnectingError) -> bool {
+    match e {
+        ConnectingError::ConnectionError(e) => !matches!(e, ConnectionError::TimedOut),
+        ConnectingError::SessionRejected => true,
+        _ => false,
+    }
+}
+
 impl WebTransportSession {
     /// Connect to a wsh server over WebTransport, validating its certificate against the
     /// system trust store ([`CertPolicy::SystemRoots`]).
@@ -218,10 +261,22 @@ impl WebTransportSession {
         Self::connect_with(url, &CertPolicy::default()).await
     }
 
-    /// Connect to a wsh server over WebTransport under `policy`.
+    /// Connect to a wsh server over WebTransport under `policy`. A name with several addresses is tried on all of them,
+    /// each with a short head start; the certificate is checked against the name in the URL.
     pub async fn connect_with(url: &str, policy: &CertPolicy) -> WshResult<Self> {
-        install_rustls_crypto_provider();
         let normalized_url = normalize_webtransport_url(url)?;
+        let addresses = addresses_of(&normalized_url)
+            .await
+            .map_err(|e| WshError::Transport(format!("WebTransport connect error: {e}")))?;
+        Self::connect_at(normalized_url, policy, &addresses).await
+    }
+
+    async fn connect_at(
+        normalized_url: String,
+        policy: &CertPolicy,
+        addresses: &[SocketAddr],
+    ) -> WshResult<Self> {
+        install_rustls_crypto_provider();
         let builder = ClientConfig::builder().with_bind_default();
         let builder = match policy {
             CertPolicy::SystemRoots => builder.with_native_certs(),
@@ -244,11 +299,20 @@ impl WebTransportSession {
                 builder.with_no_cert_validation()
             }
         };
-        let client_config = builder.keep_alive_interval(Some(KEEP_ALIVE)).build();
+        let mut client_config = builder.keep_alive_interval(Some(KEEP_ALIVE)).build();
+        client_config.set_dns_resolver(ChosenAddress);
         let endpoint = Endpoint::client(client_config)
             .map_err(|e| WshError::Transport(format!("endpoint error: {e}")))?;
-        let connection = endpoint.connect(&normalized_url).await.map_err(|e| {
+        let connection = super::addresses::race(
+            addresses,
+            |address| ADDRESS.scope(address, endpoint.connect(&normalized_url)),
+            host_answered,
+        )
+        .await
+        .map_err(|e| {
+            let e = e.to_string();
             let hint = match policy {
+                _ if !e.contains("certificate") => "",
                 CertPolicy::SystemRoots => {
                     " (the server's certificate is validated against the system trust store; \
                          for a self-signed server pin its certificate with --cert-hash <sha256>)"
@@ -420,17 +484,27 @@ mod tests {
     use wtransport::tls::Identity;
     use wtransport::ServerConfig;
 
+    /// Held by a test that connects without verification: the count of the printed warnings is one for the process.
+    static WARNINGS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     /// A WebTransport server with a fresh self-signed certificate (ECDSA P-256, 14 days, the
     /// shape `serverCertificateHashes` accepts). Returns its URL and the certificate's SHA-256.
     async fn self_signed_server() -> (String, [u8; 32], tokio::task::JoinHandle<()>) {
+        let (address, hash, task) = self_signed_server_on("127.0.0.1:0").await;
+        (format!("https://{address}/wsh"), hash, task)
+    }
+
+    async fn self_signed_server_on(
+        address: &str,
+    ) -> (SocketAddr, [u8; 32], tokio::task::JoinHandle<()>) {
         let identity = Identity::self_signed(["localhost", "127.0.0.1", "::1"]).unwrap();
         let hash = *identity.certificate_chain().as_slice()[0].hash().as_ref();
         let config = ServerConfig::builder()
-            .with_bind_address("127.0.0.1:0".parse().unwrap())
+            .with_bind_address(address.parse().unwrap())
             .with_identity(identity)
             .build();
         let endpoint = wtransport::Endpoint::server(config).unwrap();
-        let port = endpoint.local_addr().unwrap().port();
+        let address = endpoint.local_addr().unwrap();
         let task = tokio::spawn(async move {
             loop {
                 let incoming = endpoint.accept().await;
@@ -444,7 +518,7 @@ mod tests {
                 });
             }
         });
-        (format!("https://127.0.0.1:{port}/wsh"), hash, task)
+        (address, hash, task)
     }
 
     /// A host that sends `count` numbered frames of `size` bytes on the control stream and reads nothing until all of them
@@ -481,6 +555,7 @@ mod tests {
             connection.closed().await;
         });
         let url = format!("https://127.0.0.1:{port}/wsh");
+        let _warnings = WARNINGS.lock().await;
         let session = try_connect(&url, &CertPolicy::InsecureSkipVerification)
             .await
             .unwrap();
@@ -517,6 +592,130 @@ mod tests {
         )
         .await
         .unwrap_or_else(|_| Err(WshError::Timeout))
+    }
+
+    /// A name with both kinds of addresses, and a server on one of them only.
+    #[tokio::test]
+    async fn a_server_on_one_kind_of_address_is_found_whichever_is_tried_first() {
+        let _warnings = WARNINGS.lock().await;
+        for here in ["127.0.0.1", "[::1]"] {
+            let (server_address, hash, server) = self_signed_server_on(&format!("{here}:0")).await;
+            let port = server_address.port();
+            let url = || format!("https://localhost:{port}/wsh");
+            let v4: SocketAddr = ([127, 0, 0, 1], port).into();
+            let v6: SocketAddr = (std::net::Ipv6Addr::LOCALHOST, port).into();
+            for order in [[v6, v4], [v4, v6]] {
+                // QUIC waits 30 s for an address that is silent.
+                let connect = async |policy: &CertPolicy| {
+                    tokio::time::timeout(
+                        Duration::from_secs(20),
+                        WebTransportSession::connect_at(url(), policy, &order),
+                    )
+                    .await
+                    .expect("waited for the silent address")
+                };
+                let warned = insecure_warnings_printed();
+                for policy in [
+                    CertPolicy::Pinned(vec![hash]),
+                    CertPolicy::InsecureSkipVerification,
+                ] {
+                    let session = connect(&policy)
+                        .await
+                        .unwrap_or_else(|e| panic!("server on {here}, tried {order:?}: {e}"));
+                    let peer = session.connection.remote_address();
+                    assert_eq!(peer.ip().to_canonical(), server_address.ip());
+                }
+                assert_eq!(
+                    insecure_warnings_printed() - warned,
+                    1,
+                    "one warning for a connection, not one for each address"
+                );
+
+                // A certificate that is not accepted is told as such, and not hidden behind the silence of the other address.
+                for (policy, hint) in [
+                    (CertPolicy::SystemRoots, "--cert-hash <sha256>"),
+                    (
+                        CertPolicy::Pinned(vec![[7; 32]]),
+                        "does not match --cert-hash",
+                    ),
+                ] {
+                    let Err(e) = connect(&policy).await else {
+                        panic!("the certificate must be refused under {policy:?}");
+                    };
+                    let e = e.to_string();
+                    assert!(e.contains("certificate") && e.contains(hint), "{e}");
+                    assert!(e.contains(&server_address.to_string()), "{e}");
+                }
+            }
+            server.abort();
+        }
+    }
+
+    /// The address is chosen here, the certificate is still checked for the name in the URL.
+    #[tokio::test]
+    async fn the_certificate_is_checked_for_the_name_and_not_for_the_address() {
+        install_rustls_crypto_provider();
+        let identity = Identity::self_signed(["localhost"]).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(
+                identity.certificate_chain().as_slice()[0]
+                    .der()
+                    .to_vec()
+                    .into(),
+            )
+            .unwrap();
+        let config = ServerConfig::builder()
+            .with_bind_address("127.0.0.1:0".parse().unwrap())
+            .with_identity(identity)
+            .build();
+        let server = wtransport::Endpoint::server(config).unwrap();
+        let address = server.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            loop {
+                if let Ok(request) = server.accept().await.await {
+                    let connection = request.accept().await.unwrap();
+                    tokio::spawn(async move { connection.closed().await });
+                }
+            }
+        });
+        let mut tls = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let mut config = ClientConfig::builder()
+            .with_bind_default()
+            .with_custom_tls(tls)
+            .build();
+        config.set_dns_resolver(ChosenAddress);
+        let client = Endpoint::client(config).unwrap();
+        let dial = |name: &str| {
+            let url = format!("https://{name}:{}/wsh", address.port());
+            ADDRESS.scope(address, client.connect(url))
+        };
+        dial("localhost").await.unwrap();
+        let e = dial("other.test").await.unwrap_err().to_string();
+        assert!(e.contains("not valid for name"), "{e}");
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn the_addresses_of_a_url_are_its_literal_or_what_the_name_resolves_to() {
+        let of = |url: &'static str| addresses_of(url);
+        assert_eq!(
+            of("https://192.0.2.7/wsh").await.unwrap(),
+            ["192.0.2.7:443".parse().unwrap()]
+        );
+        assert_eq!(
+            of("https://[2001:db8::1]:4422/").await.unwrap(),
+            ["[2001:db8::1]:4422".parse().unwrap()]
+        );
+        let local = of("https://localhost:4422/").await.unwrap();
+        assert!(!local.is_empty());
+        assert!(local
+            .iter()
+            .all(|a| a.ip().is_loopback() && a.port() == 4422));
+        assert!(of("https://:4422/").await.is_err());
     }
 
     #[tokio::test]
@@ -567,6 +766,7 @@ mod tests {
     #[tokio::test]
     async fn the_development_opt_out_connects_and_warns_on_every_connection() {
         let (url, _hash, server) = self_signed_server().await;
+        let _warnings = WARNINGS.lock().await;
         let before = insecure_warnings_printed();
         assert!(try_connect(&url, &CertPolicy::InsecureSkipVerification)
             .await
