@@ -12,6 +12,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash, randomBytes } from 'node:crypto';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { createWshServer } from '@johnhenry/wsh/server';
 import { generateSelfSignedCertificate } from '../../src/server/self-signed.mjs';
 
@@ -182,17 +183,34 @@ describe('the Rust wsh logs in over WebTransport', () => {
     assert.match((await wsh(hash, ['-i', 'stranger', '-p', port, target, 'true'])).stderr, /rate limited/);
   }));
 
-  // The host closes after it refused: the refusal has to be out by then. `wsh-server` lost one of four or more.
-  const REFUSALS = 30;
-  async function refusedEveryTime(hash, port, target) {
+  // The host closes after it refused: the refusal has to be out by then. `wsh-server` lost one of four or more (#410).
+  const REFUSALS = 32;
+  const REFUSED = /authentication failed|not authorized|rate limited/;
+  // `wsh-server` waits for 8 clients of one address at once to read their refusal, for up to a second each (MAX_LAST_READS_PER_ADDRESS, LAST_READ).
+  const SHARE = 8;
+  const SHARE_IS_FREE_AGAIN = 1500;
+  const refused = (hash, port, target, { transport = ['-t', 'wt'], ...options } = {}) => wsh(hash, [...transport, '-i', 'stranger', '-p', port, target, 'true'], options);
+  async function refusedEveryTime(hash, port, target, { share = REFUSALS } = {}) {
     const other = [];
     for (let i = 0; i < REFUSALS; i++) {
-      const r = await wsh(hash, ['-t', 'wt', '-i', 'stranger', '-p', port, target, 'true']);
-      if (r.code === 0 || !/authentication failed|not authorized|rate limited/.test(r.stderr)) other.push(`${i}: ${r.code} ${r.stderr}`);
+      if (i && i % share === 0) await sleep(SHARE_IS_FREE_AGAIN);
+      const r = await refused(hash, port, target);
+      if (r.code === 0 || !REFUSED.test(r.stderr)) other.push(`${i}: ${r.code} ${r.stderr}`);
     }
     assert.deepEqual(other, []);
   }
-  it('every refusal of wsh-server arrives', async () => withServer((hash, port, target) => refusedEveryTime(hash, port, target)));
+  it('every refusal of wsh-server arrives, as long as one address has no more than its share', async () => withServer((hash, port, target) => refusedEveryTime(hash, port, target, { share: SHARE })));
+  it('above its share an address can lose a refusal over WebTransport, but nobody hangs or gets in, and without -t everybody hears it', async () => withServer(async (hash, port, target, certFile) => {
+    const together = (options) => Promise.all(Array.from({ length: 4 * SHARE }, () => refused(hash, port, target, options)));
+    const over = await together();
+    assert.deepEqual(over.filter((r) => r.code !== 1), []);
+    const heard = over.filter((r) => REFUSED.test(r.stderr)).length;
+    assert.ok(heard >= SHARE, `${heard} heard it`);
+    // WebSocket is tried when WebTransport ended without an answer. (`--cert-hash` is for WebTransport only.)
+    assert.deepEqual((await together({ transport: [], extraEnv: { SSL_CERT_FILE: certFile } })).filter((r) => r.code !== 1 || !REFUSED.test(r.stderr)), []);
+    await sleep(SHARE_IS_FREE_AGAIN);
+    assert.match((await refused(hash, port, target)).stderr, REFUSED, 'the places are free again');
+  }, { hosts: ['127.0.0.1'] }));
   it('every refusal of a listening npm host arrives', { skip: skipNpm }, async () => {
     const cert = generateSelfSignedCertificate();
     const server = createWshServer({ auth: { authorizedKeys }, exec: true, webTransport: { cert: cert.cert, privKey: cert.privKey, path: '/' } });
