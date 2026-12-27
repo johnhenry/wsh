@@ -2297,7 +2297,7 @@ impl WshClient {
                 self.token = Some(ok.token);
                 Ok(ok.session_id)
             }
-            Payload::AuthFail(fail) => Err(WshError::AuthFailed(fail.reason)),
+            Payload::AuthFail(fail) => Err(WshError::LoginRefused(fail.reason)),
             other => Err(WshError::InvalidMessage(format!(
                 "expected AUTH_OK or AUTH_FAIL, got msg_type={:?}, payload={:?}",
                 auth_response.msg_type, other

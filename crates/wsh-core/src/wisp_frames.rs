@@ -108,6 +108,7 @@ pub enum Frame<'a> {
 
 /// Bytes that are not a Wisp frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum FrameError {
     /// Shorter than the type and the stream id.
     #[error("not a Wisp frame: shorter than its header")]

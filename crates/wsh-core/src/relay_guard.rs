@@ -75,6 +75,7 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Why a lookup gave no address.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum LookupError {
     /// The name does not exist.
     NotFound,
@@ -146,6 +147,7 @@ impl Client {
 
 /// Why a client is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum AdmitRefusal {
     /// The kill switch was used.
     Killed,
@@ -183,6 +185,7 @@ impl AdmitRefusal {
 
 /// Why a stream is refused, in the order the checks run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum StreamRefusal {
     /// The kill switch was used, or the connection has ended.
     Killed,
@@ -333,6 +336,7 @@ fn refused_with(reason: StreamRefusal, detail: impl Into<String>) -> StreamRefus
 
 /// Why the guard ended an open stream or connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum EndReason {
     /// Nothing moved for `idleTimeout`.
     Idle,

@@ -39,7 +39,7 @@ describe('the Rust wsh logs in over WebTransport', () => {
     for (const bin of [WSH_BIN, SERVER_BIN]) assert.ok(existsSync(bin), `expected the built binary at ${bin}`);
     home = mkdtempSync(path.join(tmpdir(), 'wsh-cli-wt-'));
     env = { PATH: process.env.PATH, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: path.join(home, '.config'), USER: 'tester', TERM: 'xterm' };
-    execFileSync(WSH_BIN, ['keygen', 'default'], { env, stdio: 'ignore' });
+    for (const key of ['default', 'stranger']) execFileSync(WSH_BIN, ['keygen', key], { env, stdio: 'ignore' });
     authorizedKeys = readFileSync(path.join(home, '.wsh', 'keys', 'default.pub'), 'utf8').trim();
   });
   after(() => { if (home) rmSync(home, { recursive: true, force: true }); });
@@ -170,6 +170,37 @@ describe('the Rust wsh logs in over WebTransport', () => {
     assert.deepEqual([quiet.code, quiet.stdout.trim()], [0, 'still-here'], quiet.stderr);
     assert.deepEqual([paused.code, paused.raw.length, paused.raw.equals(bytes)], [0, bytes.length, true], paused.stderr);
   }));
+
+  // `wsh-server` allows five login attempts in a minute from one address (#410).
+  it('a key that the host refuses is tried once, so five commands are five attempts', async () => withServer(async (hash, port, target) => {
+    for (let i = 0; i < 5; i++) {
+      const r = await wsh(hash, ['-i', 'stranger', '-p', port, target, 'true']);
+      assert.notEqual(r.code, 0);
+      assert.match(r.stderr, /key not authorized/);
+      assert.doesNotMatch(r.stderr, /across transports|rate limited/);
+    }
+    assert.match((await wsh(hash, ['-i', 'stranger', '-p', port, target, 'true'])).stderr, /rate limited/);
+  }));
+
+  // The host closes after it refused: the refusal has to be out by then. `wsh-server` lost one of four or more.
+  const REFUSALS = 30;
+  async function refusedEveryTime(hash, port, target) {
+    const other = [];
+    for (let i = 0; i < REFUSALS; i++) {
+      const r = await wsh(hash, ['-t', 'wt', '-i', 'stranger', '-p', port, target, 'true']);
+      if (r.code === 0 || !/authentication failed|not authorized|rate limited/.test(r.stderr)) other.push(`${i}: ${r.code} ${r.stderr}`);
+    }
+    assert.deepEqual(other, []);
+  }
+  it('every refusal of wsh-server arrives', async () => withServer((hash, port, target) => refusedEveryTime(hash, port, target)));
+  it('every refusal of a listening npm host arrives', { skip: skipNpm }, async () => {
+    const cert = generateSelfSignedCertificate();
+    const server = createWshServer({ auth: { authorizedKeys }, exec: true, webTransport: { cert: cert.cert, privKey: cert.privKey, path: '/' } });
+    try {
+      await server.listen();
+      await refusedEveryTime(cert.hashHex, new URL(server.webTransport().url).port, 'tester@127.0.0.1');
+    } finally { await server.close(); }
+  });
 
   it('a host key that is not accepted ends it: WebSocket is not tried with the same question', { skip: skipNpm }, async () => {
     const cert = generateSelfSignedCertificate();
