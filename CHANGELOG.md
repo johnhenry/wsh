@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Upgrading
+
+- Rust: an upload to `wsh-server` replaces the target when it is complete. Until then the old file is there, or no file, and the disk needs room for both. The new file is a new inode: a program that has the old one open goes on reading that.
+
+### Fixed
+
+- Rust: an upload to `wsh-server` that is cut off leaves the file as it was (#458). It left the part that had come, and the old content was gone. This is for new files and for ordinary files of the server's account. Others, such as files with an ACL or hard links and files of
+  another account, are written as the data arrives, as before: the [security page](docs/reference/security.md) has the list.
+
 ## 0.73.0 / Rust `rust-v0.38.0` (2026-12-27)
 
 ### Upgrading
