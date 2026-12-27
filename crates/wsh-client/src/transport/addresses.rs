@@ -15,9 +15,20 @@ use tokio::time::{sleep_until, Instant};
 /// How long an address is waited for before the next one is tried as well.
 pub(crate) const HEAD_START: Duration = Duration::from_millis(250);
 
-/// When a host has answered on one address and could not be used (its certificate, say), how long the addresses that are
-/// silent so far still have. Without a limit the silence would hide the answer behind the connection timeout.
-pub(crate) const AFTER_ANSWER: Duration = Duration::from_millis(500);
+/// When a host has answered on one address and could not be used (its certificate, say), how long the addresses that have
+/// not finished still have. Without a limit their silence would hide the answer behind the connection timeout (10 s). A
+/// connection takes about three round trips, so a host that is far away needs more than one on this machine.
+pub(crate) const AFTER_ANSWER: Duration = Duration::from_secs(3);
+const AFTER_ANSWER_ON_THIS_MACHINE: Duration = Duration::from_millis(500);
+
+fn after_answer(failures: &[(SocketAddr, Option<impl Sized>)]) -> Duration {
+    let mut open = failures.iter().filter(|(_, error)| error.is_none());
+    if open.all(|(address, _)| address.ip().to_canonical().is_loopback()) {
+        AFTER_ANSWER_ON_THIS_MACHINE
+    } else {
+        AFTER_ANSWER
+    }
+}
 
 /// The addresses of `host`, in the order to try them.
 pub(crate) async fn resolve(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
@@ -55,7 +66,7 @@ fn interleave(found: Vec<SocketAddr>) -> Vec<SocketAddr> {
     }
 }
 
-/// Why no address worked: one entry for each, `None` for one that had not answered when the race ended.
+/// Why no address worked: one entry for each, `None` for one that had not finished when the race ended.
 #[derive(Debug)]
 pub(crate) struct Failures<E>(pub(crate) Vec<(SocketAddr, Option<E>)>);
 
@@ -71,7 +82,7 @@ impl<E: std::fmt::Display> std::fmt::Display for Failures<E> {
             }
             match error {
                 Some(e) => write!(f, "{e}")?,
-                None => f.write_str("no answer")?,
+                None => f.write_str("not finished in time")?,
             }
         }
         Ok(())
@@ -92,7 +103,8 @@ where
     let mut running = FuturesUnordered::new();
     let mut started = 0;
     let mut start_next = Instant::now();
-    let mut give_up: Option<Instant> = None;
+    // Since when an answer has been there and every address has been tried.
+    let mut answer: Option<Instant> = None;
     loop {
         if started < addresses.len() && Instant::now() >= start_next {
             let index = started;
@@ -100,19 +112,20 @@ where
             running.push(async move { (index, connecting.await) });
             started += 1;
             start_next = Instant::now() + HEAD_START;
-            give_up = give_up.map(|_| Instant::now() + AFTER_ANSWER);
+            answer = answer.map(|_| Instant::now());
         }
         let all_started = started == addresses.len();
         if running.is_empty() && all_started {
             return Err(Failures(failures));
         }
+        let give_up = answer.map(|since| since + after_answer(&failures));
         tokio::select! {
             biased;
             Some((index, result)) = running.next(), if !running.is_empty() => match result {
                 Ok(connected) => return Ok(connected),
                 Err(e) => {
-                    if answered(&e) && give_up.is_none() {
-                        give_up = Some(Instant::now() + AFTER_ANSWER);
+                    if answered(&e) && answer.is_none() {
+                        answer = Some(Instant::now());
                     }
                     failures[index].1 = Some(e);
                     start_next = Instant::now();
@@ -148,7 +161,7 @@ mod tests {
     }
 
     /// What an address does in these tests, told by its port: 1 silence, 2 connects after 100 ms, 3 refuses at once,
-    /// 4 answers with an error at once, 5 connects after 400 ms.
+    /// 4 answers with an error at once, 5 connects after 400 ms, 6 after 2 s.
     async fn act(
         address: SocketAddr,
         tried: &Mutex<Vec<(u16, u128)>>,
@@ -165,17 +178,19 @@ mod tests {
             2 => ms(100).await,
             3 => return Err("refused"),
             4 => return Err("answer"),
-            _ => ms(400).await,
+            5 => ms(400).await,
+            _ => ms(2000).await,
         }
         Ok(port)
     }
 
     /// The result, the time it took and when each address was tried, in ms.
     async fn run(ports: &[u16]) -> (Result<u16, String>, u128, Vec<(u16, u128)>) {
-        let addresses: Vec<_> = ports
-            .iter()
-            .map(|p| SocketAddr::from(([127, 0, 0, 1], *p)))
-            .collect();
+        run_at([127, 0, 0, 1], ports).await
+    }
+
+    async fn run_at(ip: [u8; 4], ports: &[u16]) -> (Result<u16, String>, u128, Vec<(u16, u128)>) {
+        let addresses: Vec<_> = ports.iter().map(|p| SocketAddr::from((ip, *p))).collect();
         let tried = Mutex::new(Vec::new());
         let began = Instant::now();
         let result = race(&addresses, |a| act(a, &tried, began), |e| *e == "answer").await;
@@ -220,11 +235,18 @@ mod tests {
             let (result, took, _) = run(&ports).await;
             let text = result.unwrap_err();
             assert!(text.contains("127.0.0.1:4: answer"), "{text}");
-            assert!(text.contains("127.0.0.1:1: no answer"), "{text}");
+            assert!(text.contains("127.0.0.1:1: not finished in time"), "{text}");
             assert!(took < 800, "{took} ms");
         }
         // An address that is only slow still has its time after the answer of another.
         assert_eq!(run(&[4, 5]).await.0, Ok(5));
+        // One that is far away takes longer than one on this machine, and the certificate of another is not in its way.
+        for ports in [[6, 4], [4, 6]] {
+            assert_eq!(run_at([192, 0, 2, 1], &ports).await.0, Ok(6));
+        }
+        let (result, took, _) = run_at([192, 0, 2, 1], &[1, 4]).await;
+        assert!(result.is_err());
+        assert!(near(took, 3250), "{took} ms");
         // Nobody is at the first: that is no answer, so the race goes on (the caller has a timeout).
         assert!(tokio::time::timeout(Duration::from_secs(9), run(&[3, 1]))
             .await
