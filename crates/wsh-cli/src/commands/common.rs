@@ -664,12 +664,18 @@ fn is_unknown_host_key(err: &wsh_client::WshError) -> bool {
 }
 
 /// Whether the host refused the login for a reason that is the same over every transport, such as a key that is not authorized.
-/// A required channel binding is not: WebTransport has none to offer. Nor is a login that took too long.
+/// Not the same are the channel binding and what is signed with it, which depend on what the transport offers, and a login that took too long.
 fn is_refused_everywhere(err: &wsh_client::WshError) -> bool {
     match err {
         wsh_client::WshError::LoginRefused(reason) => {
-            !reason.contains("channel binding required")
-                && !reason.contains("login was not completed")
+            ![
+                "channel binding required",
+                "signature verification failed", // wsh-server
+                "signature does not verify",     // the npm host
+                "login was not completed",
+            ]
+            .iter()
+            .any(|depends| reason.contains(depends))
         }
         _ => false,
     }
@@ -984,6 +990,8 @@ mod tests {
         }
         for reason in [
             "authentication failed: channel binding required: the signature is not bound to this connection",
+            "authentication failed: signature verification failed",
+            "signature does not verify over the transcript",
             "the login was not completed in time (login-timeout)",
             "the login was not completed within 10000 ms of the connection",
         ] {

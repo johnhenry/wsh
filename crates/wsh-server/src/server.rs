@@ -757,7 +757,11 @@ impl WshServer {
                 Some(wt_conn) = wt_rx.recv() => {
                     let srv = server.clone();
                     tokio::spawn(async move {
+                        let connection = wt_conn.connection.clone();
                         if let Err(e) = srv.handle_webtransport(wt_conn).await {
+                            // Dropping the last handle closes the connection and discards what was not sent yet, such as the refusal of the
+                            // login (#410). The client closes it as soon as it has read that.
+                            let _ = tokio::time::timeout(WEBTRANSPORT_LAST_READ, connection.closed()).await;
                             warn!(error = %e, "WebTransport connection error");
                         }
                     });
@@ -5274,6 +5278,10 @@ const LOGIN_TIMEOUT_REASON: &str = "the login was not completed in time (login-t
 /// (wsh #256). A peer that granted no flow-control credit, or stopped reading, makes such a write wait without end, and the close after it would
 /// never run; after this the host closes whether or not the message went. The same 50 ms the JS hosts allow (`FINAL_MESSAGE_DRAIN_MS`).
 const FINAL_MESSAGE_GRACE: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// How long a WebTransport client has to read the last message and close, after the host is done with its connection; then the host closes it.
+/// Long enough for a lost packet to be sent again.
+const WEBTRANSPORT_LAST_READ: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// The next message for a connection: from its own sessions, or from other connections.
 async fn next_for_client(
