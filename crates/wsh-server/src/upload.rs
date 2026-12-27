@@ -4,7 +4,7 @@
 //! symlink stays and the file it names is replaced, and a file keeps its mode, owner, ACL and extended attributes. Where a rename cannot do
 //! that, the complete data is copied into the target instead ([`replace`]).
 //!
-//! Two kinds of target are written as the data arrives, so a part of it can stay there: one that is no plain file (a FIFO, `/dev/stdout`), and
+//! Two kinds of target are written as the data arrives, so a part of it can stay there: one that is no plain file (`/dev/null`), and
 //! one in a directory where no file can be created.
 
 use std::fs::{File, Metadata, OpenOptions};
@@ -94,11 +94,11 @@ fn start(path: &Path) -> io::Result<Option<(File, Beside)>> {
             // Who may not read the old file does not get to read the new one before it is in place.
             (target, 0o600)
         }
-        // A symlink to nothing, or a name such as `new/`: the write itself knows what to do or to say.
+        // A symlink to nothing, or a path such as `new/`: the write itself knows what to do or to say.
         Err(e)
             if e.kind() == io::ErrorKind::NotFound
                 && std::fs::symlink_metadata(path).is_err()
-                && !path.as_os_str().as_encoded_bytes().ends_with(b"/") =>
+                && ends_with_a_name(path) =>
         {
             (path.to_path_buf(), 0o666)
         }
@@ -118,6 +118,13 @@ fn start(path: &Path) -> io::Result<Option<(File, Beside)>> {
     Ok(created
         .ok()
         .map(|file| (file, Beside { temporary, target })))
+}
+
+/// Not empty, and nothing after the name, such as in `new/` or `new/.`.
+fn ends_with_a_name(path: &Path) -> bool {
+    let whole = path.as_os_str().as_encoded_bytes();
+    path.file_name()
+        .is_some_and(|name| whole.ends_with(name.as_encoded_bytes()))
 }
 
 fn same_file(a: &Metadata, b: &Metadata) -> bool {
@@ -402,6 +409,7 @@ mod tests {
             dir.0.clone(),
             dir.0.join("no/such"),
             dir.0.join("new/"),
+            dir.0.join("new/."),
             PathBuf::new(),
         ] {
             assert!(Upload::open(path).await.is_err());
@@ -436,7 +444,7 @@ mod tests {
             (
                 &[
                     ("xattr", &["-w", "user.note", "kept"]),
-                    ("chmod", &["+a", "everyone deny delete"]),
+                    ("chmod", &["+a", "everyone allow readattr"]),
                 ],
                 ("ls", &["-le@"]),
             )

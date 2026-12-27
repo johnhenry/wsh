@@ -106,7 +106,13 @@ out explicitly below rather than left to be discovered.
   - A grant names a user, letter for letter (`Bob` is not `bob`), or a key by all 64 hex digits of its fingerprint, in capitals or not. Anything else that looks like a fingerprint is refused.
   - **Taking a grant or an invitation back ends the attachments that rest on it at once**, an invitation also long after the guest came with it. If there is nothing to take back, the owner gets an error. Granting less makes them read-only. Taking a key out of `authorized_keys` changes nothing for a running host (the file
     is read when it starts): restart it to end that key's logins and attachments.
-  - An upload to the Rust server writes into the target file as it arrives, so one that is cut off leaves the part that came. Upload to another name and rename it when that matters.
+- **An upload replaces the file when it is complete.** One that is cut off leaves the file as it was. The Node host keeps the data in memory until the last chunk (up to `maxFileBytes`) and then writes the file. The Rust server writes to a temporary file
+  beside the target (`.wsh-upload-...`) and renames it at the end:
+  - A symlink stays, and the file it names is replaced. The file keeps its mode, owner, ACL and extended attributes. Where a rename would change more than that (hard links, an owner that the server's account cannot give), or is not possible (a file that is a mount point),
+    the complete data is copied into the file instead.
+  - A target in a folder where the account cannot create a file, or that is no plain file (`/dev/null`), is written as the data arrives. There a part can stay behind, as it did everywhere before `rust-v0.39.0`.
+  - It needs room for the old file and the new one at once. If there is none, the upload fails and the old file stays.
+  - A temporary file stays behind only when the server is killed during an upload.
 - **The lossless close and the answering-side watch (#286): what they do and do not protect.** With `gateway-lossless-close` negotiated,
   a host (and a client, for a reverse forward) also probes the socket of the ANSWERING side once it has half-closed, so a vanished origin
   or service no longer holds a connection slot until the idle bound. It protects a host's slots and bounded state from peers that vanish; it
