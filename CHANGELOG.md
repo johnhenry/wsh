@@ -6,6 +6,7 @@
 
 - Rust: `Resize` changes the size of the terminal on `wsh-server`, and the program hears it (`SIGWINCH`). Until now a session kept the size it was opened with (#432). When several clients are attached, the last size that one of them asked for counts for all; a client that only
   reads changes nothing. A restarted program gets the last size.
+- The Node host: a `Resize` with 0 columns or rows keeps the last size there; it went back to the size the terminal was opened with (#432).
 
 ## 0.72.0 / Rust `rust-v0.37.0` (2026-12-27)
 

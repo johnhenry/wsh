@@ -312,6 +312,17 @@ describe('Rust wsh-server: who may do what with a session', () => {
     assert.equal(heard.includes('22 77'), false);
   }));
 
+  // The same steps as in test/server.test.mjs, on the npm host.
+  it('a 0 for columns or rows keeps the last size (#432)', () => withServer(async ({ login }) => {
+    const alice = await login('owner', 'alice');
+    const s = await alice.openSession({ type: 'exec', pty: true, cols: 80, rows: 24, command: 'trap "stty size" WINCH; stty size; while :; do sleep 0.05; done' });
+    let heard = '';
+    s.onData = (d) => { heard += new TextDecoder().decode(d); };
+    const hears = async (what) => { for (let i = 0; i < 100 && !heard.includes(what); i++) await sleep(30); assert.ok(heard.includes(what), `${what} in ${JSON.stringify(heard)}`); };
+    await hears('24 80');
+    for (const [c, r, size] of [[100, 30, '30 100'], [0, 40, '40 100'], [90, 0, '40 90']]) { await s.resize(c, r); await hears(size); }
+  }));
+
   it('a key past its `expires` attaches to nothing any more, also with a login from before', async () => {
     keys.soon = await generateKeyPair(true);
     const at = (Math.floor(Date.now() / 1000) + 10) * 1000;

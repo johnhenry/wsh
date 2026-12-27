@@ -1658,8 +1658,8 @@ export function createConnectionFactory(cfg) {
     async function openPty(m, b, target) {
       if (!b.pty) return send(openFail({ reason: `pty is not enabled ${b.ownHost ? 'on this server' : 'for this target'}` }));
       const channelId = ++state.nextChannel;
-      const cols = m.cols || 80;
-      const rows = m.rows || 24;
+      let cols = m.cols || 80;
+      let rows = m.rows || 24;
       const p = b.pty;
       let proc;
       try {
@@ -1678,7 +1678,7 @@ export function createConnectionFactory(cfg) {
         keyed: !cfg.sessions, // counts toward the key's `max-sessions` (a hosted session is counted by the registry)
         // Bytes, not a `Buffer`: there is none in a browser (#133), and node-pty's streams take a Uint8Array as is.
         input: (data) => stdin.write(data),
-        resize: (c, r) => { try { proc.resize(c || cols, r || rows); } catch { /* exited */ } },
+        resize: (c, r) => { cols = c || cols; rows = r || rows; try { proc.resize(cols, rows); } catch { /* exited */ } },
         signal: (name) => { try { proc.kill(`SIG${name.replace(/^SIG/, '').toUpperCase()}`); } catch { /* exited */ } },
         kill: () => { try { proc.kill(); } catch { /* exited */ } },
       };
