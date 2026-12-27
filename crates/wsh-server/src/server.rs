@@ -4054,18 +4054,12 @@ impl WshServer {
                 }
             }
             (MsgType::Resize, Payload::Resize(p)) => {
-                // Look up the session for this channel_id
                 let target_session = ctx.channel_sessions.get(&p.channel_id).cloned();
                 debug!(channel_id = p.channel_id, cols = p.cols, rows = p.rows, session_id = ?target_session, "resize request");
-                // Only who controls the session keeps it from being idle.
                 if let Some(sid) = target_session {
-                    if self
-                        .sessions
-                        .may_write(&sid, ctx.conn_id, p.channel_id)
-                        .await
-                    {
-                        self.sessions.touch(&sid).await;
-                    }
+                    self.sessions
+                        .resize(&sid, ctx.conn_id, p.channel_id, p.cols, p.rows)
+                        .await;
                 }
                 Ok(None)
             }

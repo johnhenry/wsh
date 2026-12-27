@@ -662,6 +662,39 @@ impl SessionManager {
         written.map(|()| true)
     }
 
+    /// A new terminal size from `conn_id`'s channel: the program gets SIGWINCH. The last size that an attachment which may type
+    /// asked for is the one that counts, for everybody attached; one from a read-only attachment changes nothing. A 0 keeps
+    /// what it was, and a session on plain pipes has no terminal.
+    pub async fn resize(
+        &self,
+        session_id: &str,
+        conn_id: Option<u64>,
+        channel_id: u32,
+        cols: u16,
+        rows: u16,
+    ) {
+        let mut sessions = self.sessions.write().await;
+        let Some(session) = sessions.get_mut(session_id) else {
+            return;
+        };
+        let may = session
+            .attachments
+            .iter()
+            .any(|a| a.conn_id == conn_id && a.channel_id == channel_id && a.mode == "control");
+        if !may {
+            return;
+        }
+        session.last_activity = Instant::now();
+        let SessionIo::Pty(pty) = &mut session.io else {
+            return;
+        };
+        let (old_cols, old_rows) = pty.size();
+        let or = |new: u16, old: u16| if new == 0 { old } else { new };
+        if let Err(e) = pty.resize(or(cols, old_cols), or(rows, old_rows)) {
+            debug!(session_id, error = %e, "resize");
+        }
+    }
+
     /// Remove one channel's attachment (the client closed it). The session
     /// itself keeps running.
     pub async fn detach_channel(
@@ -1757,6 +1790,37 @@ mod tests {
             .unwrap();
         assert!(mgr.push_output(&id, output).await);
         id
+    }
+
+    /// One size for everybody: the last one that somebody who controls the session asked for, also after a restart.
+    #[tokio::test]
+    async fn who_controls_a_session_gives_its_terminal_a_size() {
+        let mgr = SessionManager::new(8, 3600, 3600);
+        let id = session_with_output(&mgr, b"").await;
+        let size = async || {
+            let size = |s: &mut Session| Ok(s.io.as_pty().unwrap().size());
+            mgr.with_session(&id, size).await.unwrap()
+        };
+        let (typing, _rx) = attachment(1, "control");
+        let (reading, _rx2) = attachment(2, "readonly");
+        for a in [typing, reading] {
+            mgr.add_attachment(&id, a, None).await.unwrap();
+        }
+        let steps = [
+            (Some(7), 1, (100, 30), (100, 30)),
+            (Some(7), 1, (0, 40), (100, 40)),
+            (Some(7), 1, (90, 0), (90, 40)),
+            (Some(7), 2, (10, 10), (90, 40)), // it only reads
+            (Some(8), 1, (10, 10), (90, 40)), // another connection
+            (None, 1, (10, 10), (90, 40)),
+        ];
+        for (conn_id, channel, (cols, rows), expected) in steps {
+            mgr.resize(&id, conn_id, channel, cols, rows).await;
+            assert_eq!(size().await, expected, "{conn_id:?} {channel}");
+        }
+        let owner = login("alice", "fp", None);
+        let plan = mgr.plan_restart(&id, &owner, None).await.unwrap();
+        assert_eq!(plan.size, (90, 40));
     }
 
     fn attachment(channel_id: u32, mode: &str) -> (Attachment, AttachmentOutput) {
