@@ -15,7 +15,7 @@
  *  - mail ports are never dialled, and certificates are always checked.
  *
  * A lookup cannot be called back once it is asked for, so a request keeps its place in `maxConcurrent` until what it started has settled, also when the host cancelled it.
- * The system resolver is asked for one name at a time for each channel: Node runs two of its lookups at once by default, and one channel must not take both.
+ * The system resolver is asked for one name at a time for each host: Node runs two of its lookups at once by default, and one host must not take both.
  */
 
 import http from 'node:http';
@@ -24,7 +24,7 @@ import tls from 'node:tls';
 import { RpcError, RPC_ERROR } from './rpc.mjs';
 import { HTTP_FETCH_PROTOCOL } from './http-fetch.mjs';
 import { AddressGuardError, dialChecked, resolveChecked } from './address-guard.mjs';
-import { canonicalAddress, parseIp } from './address-class.mjs';
+import { MAX_DIALLED, canonicalAddress, parseIp } from './address-class.mjs';
 import { MAIL_PORTS } from './relay-policy.mjs';
 import { gatewayRulesAllow, parseGatewayRule } from './gateway-rule.mjs';
 import {
@@ -33,6 +33,8 @@ import {
 
 const MAX_CHUNK = 65536;
 const NO_BODY = new Set([204, 205, 304]);
+/** Every host that `serve()` cannot tell from another one: what they left unsettled counts against each of them, what they ask now does not. */
+const UNKNOWN_HOST = Symbol('unknown host');
 
 /** What each limit is when the option does not say, and the largest it may be set to. */
 const LIMITS = Object.freeze({
@@ -129,13 +131,13 @@ const pairsOf = (raw) => Array.from({ length: raw.length / 2 }, (_, i) => [raw[2
  * @param {number} [options.maxRedirects=5]
  * @param {number} [options.maxConcurrent=16] requests at once, over every channel of this operator. A request that is over still counts while a lookup or
  *   a `dial` that it started has not settled (`unsettled`)
- * @param {number} [options.maxConcurrentPerChannel] the share one channel, so one host, may take of those; default: half, rounded up. Here a request that is over also
- *   counts while the host has not taken what was written to it. A number above `maxConcurrent` means no share limit
+ * @param {number} [options.maxConcurrentPerChannel] the share one host may take of those, over all its channels (see `serve`); default: half, rounded up. On each channel
+ *   a request that is over also counts while the host has not taken what was written to it. A number above `maxConcurrent` means no share limit
  * @param {number} [options.headTimeoutMs=30000] to the final response head, every hop together
  * @param {number} [options.timeoutMs=30000] the whole of one request
  * @param {string} [options.userAgent='wsh-http-fetch']
  * @param {(name: string, o: { family: 0 | 4 | 6 }) => Promise<Array<string | { address: string }>>} [options.lookup] every answer for a name; default: the system resolver,
- *   asked for one name at a time for each channel
+ *   asked for one name at a time for each host
  * @param {(t: { address: string, port: number, family: 4 | 6, signal: AbortSignal }) => Promise<import('node:net').Socket>} [options.dial] connect a TCP socket to THIS address, which
  *   has been checked; default: Node's own
  * @param {(event: object) => void} [options.onEvent] one record for each request, when it is over: `{ method, host, port, status, bytes, redirects, refused, ended, unsettled }`. The host and
@@ -172,7 +174,8 @@ export function createHttpFetchOperator(options = {}) {
   const running = () => count((p) => !p.over);
   const unsettled = () => count((p) => p.over && p.open > 0);
   /** Is there no place for one more request of `channel`? What a host has not taken counts against its own share only: it must not lock out the others. */
-  const full = (channel) => running() + unsettled() >= limit.maxConcurrent || count((p) => p.channel === channel) >= limit.maxConcurrentPerChannel;
+  const full = ({ channel, host }) => running() + unsettled() >= limit.maxConcurrent
+    || count((p) => p.channel === channel || (p.host === host && (p.over ? p.open > 0 : host !== UNKNOWN_HOST))) >= limit.maxConcurrentPerChannel;
   /** Count `work` in `place[kind]` until it settles, whoever has stopped waiting for it. */
   function track(place, kind, work) {
     const done = () => { place[kind]--; };
@@ -180,15 +183,16 @@ export function createHttpFetchOperator(options = {}) {
     Promise.resolve(work).then(done, done);
     return work;
   }
-  /** For each channel: is a lookup of the system resolver not settled yet, and the requests that wait for it. @type {WeakMap<object, { busy: boolean, waiting: Array<() => void> }>} */
-  const lines = new WeakMap();
-  /** Ask the system resolver when the channel's lookup before this one has settled. A request that ends while it waits asks nothing. */
+  /** For each host: is a lookup of the system resolver not settled yet, and the requests that wait for it. @type {Map<unknown, { busy: boolean, waiting: Array<() => void> }>} */
+  const lines = new Map();
+  /** Ask the system resolver when the host's lookup before this one has settled. A request that ends while it waits asks nothing. */
   function systemLookup(name, o, { signal, place }) {
-    const line = lines.get(place.channel) ?? { busy: false, waiting: [] };
-    lines.set(place.channel, line);
+    const whose = place.host === UNKNOWN_HOST ? place.channel : place.host; // hosts that cannot be told apart must not wait for each other
+    const line = lines.get(whose) ?? { busy: false, waiting: [] };
+    lines.set(whose, line);
     return new Promise((resolve, reject) => {
       const drop = () => { line.waiting.splice(line.waiting.indexOf(start), 1); reject(signal.reason); };
-      const next = () => { line.busy = false; line.waiting.shift()?.(); };
+      const next = () => { line.busy = false; if (line.waiting.length) line.waiting.shift()(); else lines.delete(whose); };
       const start = () => {
         signal.removeEventListener('abort', drop);
         line.busy = true;
@@ -226,7 +230,7 @@ export function createHttpFetchOperator(options = {}) {
     const found = (await until(resolveChecked(target.host, { lookup: ask, refuseMixed: true, timeoutMs: limit.headTimeoutMs, signal }), signal)).filter((a) => may(a.address));
     if (!found.length) throw denied();
     let last;
-    for (const checked of found) {
+    for (const checked of found.slice(0, MAX_DIALLED)) {
       const address = canonicalAddress(checked.address); // one text for each address, whatever the resolver wrote
       try {
         const work = dial ? track(place, 'open', dial({ address, port: target.port, family: parseIp(address).v, signal })) : dialChecked(address, target.port, { timeoutMs: limit.headTimeoutMs, signal }).then((r) => r.socket);
@@ -281,7 +285,7 @@ export function createHttpFetchOperator(options = {}) {
     }
   }
 
-  async function answer(params, ctx) {
+  async function answer(params, ctx, host) {
     const event = { method: undefined, host: undefined, port: undefined, status: undefined, bytes: 0, redirects: 0 };
     const stop = new AbortController();
     const onCancel = () => stop.abort(new Ended('cancelled'));
@@ -294,10 +298,10 @@ export function createHttpFetchOperator(options = {}) {
     const late = () => stop.abort(head ? new Ended('time-budget') : new Refused('connect-failed', { detail: 'timeout' }));
     const headTimer = setTimeout(late, limit.headTimeoutMs);
     const timer = setTimeout(late, limit.timeoutMs);
-    const place = { over: false, open: 0, writes: 0, channel: ctx.channel };
+    const place = { over: false, open: 0, writes: 0, channel: ctx.channel, host };
     const progress = (chunk) => track(place, 'writes', ctx.progress(chunk));
     try {
-      if (full(ctx.channel)) throw new Refused('budget-exceeded', { budget: 'fetch-concurrent' });
+      if (full(place)) throw new Refused('budget-exceeded', { budget: 'fetch-concurrent' });
       places.add(place);
       const asked = read(params);
       event.method = asked.method;
@@ -331,19 +335,33 @@ export function createHttpFetchOperator(options = {}) {
     }
   }
 
+  /** `host`: whose share the requests on `channel` count for. */
+  function answerOn(channel, host) {
+    if (typeof host === 'string' ? !host : typeof host !== 'symbol' && host !== channel) throw new TypeError('http-fetch operator: host must be a text');
+    channel.onRequest('fetch', (params, ctx) => answer(params, ctx, host));
+  }
+
   return {
     /**
      * Open the `http-fetch` channel to the host `client` is logged in to, and answer on it. Rejects as `client.openRpc` does when the host does not offer the
      * protocol or this key may not open it. Closing the channel stops it, with every request on it.
+     *
+     * A host has one share of `maxConcurrent`, however often it is connected to: it is told by its key, when that was `pinned` or `known` (`client.hostKey.status`), or
+     * by `host`, a name you give it. Any other one has a share for each channel, and what all of these left unsettled counts in it: such a host could show another key
+     * each time.
+     * @param {import('./client.mjs').WshClient} client @param {{ host?: string }} [options]
      */
-    async serve(client) {
+    async serve(client, { host } = {}) {
+      const key = client.hostKey;
+      const whose = host ?? (key?.status === 'pinned' || key?.status === 'known' ? key.fingerprint : UNKNOWN_HOST);
+      if (typeof whose === 'string' ? !whose : whose !== UNKNOWN_HOST) throw new TypeError('http-fetch operator: host must be a text');
       const channel = await client.openRpc(HTTP_FETCH_PROTOCOL, { hold: true }); // the host may ask at once: nothing is dispatched before the handler is there
-      channel.onRequest('fetch', answer);
+      answerOn(channel, whose);
       channel.release();
       return channel;
     },
-    /** Answer on an rpc channel opened another way. */
-    answer(channel) { channel.onRequest('fetch', answer); },
+    /** Answer on an rpc channel opened another way. Without `host` (see `serve`) the channel has a share of its own. */
+    answer(channel, { host } = {}) { answerOn(channel, host ?? channel); },
     /** Requests being answered now. */
     get running() { return running(); },
     /** Requests that are over and still hold a place in `maxConcurrent`: a lookup or a `dial` they started has not settled. */

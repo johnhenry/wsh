@@ -1484,9 +1484,14 @@ impl WshClient {
     ) -> WshResult<Arc<WshSession>> {
         let session = match ok.data_mode {
             SessionDataMode::Stream => {
-                let stream = {
-                    let mut t = self.transport.lock().await;
-                    t.open_stream().await?
+                // Not through the transport lock: the dispatch loop holds it while it waits for a control message,
+                // and the host sends none until it has the stream.
+                let stream = match &self.stream_opener {
+                    Some(opener) => opener.open().await?,
+                    None => {
+                        let mut t = self.transport.lock().await;
+                        t.open_stream().await?
+                    }
                 };
 
                 WshSession::new_stream(
@@ -2575,6 +2580,24 @@ impl WshClient {
         gateway: Arc<GatewayHub>,
         seal: Arc<SealGate>,
     ) {
+        type Handling<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>>;
+        let mut handling: Option<Handling<'_>> = None;
+        // A write waits while the host has no room, and the host may have none until its output is read: the loop goes on reading.
+        let writer = transport.lock().await.control_writer();
+        let mut sending: Option<Handling<'_>> = None;
+        let start = |frame: Vec<u8>| -> Handling<'_> {
+            let (writer, transport) = (writer.clone(), transport.clone());
+            Box::pin(async move {
+                let sent = match writer {
+                    Some(writer) => writer.write(&frame).await,
+                    None => transport.lock().await.send_control(&frame).await,
+                };
+                if let Err(e) = &sent {
+                    tracing::error!("failed to send control message: {}", e);
+                }
+                sent.is_ok()
+            })
+        };
         loop {
             let is_connected = { *connected.lock().await };
             if !is_connected {
@@ -2583,20 +2606,14 @@ impl WshClient {
 
             tokio::select! {
                 // Handle outgoing control messages
-                Some(frame) = outgoing_rx.recv() => {
+                Some(frame) = outgoing_rx.recv(), if sending.is_none() => {
                     // A sealed bridge: what leaves is sealed, in this (the sending) order.
                     let Some(frame) = seal.outgoing(frame) else { continue };
-                    let mut t = transport.lock().await;
-                    if let Err(e) = t.send_control(&frame).await {
-                        tracing::error!("failed to send control message: {}", e);
-                        let mut c = connected.lock().await;
-                        *c = false;
-                        break;
-                    }
+                    sending = Some(start(frame));
                 }
 
                 // Handle control actions from sessions (resize, signal, close)
-                Some(action) = action_rx.recv() => {
+                Some(action) = action_rx.recv(), if sending.is_none() => {
                     let envelope = match action {
                         ControlAction::Data { channel_id, data } => Envelope {
                             msg_type: MsgType::SessionData,
@@ -2632,10 +2649,7 @@ impl WshClient {
                     match frame_encode(&envelope) {
                         Ok(frame) => {
                             let Some(frame) = seal.outgoing(frame) else { continue };
-                            let mut t = transport.lock().await;
-                            if let Err(e) = t.send_control(&frame).await {
-                                tracing::error!("failed to send action: {}", e);
-                            }
+                            sending = Some(start(frame));
                         }
                         Err(e) => {
                             tracing::error!("failed to encode action: {}", e);
@@ -2643,67 +2657,25 @@ impl WshClient {
                     }
                 }
 
-                // Try to receive an incoming control message
+                // Try to receive an incoming control message, one at a time: the next is read when this one is dealt with.
                 result = async {
                     let mut t = transport.lock().await;
                     t.recv_control().await
-                } => {
+                }, if handling.is_none() && (sending.is_none() || writer.is_some()) => {
                     match result {
                         Ok(data) => {
-                            match decode_envelope(&data) {
-                                Ok(envelope) => {
-                                    tracing::trace!(msg_type = ?envelope.msg_type, "control message");
-                                    // A sealed session (#155): everything from the host but the keepalive is a frame.
-                                    let envelope = if seal.scope() == Some(crate::bridge_seal::Scope::Session) {
-                                        let gated = seal.incoming_direct(envelope);
-                                        for reply in gated.replies {
-                                            if let Ok(frame) = frame_encode(&reply) {
-                                                let _ = outgoing_tx.send(frame).await;
-                                            }
-                                        }
-                                        match gated.deliver {
-                                            Some(opened) => opened,
-                                            None => {
-                                                if seal.has_failed() && seal.closes_on_failure() {
-                                                    tracing::error!("the sealed session failed: closing the connection");
-                                                    let mut c = connected.lock().await;
-                                                    *c = false;
-                                                    break;
-                                                }
-                                                continue;
-                                            }
-                                        }
-                                    } else {
-                                        envelope
-                                    };
-                                    // A plain message a relay may forward is not heard on a bridge that is sealed.
-                                    if seal.drop_unwrapped(&envelope) {
-                                        tracing::warn!(msg_type = ?envelope.msg_type, "dropping an unwrapped plaintext message on a sealed bridge");
-                                        continue;
-                                    }
-                                    Self::handle_incoming(
-                                        envelope,
-                                        &response_tx,
-                                        &sessions,
-                                        &outgoing_tx,
-                                        &reverse_connect_tx,
-                                        &relay_message_tx,
-                                        &accepted_relay_peers,
-                                        &early,
-                                        &gateway,
-                                        &seal,
-                                    ).await;
-                                    if seal.has_failed() && seal.closes_on_failure() {
-                                        tracing::error!("the sealed bridge failed: closing the connection");
-                                        let mut c = connected.lock().await;
-                                        *c = false;
-                                        break;
-                                    }
-                                }
-                                Err(e) => {
-                                    tracing::warn!("failed to decode control message: {}", e);
-                                }
-                            }
+                            handling = Some(Box::pin(Self::take_in(
+                                data,
+                                &response_tx,
+                                &sessions,
+                                &outgoing_tx,
+                                &reverse_connect_tx,
+                                &relay_message_tx,
+                                &accepted_relay_peers,
+                                &early,
+                                &gateway,
+                                &seal,
+                            )));
                         }
                         Err(e) => {
                             // After a `Shutdown` the host closing the channel is the expected end, not an error (wsh #349).
@@ -2718,8 +2690,28 @@ impl WshClient {
                         }
                     }
                 }
+
+                sent = async { sending.as_mut().expect("guarded").await }, if sending.is_some() => {
+                    sending = None;
+                    if !sent {
+                        let mut c = connected.lock().await;
+                        *c = false;
+                        break;
+                    }
+                }
+
+                // The message being dealt with. The arms above go on meanwhile: it may wait for room in the queue they empty.
+                go_on = async { handling.as_mut().expect("guarded").await }, if handling.is_some() => {
+                    handling = None;
+                    if !go_on {
+                        let mut c = connected.lock().await;
+                        *c = false;
+                        break;
+                    }
+                }
             }
         }
+        drop(handling);
 
         // The connection is gone, so nothing more will ever arrive for these
         // sessions. Close them: a reader blocked in `read()` otherwise waits forever
@@ -2731,6 +2723,74 @@ impl WshClient {
 
         gateway.close_all();
         tracing::debug!("dispatch loop ended");
+    }
+
+    /// Deal with one frame from the host. `false`: the seal failed, and the connection must end.
+    #[allow(clippy::too_many_arguments)]
+    async fn take_in(
+        data: Vec<u8>,
+        response_tx: &Arc<Mutex<HashMap<u8, Vec<Waiter>>>>,
+        sessions: &Arc<Mutex<HashMap<u32, Arc<WshSession>>>>,
+        outgoing_tx: &mpsc::Sender<Vec<u8>>,
+        reverse_connect_tx: &Option<mpsc::Sender<Envelope>>,
+        relay_message_tx: &Option<mpsc::Sender<Envelope>>,
+        accepted_relay_peers: &Arc<Mutex<HashSet<String>>>,
+        early: &EarlyShared,
+        gateway: &Arc<GatewayHub>,
+        seal: &Arc<SealGate>,
+    ) -> bool {
+        let envelope = match decode_envelope(&data) {
+            Ok(envelope) => envelope,
+            Err(e) => {
+                tracing::warn!("failed to decode control message: {}", e);
+                return true;
+            }
+        };
+        tracing::trace!(msg_type = ?envelope.msg_type, "control message");
+        // A sealed session (#155): everything from the host but the keepalive is a frame.
+        let envelope = if seal.scope() == Some(crate::bridge_seal::Scope::Session) {
+            let gated = seal.incoming_direct(envelope);
+            for reply in gated.replies {
+                if let Ok(frame) = frame_encode(&reply) {
+                    let _ = outgoing_tx.send(frame).await;
+                }
+            }
+            match gated.deliver {
+                Some(opened) => opened,
+                None => {
+                    if seal.has_failed() && seal.closes_on_failure() {
+                        tracing::error!("the sealed session failed: closing the connection");
+                        return false;
+                    }
+                    return true;
+                }
+            }
+        } else {
+            envelope
+        };
+        // A plain message a relay may forward is not heard on a bridge that is sealed.
+        if seal.drop_unwrapped(&envelope) {
+            tracing::warn!(msg_type = ?envelope.msg_type, "dropping an unwrapped plaintext message on a sealed bridge");
+            return true;
+        }
+        Self::handle_incoming(
+            envelope,
+            response_tx,
+            sessions,
+            outgoing_tx,
+            reverse_connect_tx,
+            relay_message_tx,
+            accepted_relay_peers,
+            early,
+            gateway,
+            seal,
+        )
+        .await;
+        if seal.has_failed() && seal.closes_on_failure() {
+            tracing::error!("the sealed bridge failed: closing the connection");
+            return false;
+        }
+        true
     }
 
     /// Handle an incoming control message.
@@ -3331,7 +3391,7 @@ mod tests {
     use crate::session::ControlAction;
     use crate::session::WshSession;
     use crate::stream_frame::CoalesceOverride;
-    use wsh_core::transport::ByteStream;
+    use wsh_core::transport::{ByteReader, ByteStream, ByteWriter};
     use wsh_core::WshResult;
 
     // ── waiter selection (#139) ──────────────────────────────────────
@@ -4234,12 +4294,37 @@ mod tests {
     /// between them (as opposed to the mpsc-based `ControlAction` relay
     /// the virtual-mode tests above use).
     struct DuplexByteStream {
-        inner: tokio::io::DuplexStream,
+        reader: DuplexReader,
+        writer: DuplexWriter,
+    }
+
+    struct DuplexReader {
+        inner: tokio::io::ReadHalf<tokio::io::DuplexStream>,
+    }
+
+    struct DuplexWriter {
+        inner: tokio::io::WriteHalf<tokio::io::DuplexStream>,
         /// If set, every byte slice passed to `write_all` is appended here
         /// before being written to `inner` -- lets a test assert on the
         /// exact bytes that crossed the "wire" (e.g. that plaintext never
         /// appears in it), independent of what the peer decodes.
         recorded: Option<Arc<std::sync::Mutex<Vec<u8>>>>,
+    }
+
+    impl DuplexByteStream {
+        fn boxed(
+            stream: tokio::io::DuplexStream,
+            recorded: Option<Arc<std::sync::Mutex<Vec<u8>>>>,
+        ) -> Box<dyn ByteStream> {
+            let (reader, writer) = tokio::io::split(stream);
+            Box::new(Self {
+                reader: DuplexReader { inner: reader },
+                writer: DuplexWriter {
+                    inner: writer,
+                    recorded,
+                },
+            })
+        }
     }
 
     impl ByteStream for DuplexByteStream {
@@ -4248,10 +4333,41 @@ mod tests {
             buf: &'a mut [u8],
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = WshResult<usize>> + Send + 'a>>
         {
+            self.reader.read(buf)
+        }
+
+        fn write_all<'a>(
+            &'a mut self,
+            data: &'a [u8],
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = WshResult<()>> + Send + 'a>>
+        {
+            self.writer.write_all(data)
+        }
+
+        fn close(
+            &mut self,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = WshResult<()>> + Send + '_>>
+        {
+            self.writer.close()
+        }
+
+        fn split(self: Box<Self>) -> (Box<dyn ByteReader>, Box<dyn ByteWriter>) {
+            (Box::new(self.reader), Box::new(self.writer))
+        }
+    }
+
+    impl ByteReader for DuplexReader {
+        fn read<'a>(
+            &'a mut self,
+            buf: &'a mut [u8],
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = WshResult<usize>> + Send + 'a>>
+        {
             use tokio::io::AsyncReadExt;
             Box::pin(async move { Ok(self.inner.read(buf).await?) })
         }
+    }
 
+    impl ByteWriter for DuplexWriter {
         fn write_all<'a>(
             &'a mut self,
             data: &'a [u8],
@@ -4278,6 +4394,76 @@ mod tests {
                 Ok(())
             })
         }
+    }
+
+    /// The input of a stream-mode session does not wait for its output (#405): a write goes out while a read waits, the
+    /// end of the input reaches the peer, and the output that follows is still read.
+    #[tokio::test]
+    async fn a_stream_session_writes_and_ends_its_input_while_a_read_waits() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (near, mut peer) = tokio::io::duplex(1024);
+        let (control_tx, _control_rx) = mpsc::channel(16);
+        let session = Arc::new(WshSession::new_stream(
+            1,
+            ChannelKind::Exec,
+            DuplexByteStream::boxed(near, None),
+            control_tx,
+            vec![],
+        ));
+        let reading = session.clone();
+        let output = tokio::spawn(async move {
+            let mut out = Vec::new();
+            let mut buf = [0u8; 256];
+            loop {
+                match reading.read(&mut buf).await.unwrap() {
+                    0 => return out,
+                    n => out.extend_from_slice(&buf[..n]),
+                }
+            }
+        });
+        tokio::task::yield_now().await; // the read is waiting now
+        let within = Duration::from_secs(5);
+        tokio::time::timeout(within, session.write(b"input"))
+            .await
+            .expect("a write must not wait for the read")
+            .unwrap();
+        assert!(session.close_stdin().await.unwrap());
+        assert!(
+            session.close_stdin().await.unwrap(),
+            "a second end is harmless"
+        );
+        assert!(session.write(b"late").await.is_err());
+        let mut input = Vec::new();
+        tokio::time::timeout(within, peer.read_to_end(&mut input))
+            .await
+            .expect("the end of the input must arrive")
+            .unwrap();
+        assert_eq!(input, b"input");
+        peer.write_all(b"output").await.unwrap();
+        drop(peer);
+        assert_eq!(output.await.unwrap(), b"output");
+    }
+
+    /// A write the peer does not take ends with the session instead of holding up its close.
+    #[tokio::test]
+    async fn closing_a_stream_session_ends_a_write_that_waits_for_the_peer() {
+        let (near, _peer) = tokio::io::duplex(16);
+        let (control_tx, _control_rx) = mpsc::channel(16);
+        let session = Arc::new(WshSession::new_stream(
+            1,
+            ChannelKind::Exec,
+            DuplexByteStream::boxed(near, None),
+            control_tx,
+            vec![],
+        ));
+        let writing = session.clone();
+        let write = tokio::spawn(async move { writing.write(&[0u8; 4096]).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::timeout(Duration::from_secs(5), session.close())
+            .await
+            .expect("close must not wait for the write")
+            .unwrap();
+        assert!(write.await.unwrap().is_err());
     }
 
     #[tokio::test]
@@ -4315,14 +4501,8 @@ mod tests {
 
         let (dup_a, dup_b) = tokio::io::duplex(64 * 1024);
         let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let stream_a: Box<dyn ByteStream> = Box::new(DuplexByteStream {
-            inner: dup_a,
-            recorded: Some(recorded.clone()),
-        });
-        let stream_b: Box<dyn ByteStream> = Box::new(DuplexByteStream {
-            inner: dup_b,
-            recorded: None,
-        });
+        let stream_a = DuplexByteStream::boxed(dup_a, Some(recorded.clone()));
+        let stream_b = DuplexByteStream::boxed(dup_b, None);
 
         let session_a = Arc::new(
             WshSession::new_stream(

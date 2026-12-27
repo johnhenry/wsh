@@ -18,7 +18,7 @@
  * The node modules are loaded on first use, so importing this module for the classifier alone costs nothing.
  */
 
-import { parseIp, compileAddressPolicy, checkCompiled } from './address-class.mjs';
+import { MAX_DIALLED, parseIp, compileAddressPolicy, checkCompiled } from './address-class.mjs';
 
 export { isPublicAddress, classifyAddress, ADDRESS_CLASSES, checkAddress } from './address-class.mjs';
 
@@ -175,7 +175,7 @@ async function connectAddress(address, port, o) {
 
 /**
  * Resolve `host` once, keep only the addresses the policy permits, and connect a TCP socket to the first that answers: the
- * connection is made to the address that was checked, never to the name. `host` may be an IP literal (checked as it is).
+ * connection is made to the address that was checked, never to the name. Of many addresses the first 16 are tried. `host` may be an IP literal (checked as it is).
  * Rejects with an `AddressGuardError` (`ADDRESS_REFUSED` when the policy refuses every address; nothing is dialled then).
  * A bad `host` or `port` is a `TypeError`. `timeoutMs` (15 s) bounds the lookup and the connects together.
  *
@@ -189,7 +189,7 @@ export async function dialChecked(host, port, options) {
   const o = prepare(options);
   const candidates = await resolveWith(host, o);
   let last;
-  for (const c of candidates) {
+  for (const c of candidates.slice(0, MAX_DIALLED)) {
     if (o.deadline - Date.now() <= 0) break;
     try { return { socket: await connectAddress(c.address, port, o), address: c.address, family: c.family, class: c.class }; } catch (e) {
       if (e.code === 'ABORTED') throw e;

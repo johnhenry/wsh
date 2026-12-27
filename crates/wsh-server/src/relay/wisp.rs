@@ -30,7 +30,7 @@
 //! same fail-closed posture as the PoC.
 
 use std::collections::hash_map::Entry;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::{mpsc, Mutex, RwLock};
 use tracing::{debug, warn};
@@ -56,6 +56,13 @@ pub const REVERSE_STREAM_ID_BASE: u32 = 0x8000_0000;
 /// `wsh connect` request (or `/wisp-connect/<fp>` query string) doesn't
 /// specify one — matches the browser client's `WSH_CONTROL_PORT`.
 pub const DEFAULT_REVERSE_PORT: u16 = 9083;
+
+/// How long a guest waits for a reader outside that takes nothing, before that reader's stream ends.
+/// One frame has to go out in this time, or a reader that takes bytes all along counts as one that takes nothing.
+const READER_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Wisp's CLOSE reason for a transfer that timed out.
+pub const CLOSE_TRANSFER_TIMEOUT: u8 = 0x47;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamDirection {
@@ -180,6 +187,8 @@ pub struct WispGuestSession {
     to_guest: mpsc::Sender<Vec<u8>>,
     alloc: Mutex<ReverseStreamAllocator>,
     reverse_streams: Arc<RwLock<HashMap<u32, mpsc::Sender<ReverseEvent>>>>,
+    /// Streams that ended because their reader took nothing. Their queue is full, so it cannot say so.
+    cut: std::sync::Mutex<HashSet<u32>>,
 }
 
 impl WispGuestSession {
@@ -189,6 +198,7 @@ impl WispGuestSession {
             to_guest,
             alloc: Mutex::new(ReverseStreamAllocator::new()),
             reverse_streams: Arc::new(RwLock::new(HashMap::new())),
+            cut: Default::default(),
         })
     }
 
@@ -229,6 +239,11 @@ impl WispGuestSession {
         self.reverse_streams.write().await.remove(&stream_id);
     }
 
+    /// Whether the stream ended because its reader took nothing: some of what the guest sent is lost. Forgets the stream.
+    pub fn was_cut(&self, stream_id: u32) -> bool {
+        self.cut.lock().unwrap().remove(&stream_id)
+    }
+
     /// Handle a frame arriving FROM the guest's WebSocket.
     pub async fn handle_incoming(&self, frame: WispFrame) {
         let known_reverse: std::collections::HashSet<u32> =
@@ -236,15 +251,32 @@ impl WispGuestSession {
         match route_frame(&frame, &known_reverse) {
             RouteTarget::ReverseBridge(stream_id) => match frame.frame_type {
                 WISP_DATA => {
-                    let streams = self.reverse_streams.read().await;
-                    if let Some(tx) = streams.get(&stream_id) {
-                        let _ = tx.send(ReverseEvent::Data(frame.payload)).await;
+                    let tx = self.reverse_streams.read().await.get(&stream_id).cloned();
+                    if let Some(tx) = tx {
+                        // The guest's loop waits here, so a slow reader slows the guest down and loses nothing. One that
+                        // takes nothing for `READER_GRACE` loses its stream: the guest has others, and pings to answer.
+                        let event = ReverseEvent::Data(frame.payload);
+                        if let Err(e) = tx.send_timeout(event, READER_GRACE).await {
+                            if matches!(e, mpsc::error::SendTimeoutError::Timeout(_)) {
+                                warn!(
+                                    stream_id,
+                                    "ended a reverse stream: its reader takes nothing"
+                                );
+                                // Before the queue ends, so that whoever sees its end finds this.
+                                self.cut.lock().unwrap().insert(stream_id);
+                            }
+                            self.reverse_streams.write().await.remove(&stream_id);
+                            // Not awaited: the guest's loop, which runs this, is what empties that queue.
+                            let _ = self
+                                .to_guest
+                                .try_send(encode_close(stream_id, CLOSE_TRANSFER_TIMEOUT));
+                        }
                     }
                 }
                 WISP_CLOSE => {
-                    let mut streams = self.reverse_streams.write().await;
-                    if let Some(tx) = streams.remove(&stream_id) {
-                        let _ = tx.send(ReverseEvent::Closed).await;
+                    if let Some(tx) = self.reverse_streams.write().await.remove(&stream_id) {
+                        // With no room for it the end of the queue says the same.
+                        let _ = tx.try_send(ReverseEvent::Closed);
                     }
                 }
                 WISP_CONTINUE => {
@@ -262,7 +294,8 @@ impl WispGuestSession {
             },
             RouteTarget::Unknown => {
                 if frame.stream_id >= REVERSE_STREAM_ID_BASE {
-                    warn!(
+                    // Not a warning: the guest can send any number of them.
+                    debug!(
                         stream_id = frame.stream_id,
                         "frame for unregistered reverse stream, dropping"
                     );
@@ -278,12 +311,9 @@ impl WispGuestSession {
     }
 
     /// Close every open reverse stream (called when the guest's WebSocket
-    /// itself disconnects).
+    /// itself disconnects). A reader still gets what waits for it, and then the end of the queue.
     pub async fn close_all(&self) {
-        let mut streams = self.reverse_streams.write().await;
-        for (_, tx) in streams.drain() {
-            let _ = tx.send(ReverseEvent::Closed).await;
-        }
+        self.reverse_streams.write().await.clear();
     }
 }
 
@@ -323,7 +353,8 @@ impl WispRegistry {
     }
 
     pub async fn unregister(&self, fingerprint: &str) {
-        if let Some(session) = self.sessions.write().await.remove(fingerprint) {
+        let session = self.sessions.write().await.remove(fingerprint);
+        if let Some(session) = session {
             session.close_all().await;
         }
     }
@@ -480,5 +511,98 @@ mod tests {
 
         registry.unregister("fp-guest-1").await;
         assert_eq!(registry.count().await, 0);
+    }
+
+    /// A guest that leaves while somebody does not read what it sent holds up nobody else.
+    #[tokio::test(start_paused = true)]
+    async fn one_bridge_whose_reader_stops_does_not_hold_up_the_guests_other_bridges() {
+        let (to_guest, mut frames) = mpsc::channel(4);
+        let session = WispGuestSession::new("one".into(), to_guest);
+        let (stuck_id, mut stuck) = session.open_reverse(80).await;
+        let (live_id, mut live) = session.open_reverse(81).await;
+        let from_guest = async {
+            for _ in 0..200 {
+                let data = encode_frame(WISP_DATA, stuck_id, b"x");
+                session.handle_incoming(decode_frame(&data).unwrap()).await;
+            }
+            let data = encode_frame(WISP_DATA, live_id, b"y");
+            session.handle_incoming(decode_frame(&data).unwrap()).await;
+        };
+        tokio::time::timeout(READER_GRACE * 2, from_guest)
+            .await
+            .expect("the guest is held up");
+        assert!(matches!(live.recv().await, Some(ReverseEvent::Data(d)) if d == b"y"));
+        for _ in 0..64 {
+            assert!(matches!(stuck.recv().await, Some(ReverseEvent::Data(d)) if d == b"x"));
+        }
+        assert!(stuck.recv().await.is_none());
+        // The guest hears of it, after the two that opened the streams.
+        frames.recv().await.unwrap();
+        frames.recv().await.unwrap();
+        assert_eq!(
+            frames.recv().await.unwrap(),
+            encode_close(stuck_id, CLOSE_TRANSFER_TIMEOUT)
+        );
+        assert!(session.was_cut(stuck_id));
+        assert!(!session.was_cut(live_id));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_reader_gets_all_that_the_guest_sends() {
+        let (to_guest, _frames) = mpsc::channel(4);
+        let session = WispGuestSession::new("one".into(), to_guest);
+        let (stream_id, mut events) = session.open_reverse(80).await;
+        let guest = session.clone();
+        tokio::spawn(async move {
+            for n in 0..200u8 {
+                let data = encode_frame(WISP_DATA, stream_id, &[n]);
+                guest.handle_incoming(decode_frame(&data).unwrap()).await;
+            }
+        });
+        for n in 0..200u8 {
+            tokio::time::sleep(READER_GRACE / 2).await;
+            assert!(matches!(events.recv().await, Some(ReverseEvent::Data(d)) if d == [n]));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_guest_leaves_although_what_it_sent_is_not_read() {
+        let registry = WispRegistry::new();
+        let (to_guest, _frames) = mpsc::channel(4);
+        let session = WispGuestSession::new("one".into(), to_guest.clone());
+        assert!(registry.register(session.clone()).await);
+        assert!(
+            registry
+                .register(WispGuestSession::new("other".into(), to_guest))
+                .await
+        );
+        let (stream_id, mut events) = session.open_reverse(80).await;
+        for _ in 0..64 {
+            let data = encode_frame(WISP_DATA, stream_id, b"x");
+            session.handle_incoming(decode_frame(&data).unwrap()).await;
+        }
+
+        let registry = Arc::new(registry);
+        let leaving = registry.clone();
+        let left = tokio::spawn(async move { leaving.unregister("one").await });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let within = std::time::Duration::from_secs(5);
+        tokio::time::timeout(within, registry.get("other"))
+            .await
+            .expect("the other guest cannot be reached")
+            .unwrap();
+        tokio::time::timeout(within, left)
+            .await
+            .expect("still leaving")
+            .unwrap();
+
+        // All of it is there for a reader that comes late, and then the end.
+        for _ in 0..64 {
+            assert!(matches!(events.recv().await, Some(ReverseEvent::Data(d)) if d == b"x"));
+        }
+        assert!(matches!(
+            events.recv().await,
+            None | Some(ReverseEvent::Closed)
+        ));
     }
 }

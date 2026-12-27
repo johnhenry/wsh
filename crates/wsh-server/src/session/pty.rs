@@ -3,6 +3,7 @@
 //! Opens a pseudo-terminal with a given command and size, providing
 //! async read/write and resize operations.
 
+use super::input::{Input, InputQueue};
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use std::io::{Read, Write};
 use std::sync::Arc;
@@ -10,11 +11,15 @@ use tokio::sync::Mutex;
 use tracing::{debug, info};
 use wsh_core::{WshError, WshResult};
 
+/// Input is written in parts of this size, so that little is left of what was dropped meanwhile.
+const INPUT_PART_BYTES: usize = 1024;
+
 /// A managed PTY instance.
 pub struct PtyHandle {
     /// The master side of the PTY (read/write).
     master_reader: Arc<Mutex<Box<dyn Read + Send>>>,
-    master_writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    /// What a thread of its own writes to the PTY: that blocks while the program does not read.
+    input: Arc<InputQueue>,
     /// The master for resize operations (Mutex because MasterPty is not Sync).
     master: Arc<std::sync::Mutex<Box<dyn MasterPty + Send>>>,
     /// Child process handle.
@@ -73,14 +78,38 @@ impl PtyHandle {
             .master
             .try_clone_reader()
             .map_err(|e| WshError::Other(format!("failed to clone PTY reader: {e}")))?;
-        let writer = pair
+        let mut writer = pair
             .master
             .take_writer()
             .map_err(|e| WshError::Other(format!("failed to take PTY writer: {e}")))?;
 
+        let input = Arc::new(InputQueue::default());
+        let queue = input.clone();
+        std::thread::Builder::new()
+            .name("pty-input".into())
+            .spawn(move || {
+                'pieces: while let Some(taken) = queue.next_blocking() {
+                    for part in taken.input.data.chunks(INPUT_PART_BYTES) {
+                        if queue.is_dropped(&taken) {
+                            break;
+                        }
+                        if writer
+                            .write_all(part)
+                            .and_then(|()| writer.flush())
+                            .is_err()
+                        {
+                            break 'pieces;
+                        }
+                    }
+                    queue.done(taken);
+                }
+                queue.abandon();
+            })
+            .map_err(WshError::Io)?;
+
         Ok(Self {
             master_reader: Arc::new(Mutex::new(reader)),
-            master_writer: Arc::new(Mutex::new(writer)),
+            input,
             master: Arc::new(std::sync::Mutex::new(pair.master)),
             child: Arc::new(Mutex::new(child)),
             cols,
@@ -97,15 +126,75 @@ impl PtyHandle {
         reader.read(buf).map_err(|e| WshError::Io(e))
     }
 
-    /// Write to the PTY input (blocking — call from a spawn_blocking context).
-    pub fn write_blocking(&self, data: &[u8]) -> WshResult<()> {
-        let mut writer = self
-            .master_writer
-            .try_lock()
-            .map_err(|_| WshError::Other("PTY writer lock contention".into()))?;
-        writer.write_all(data).map_err(|e| WshError::Io(e))?;
-        writer.flush().map_err(|e| WshError::Io(e))?;
-        Ok(())
+    /// Queue input for the program; does not block.
+    ///
+    /// A terminal that is full of unread input takes no `^C` either. The kernel drops unread input at a `^C` anyway (unless the
+    /// program asked otherwise), so what waits here is dropped then too, and the `^C` gets through.
+    pub fn write(&self, mut input: Input) -> WshResult<()> {
+        if !self.input.is_empty() {
+            if let Some(at) = self.last_interrupt(&input.data) {
+                // The `^C` goes in after the flush, which would drop what follows it otherwise.
+                self.input.clear();
+                self.drop_unread_input();
+                input.data.drain(..at);
+            }
+        }
+        match self.input.push(input) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(WshError::Other("the terminal is closed".into())),
+            Err(_) => Err(WshError::Other(super::pipes::TOO_MUCH_INPUT.into())),
+        }
+    }
+
+    /// Where the last character of `data` is that makes the terminal signal its program and drop unread input.
+    #[cfg(unix)]
+    fn last_interrupt(&self, data: &[u8]) -> Option<usize> {
+        let mode = self.with_master_fd(|fd| {
+            let mut mode = std::mem::MaybeUninit::<libc::termios>::uninit();
+            // SAFETY: `fd` is open for the call, and `mode` is only read when tcgetattr has filled it.
+            (unsafe { libc::tcgetattr(fd, mode.as_mut_ptr()) } == 0)
+                .then(|| unsafe { mode.assume_init() })
+        })??;
+        if mode.c_lflag & libc::ISIG == 0 || mode.c_lflag & libc::NOFLSH != 0 {
+            return None;
+        }
+        let characters = [libc::VINTR, libc::VQUIT, libc::VSUSP].map(|i| mode.c_cc[i]);
+        data.iter()
+            .rposition(|b| *b != libc::_POSIX_VDISABLE && characters.contains(b))
+    }
+
+    #[cfg(not(unix))]
+    fn last_interrupt(&self, _: &[u8]) -> Option<usize> {
+        None
+    }
+
+    /// Empty the terminal of what its program has not read. A write that waits for room goes on.
+    fn drop_unread_input(&self) {
+        // SAFETY: `fd` is open for the call.
+        #[cfg(all(unix, not(target_os = "linux")))]
+        self.with_master_fd(|fd| unsafe { libc::tcflush(fd, libc::TCIFLUSH) });
+        // On Linux a flush from this side leaves what the program's side holds already, so that a `^C` still waits behind it, and wakes
+        // no write. From the program's side it does both. (TIOCGPTPEER is in Linux 4.13 and later. Without it nothing is dropped here:
+        // the `^C` waits until the program reads, and the thread that writes stays until then or until the terminal is closed. Nobody else
+        // waits for either.)
+        #[cfg(target_os = "linux")]
+        self.with_master_fd(|fd| {
+            let flags = libc::O_RDWR | libc::O_NOCTTY | libc::O_NONBLOCK | libc::O_CLOEXEC;
+            // SAFETY: `fd` is open for the call; what the first call opens is closed here and used nowhere else.
+            unsafe {
+                let program_side = libc::ioctl(fd, libc::TIOCGPTPEER, flags);
+                if program_side >= 0 {
+                    libc::tcflush(program_side, libc::TCIFLUSH);
+                    libc::close(program_side);
+                }
+            }
+        });
+    }
+
+    #[cfg(unix)]
+    fn with_master_fd<T>(&self, f: impl FnOnce(libc::c_int) -> T) -> Option<T> {
+        let master = self.master.lock().ok()?;
+        master.as_raw_fd().map(f)
     }
 
     /// Resize the PTY.
@@ -183,11 +272,6 @@ impl PtyHandle {
         self.master_reader.clone()
     }
 
-    /// Get a clone of the writer Arc for use in spawned tasks.
-    pub fn writer(&self) -> Arc<Mutex<Box<dyn Write + Send>>> {
-        self.master_writer.clone()
-    }
-
     /// Get a clone of the child process handle Arc, for waiting on exit from
     /// a spawned task without holding a borrow of the owning `Session`/`PtyHandle`.
     pub fn child_handle(&self) -> Arc<Mutex<Box<dyn portable_pty::Child + Send>>> {
@@ -197,6 +281,14 @@ impl PtyHandle {
     /// Current terminal size.
     pub fn size(&self) -> (u16, u16) {
         (self.cols, self.rows)
+    }
+}
+
+impl Drop for PtyHandle {
+    fn drop(&mut self) {
+        // The thread ends, and with it goes its hold on the terminal.
+        self.input.abandon();
+        self.drop_unread_input();
     }
 }
 
@@ -278,5 +370,75 @@ mod tests {
         let (program, args) = command_spec(None, &shell).unwrap();
         assert_eq!(program, shell);
         assert!(args.is_empty());
+    }
+
+    /// A terminal that is full of input nobody reads: `^C` gets through to the program, whatever waits before it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_interrupt_gets_past_input_that_nobody_reads() {
+        for setup in ["", "stty -icanon -echo;"] {
+            let pty =
+                super::PtyHandle::spawn(Some(&format!("{setup} exec sleep 60")), 80, 24, None)
+                    .unwrap();
+            let reader = pty.reader();
+            std::thread::spawn(move || {
+                let mut buf = [0; 8192];
+                while matches!(
+                    std::io::Read::read(&mut *reader.blocking_lock(), &mut buf),
+                    Ok(1..)
+                ) {}
+            });
+            let input = |data: Vec<u8>| super::Input { data, held: None };
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            pty.write(input(b"0123456789\n".repeat(20_000))).unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            assert!(!pty.input.is_empty(), "it waits");
+            pty.write(input(vec![3])).unwrap();
+            let wait = tokio::time::timeout(std::time::Duration::from_secs(5), pty.wait());
+            assert!(wait.await.is_ok(), "{setup} the program is not interrupted");
+        }
+    }
+
+    /// What follows the `^C` in the same message is for whoever reads next.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn text_after_an_interrupt_is_kept() {
+        for _ in 0..5 {
+            let command = "trap : INT; sleep 60; read x; exit $x";
+            let pty = super::PtyHandle::spawn(Some(command), 80, 24, None).unwrap();
+            let reader = pty.reader();
+            std::thread::spawn(move || {
+                let mut buf = [0; 8192];
+                while matches!(
+                    std::io::Read::read(&mut *reader.blocking_lock(), &mut buf),
+                    Ok(1..)
+                ) {}
+            });
+            let input = |data: Vec<u8>| super::Input { data, held: None };
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            pty.write(input(b"0123456789\n".repeat(20_000))).unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            pty.write(input(b"lost\n\x037\n".to_vec())).unwrap();
+            let wait = tokio::time::timeout(std::time::Duration::from_secs(5), pty.wait());
+            assert_eq!(wait.await.expect("the program is interrupted").unwrap(), 7);
+        }
+    }
+
+    /// A program that goes on in the background keeps the terminal; the thread that writes the input must not stay for it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_input_thread_ends_with_the_handle() {
+        let pty = super::PtyHandle::spawn(Some("trap '' HUP; sleep 20"), 80, 24, None).unwrap();
+        let queue = std::sync::Arc::downgrade(&pty.input);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        pty.write(super::Input {
+            data: b"0123456789\n".repeat(20_000),
+            held: None,
+        })
+        .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        drop(pty);
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        assert_eq!(queue.strong_count(), 0);
     }
 }

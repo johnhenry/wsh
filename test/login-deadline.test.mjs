@@ -30,13 +30,14 @@ async function silentSocket(host) {
 /** Let queued promise work (the login, the close) run; mock timers do not drive microtasks. */
 const settle = async () => { for (let i = 0; i < 50; i++) await new Promise((r) => setImmediate(r)); };
 
+const realSetTimeout = setTimeout;
 /**
  * Parts of a login yield to the event loop with `setTimeout(..., 0)`, which a mocked clock does not run: advance it 1 ms at a time (far inside
- * any deadline here) until `pred()` holds. Bounded, so a login that never gets there fails the assertion instead of hanging.
+ * any deadline here) until `pred()` holds. The cryptography takes real time, much of it on a busy machine: up to 9 s are given to it.
  */
 async function until(pred, what) {
-  for (let i = 0; i < 2_000 && !pred(); i++) { mock.timers.tick(1); await new Promise((r) => setImmediate(r)); }
-  assert.ok(pred(), `${what} (within 2 s of mock time)`);
+  for (let i = 0; i < 900 && !pred(); i++) { mock.timers.tick(1); await new Promise((r) => { if (i < 50) setImmediate(r); else realSetTimeout(r, 10); }); }
+  assert.ok(pred(), `${what} (within 0.9 s of mock time)`);
 }
 
 describe('login deadline (#248)', { timeout: 30_000 }, () => {

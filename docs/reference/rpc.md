@@ -218,10 +218,13 @@ const channel = await operator.serve(client);   // a connected WshClient; channe
   such requests there are, and every `onEvent` record has the figure. **If it stays at `maxConcurrent`, a resolver or `dial` never answers and every request is refused** with `budget-exceeded`
   (`fetch-concurrent`): fix that, or make a new operator.
 - **Slow name lookups.** The system resolver runs on Node's small thread pool, and at most half of it (2 of 4 threads, unless `UV_THREADPOOL_SIZE` says more) looks up names at once, for the whole process.
-  An operator therefore asks it for one name at a time for each channel; the next request of that host waits until the lookup before it has settled, and so one name that never answers can cost the host its
-  other requests by name. **When the lookups of two or more channels are slow, requests of other hosts can still time out** (`connect-failed`, `timeout`), and so can other lookups of the process. A `lookup` of your own that does not use the pool
-  (`dns.resolve4`) avoids all of this: it is asked at once. A larger `UV_THREADPOOL_SIZE` helps. Requests to an address need no lookup.
-- **One channel cannot take every place.** `maxConcurrentPerChannel` (half of `maxConcurrent`, rounded up) is the most one channel may have; a number above `maxConcurrent` means no share limit. There, a request that is over also counts while the host has not
+  An operator therefore asks it for one name at a time for each host; the next request of that host waits until the lookup before it has settled, and so one name that never answers can cost the host its
+  other requests by name. Hosts are told apart as for their share, see below; one that is not known has a turn for each channel. **When the lookups of two or more hosts are slow, requests of others can still
+  time out** (`connect-failed`, `timeout`), and so can other lookups of the process. A `lookup` of your own that does not use the pool (`dns.resolve4`) avoids all of this: it is asked at once. A larger
+  `UV_THREADPOOL_SIZE` helps. Requests to an address need no lookup.
+- **One host cannot take every place.** `maxConcurrentPerChannel` (half of `maxConcurrent`, rounded up) is the most one host may have, however often it is connected to; a number above `maxConcurrent` means no share limit. It is told by its key, when that
+  was `pinned` or `known` (`client.hostKey.status`), or by a name you give it: `operator.serve(client, { host: 'build' })`. Any other host has a share for each channel, and the lookups that all of these left
+  unsettled count in it: such a host could show another key each time. On each channel, a request that is over also counts while the host has not
   taken what was written to it: a host that stops reading uses up its own share, and nobody else's.
 - **What you can log.** `onEvent` gets one record for each request: method, host, port, status, bytes, redirects, `unsettled`, and why it was refused or ended. Never a path, a query, a header or a body.
 - **Not there**: a command (`bin`), an operator in the Rust `wsh`, HTTP/2, a proxy, a switch for private addresses.

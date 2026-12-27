@@ -379,6 +379,41 @@ describe('budgets', () => {
     for (const r of stuck) r([]);
   });
 
+  it('a host has one share however often it connects; what hosts without a known key leave behind counts for all of them', async () => {
+    const open = [];
+    const operator = createHttpFetchOperator({ allow: ['*.example'], maxConcurrent: 6, timeoutMs: 10, headTimeoutMs: 10, lookup: () => new Promise((_r, no) => open.push(no)) });
+    /** One connection, one request whose lookup never settles, and it is closed again. */
+    const once = async (hostKey, options) => {
+      let fn; const channel = { closed: false, onRequest: (_n, f) => { fn = f; }, release() {} };
+      await operator.serve({ hostKey, openRpc: async () => channel }, options);
+      const got = await fn({ url: 'http://a.example/', method: 'GET', headers: [], redirect: 'follow' }, { signal: new AbortController().signal, channel, progress: async () => {} }).catch((e) => e.data?.reason);
+      channel.closed = true;
+      return got;
+    };
+    const times = async (n, ...a) => { const all = []; for (let i = 0; i < n; i++) all.push(await once(...a)); return all.filter((r) => r !== 'budget-exceeded').length; };
+    const free = async () => { for (const no of open.splice(0)) no(new Error('x')); await new Promise((r) => setImmediate(r)); assert.equal(operator.unsettled, 0); };
+    const known = (n) => ({ fingerprint: `SHA256:${n}`, status: 'known' });
+    assert.deepEqual([await times(20, known(1)), await times(20, known(2))], [3, 3]);
+    await free();
+    let served = 0;
+    for (const key of [null, { fingerprint: 'SHA256:3', status: 'unpinned' }, { fingerprint: 'SHA256:4', status: 'unknown' }, { fingerprint: 'SHA256:5', status: 'unpinned' }]) served += await times(3, key);
+    assert.deepEqual([served, await times(3, { ...known(6), status: 'pinned' })], [3, 3]);
+    await free();
+    assert.deepEqual([await times(4, null, { host: 'a' }), await times(4, null, { host: 'b' })], [3, 3]);
+    await free();
+    for (const host of ['', 5]) await assert.rejects(once(null, { host }), TypeError);
+  });
+
+  it('of a name with very many addresses all are checked and the first 16 are dialled', async () => {
+    const many = Array.from({ length: 300 }, (_, i) => `93.184.${i >> 8}.${i & 255}`);
+    const all = await setup({ lookup: async () => many });
+    await assert.rejects(all.web.fetch('http://a.example/'), code('connect-failed', { detail: 'refused' }));
+    assert.deepEqual(all.dialled, many.slice(0, 16).map((a) => `${a}:80`));
+    const mixed = await setup({ lookup: async () => [...many, '127.0.0.1'] });
+    await assert.rejects(mixed.web.fetch('http://a.example/'), code('destination-refused', { addressClass: 'loopback' }));
+    assert.deepEqual(mixed.dialled, []);
+  });
+
   it('a real host that stops reading does not lock out another one', async () => {
     const big = await server((_q, r) => { r.writeHead(200); const more = () => { while (!r.destroyed && r.write(Buffer.alloc(65536))); }; r.on('drain', more); more(); });
     const s = await server(text('ok'));
@@ -537,12 +572,37 @@ describe('lookups of the system resolver', () => { // Node runs at most two at a
 
   it('of many addresses each that is dialled was checked, and one that is not public refuses them all', async (t) => {
     const many = Array.from({ length: 300 }, (_, i) => ({ address: `93.184.${i >> 8}.${i & 255}`, family: 4 }));
-    systemResolver(t, (name) => (name === 'a.example' ? [...many, { address: A, family: 4 }] : [...many, { address: '10.0.0.5', family: 4 }]));
+    many[15] = { address: A, family: 4 }; // the last that is dialled
+    systemResolver(t, (name) => (name === 'a.example' ? many : [...many, { address: '10.0.0.5', family: 4 }]));
     const { web, dialled } = await setup({ lookup: undefined }, await ok());
     assert.equal(await (await web.fetch('http://a.example/')).text(), 'ok');
-    assert.deepEqual([dialled.length, dialled.at(-1)], [301, `${A}:80`]);
+    assert.deepEqual([dialled.length, dialled.at(-1)], [16, `${A}:80`]);
     await assert.rejects(web.fetch('http://b.example/'), code('destination-refused', { addressClass: 'private' }));
-    assert.equal(dialled.length, 301, 'none of the others was dialled');
+    assert.equal(dialled.length, 16, 'none of the others was dialled');
+  });
+
+  it('a host has one turn over all its connections, and hosts that are not known one for each channel', async (t) => {
+    const s = await server(text('ok'));
+    const operator = createHttpFetchOperator({ allow: ['*.example'], dial: async () => net.connect(s.port, '127.0.0.1'), headTimeoutMs: 1000 });
+    const connection = async (hostKey, options) => {
+      let fetch;
+      const channel = { closed: false, onRequest: (_n, f) => { fetch = f; }, release() {} };
+      await operator.serve({ hostKey, openRpc: async () => channel }, options);
+      return (name) => fetch({ url: `http://${name}.example/`, method: 'GET', headers: [], redirect: 'follow' }, { signal: new AbortController().signal, channel, progress: async () => {} }).then(() => 'ok', (e) => e.data?.detail ?? String(e));
+    };
+    const { started, stuck } = systemResolver(t);
+    const known = { status: 'known', fingerprint: 'k1' };
+    for (const [key, options, expected] of [[known, undefined, 1], [null, { host: 'build' }, 1], [null, undefined, 2]]) {
+      const [one, two] = [await connection(key, options), await connection(key, options)];
+      const other = await connection({ status: 'known', fingerprint: 'k2' });
+      const before = started.length;
+      const mine = [one('slow1'), two('slow2')];
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(started.length - before, expected);
+      if (expected === 1) assert.equal(await other('a'), 'ok');
+      while (stuck.length) { stuck.shift().resolve([{ address: A, family: 4 }]); await new Promise((r) => setTimeout(r, 20)); }
+      assert.deepEqual(await Promise.all(mine), ['ok', 'ok']);
+    }
   });
 });
 

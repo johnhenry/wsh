@@ -30,13 +30,17 @@ afterEach(async () => {
 
 /** Let queued promise work run; mock timers do not drive microtasks. */
 const settle = async () => { for (let i = 0; i < 50; i++) await new Promise((r) => setImmediate(r)); };
-/** Parts of a login yield with `setTimeout(..., 0)`, which a mocked clock does not run: advance 1 ms at a time until `promise` settles. */
+const realSetTimeout = setTimeout;
+/**
+ * Parts of a login yield with `setTimeout(..., 0)`, which a mocked clock does not run: advance 1 ms at a time until `promise` settles. The
+ * cryptography takes real time, much of it on a busy machine: up to 20 s are given to it.
+ */
 async function drive(promise) {
   let done = false;
   const watched = promise.finally(() => { done = true; });
   watched.catch(() => {});
-  for (let i = 0; i < 5_000 && !done; i++) { mock.timers.tick(1); await new Promise((r) => setImmediate(r)); }
-  assert.ok(done, 'settled within 5 s of mock time');
+  for (let i = 0; i < 2_000 && !done; i++) { mock.timers.tick(1); await new Promise((r) => { if (i < 50) setImmediate(r); else realSetTimeout(r, 10); }); }
+  assert.ok(done, 'settled within 2 s of mock time');
   return watched;
 }
 /** Advance the mocked clock `ms` and let what it started finish (the host lets its last message drain 50 ms before it closes). */

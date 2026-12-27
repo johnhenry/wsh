@@ -10,13 +10,13 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, watch, Mutex};
 use wsh_core::error::{WshError, WshResult};
 use wsh_core::messages::{
     ChannelKind, EchoAckPayload, EchoStatePayload, Envelope, FileChunkPayload, Payload,
     SessionDataMode, TermDiffPayload, TermSyncPayload,
 };
-use wsh_core::transport::ByteStream;
+use wsh_core::transport::{ByteReader, ByteStream, ByteWriter};
 
 use crate::e2e_frame::{self, RoleTag};
 use crate::stream_frame::{self, ChunkAccumulator, CoalesceOverride, WriteCoalescer};
@@ -207,8 +207,62 @@ struct E2eState {
 }
 
 enum SessionBackend {
-    Stream(Arc<Mutex<Box<dyn ByteStream>>>),
+    Stream(Arc<StreamBackend>),
     Virtual(Arc<VirtualSessionBackend>),
+}
+
+/// How long the end of a session waits for the peer to take the end of its stream.
+const STREAM_CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The data stream of a stream-mode session, its two directions apart: a read that waits for output does not hold up
+/// input, and a write that waits for the peer does not hold up output.
+struct StreamBackend {
+    reader: Mutex<Box<dyn ByteReader>>,
+    /// `None` once the end of the input has been sent.
+    writer: Mutex<Option<Box<dyn ByteWriter>>>,
+    /// Set when the session is over, so that a write the peer no longer takes ends.
+    over: watch::Sender<bool>,
+}
+
+impl StreamBackend {
+    fn new(stream: Box<dyn ByteStream>) -> Self {
+        let (reader, writer) = stream.split();
+        Self {
+            reader: Mutex::new(reader),
+            writer: Mutex::new(Some(writer)),
+            over: watch::channel(false).0,
+        }
+    }
+
+    async fn read(&self, buf: &mut [u8]) -> WshResult<usize> {
+        self.reader.lock().await.read(buf).await
+    }
+
+    async fn write_all(&self, data: &[u8]) -> WshResult<()> {
+        let mut over = self.over.subscribe();
+        tokio::select! {
+            biased;
+            _ = over.wait_for(|over| *over) => Err(WshError::Channel("the session is over".into())),
+            result = async {
+                match self.writer.lock().await.as_mut() {
+                    Some(writer) => writer.write_all(data).await,
+                    None => Err(WshError::Channel("the input of the session has been closed".into())),
+                }
+            } => result,
+        }
+    }
+
+    /// Send the end of the input; once.
+    async fn close_write(&self) -> WshResult<()> {
+        match self.writer.lock().await.take() {
+            Some(mut writer) => writer.close().await,
+            None => Ok(()),
+        }
+    }
+
+    fn end_writes(&self) {
+        self.over.send_replace(true);
+    }
 }
 
 /// Internal control actions that the session sends to the client dispatch loop.
@@ -258,7 +312,7 @@ pub enum ControlAction {
 /// whole `Arc<WshSession>` -- avoids a reference cycle between the session
 /// (which owns the coalescer) and the coalescer's flush closure.
 async fn seal_and_write_stream_chunk(
-    stream: &Arc<Mutex<Box<dyn ByteStream>>>,
+    stream: &StreamBackend,
     key: &[u8; 32],
     session_id: &str,
     role: RoleTag,
@@ -268,7 +322,6 @@ async fn seal_and_write_stream_chunk(
     let counter_value = counter.fetch_add(1, Ordering::SeqCst);
     let (nonce, ciphertext) = e2e_frame::seal_frame(key, session_id, role, counter_value, bytes)?;
     let wire = stream_frame::encode_chunk(&nonce, &ciphertext)?;
-    let mut stream = stream.lock().await;
     stream.write_all(&wire).await
 }
 
@@ -290,7 +343,7 @@ impl WshSession {
             resume_token: None,
             state: Arc::new(Mutex::new(SessionState::Open)),
             exit_code: Arc::new(Mutex::new(None)),
-            backend: SessionBackend::Stream(Arc::new(Mutex::new(stream))),
+            backend: SessionBackend::Stream(Arc::new(StreamBackend::new(stream))),
             control_tx,
             e2e: Mutex::new(None),
             stream_accumulator: Mutex::new(None),
@@ -377,15 +430,25 @@ impl WshSession {
     }
 
     /// Whether the host will treat an empty write as end-of-input (`stdin-eof`,
-    /// granted with `stdio: "pipes"`).
+    /// granted with `stdio: "pipes"`). A stream-mode session needs none of it: see [`close_stdin`](Self::close_stdin).
     pub fn supports_stdin_eof(&self) -> bool {
         self.capabilities.iter().any(|c| c == "stdin-eof")
     }
 
-    /// Tell the command its stdin has ended, when the host supports it
-    /// ([`supports_stdin_eof`](Self::supports_stdin_eof)): a zero-length `SessionData`.
-    /// Returns `false` (and sends nothing) on a host that cannot take it.
+    /// Tell the command its stdin has ended: in stream mode the end of this side of the data stream, else, when the
+    /// host supports it ([`supports_stdin_eof`](Self::supports_stdin_eof)), a zero-length `SessionData`.
+    /// Returns `false` (and sends nothing) on a host that cannot take it. Output can still be read; a later
+    /// [`write`](Self::write) in stream mode is an error.
     pub async fn close_stdin(&self) -> WshResult<bool> {
+        if let SessionBackend::Stream(stream) = &self.backend {
+            // Sealed input that is still being gathered goes first.
+            let coalescer = self.stream_coalescer.lock().await.clone();
+            if let Some(coalescer) = coalescer {
+                coalescer.flush().await?;
+            }
+            stream.close_write().await?;
+            return Ok(true);
+        }
         if !self.supports_stdin_eof() {
             return Ok(false);
         }
@@ -607,8 +670,7 @@ impl WshSession {
                 let e2e_guard = self.e2e.lock().await;
                 let Some(e2e) = e2e_guard.as_ref() else {
                     drop(e2e_guard);
-                    let mut s = stream.lock().await;
-                    return s.write_all(data).await;
+                    return stream.write_all(data).await;
                 };
                 let key = e2e.key;
                 let session_id = e2e.session_id.clone();
@@ -673,7 +735,6 @@ impl WshSession {
                 if e2e_enabled {
                     self.read_stream_e2e(stream, buf).await
                 } else {
-                    let mut stream = stream.lock().await;
                     stream.read(buf).await
                 }
             }
@@ -689,11 +750,7 @@ impl WshSession {
     /// `_pumpDataStream`/`#openStreamChunks`, adapted from a push-driven
     /// background pump to a pull-driven `read()` (this crate has no
     /// standing read-loop task per session).
-    async fn read_stream_e2e(
-        &self,
-        stream: &Arc<Mutex<Box<dyn ByteStream>>>,
-        buf: &mut [u8],
-    ) -> WshResult<usize> {
+    async fn read_stream_e2e(&self, stream: &StreamBackend, buf: &mut [u8]) -> WshResult<usize> {
         if buf.is_empty() {
             return Ok(0);
         }
@@ -711,10 +768,7 @@ impl WshSession {
             }
 
             let mut raw = vec![0_u8; stream_frame::CHUNK_HARD_CAP_BYTES];
-            let n = {
-                let mut s = stream.lock().await;
-                s.read(&mut raw).await?
-            };
+            let n = stream.read(&mut raw).await?;
 
             if n == 0 {
                 // Clean EOF: catch a torn (truncated) chunk left in the E2E
@@ -872,8 +926,15 @@ impl WshSession {
                         );
                     }
                 }
-                let mut stream = stream.lock().await;
-                stream.close().await?;
+                stream.end_writes();
+                // The peer may have gone, or may no longer read: the session ends all the same.
+                match tokio::time::timeout(STREAM_CLOSE_WAIT, stream.close_write()).await {
+                    Ok(Err(err)) => {
+                        tracing::debug!("the end of the data stream was not sent: {err}")
+                    }
+                    Ok(Ok(())) => {}
+                    Err(_) => tracing::debug!("the peer did not take the end of the data stream"),
+                }
             }
             SessionBackend::Virtual(backend) => {
                 backend.close().await;
@@ -897,8 +958,9 @@ impl WshSession {
         if let Some(inbound) = self.rpc_inbound.get() {
             inbound.on_close();
         }
-        if let SessionBackend::Virtual(backend) = &self.backend {
-            backend.close().await;
+        match &self.backend {
+            SessionBackend::Virtual(backend) => backend.close().await,
+            SessionBackend::Stream(stream) => stream.end_writes(),
         }
         if let Some(stderr) = &self.stderr {
             // stderr always arrives before the channel's Exit, so everything of it

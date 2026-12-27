@@ -10,8 +10,10 @@
 //! - stdin that is a pipe or a file (not a terminal) on a host advertising
 //!   `exec-pipes`: the command runs on plain pipes, so its stdout and stderr stay apart
 //!   and the end of stdin reaches it as EOF.
-//! - stdin that is a pipe or a file on a host without `exec-pipes`: the bytes are
-//!   forwarded, but such a host has no way to be told that stdin ended.
+//! - stdin that is a pipe or a file on a host that opens a data stream for the command (a
+//!   listening npm host): the end of stdin is the end of our side of that stream.
+//! - stdin that is a pipe or a file on a host with neither: the bytes are forwarded, but
+//!   such a host has no way to be told that stdin ended.
 //! - stdin that is a terminal and no `--tty`: nothing is forwarded (the command runs as
 //!   it always did, on the host's terminal); use `--tty` or `wsh connect` to type to it.
 
@@ -33,14 +35,18 @@ use crate::terminal as term;
 /// Size of the read buffers for output and stdin.
 const OUTPUT_BUFFER: usize = 64 * 1024;
 
+/// How long the exit status may come after the end of the output.
+const EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// How long a command whose output nobody takes has to end.
 const HANG_UP_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// How the output ended, when all of it that can be written is.
-enum Copied {
-    All,
-    /// stderr could not be written; stdout is complete.
-    StderrLost(std::io::Error),
+struct Copied {
+    /// Why the connection cut the output short, if it did.
+    cut_short: Option<String>,
+    /// stderr could not be written; stdout is not affected.
+    stderr_lost: Option<std::io::Error>,
 }
 
 /// Somebody wanted this output and could not have it, as with a full disk. A reader that has gone (`| head`; a reset, if it is a socket)
@@ -103,7 +109,8 @@ pub async fn run(
 
     forward_signals(session.clone());
 
-    let mut stderr_lost = false;
+    // Not all of the output is where it should be.
+    let mut incomplete = false;
     if want_tty {
         // A terminal for the command: raw keys out, output and resizes handled by the
         // same loop `wsh connect` runs, without its banners.
@@ -113,14 +120,19 @@ pub async fn run(
             forward_stdin(session.clone());
         }
         match copy_output(&session).await {
-            Ok(Copied::All) => {}
-            Ok(Copied::StderrLost(e)) => stderr_lost = is_loss(&e),
+            Ok(copied) => {
+                if let Some(reason) = &copied.cut_short {
+                    say!("wsh: the output ended early: {reason}");
+                }
+                incomplete =
+                    copied.cut_short.is_some() || copied.stderr_lost.as_ref().is_some_and(is_loss);
+            }
             Err(e) => {
-                // Only writing our own stdout fails with an `io::Error`; the rest is the connection's.
-                let Some(io) = e.chain().find_map(|c| c.downcast_ref::<std::io::Error>()) else {
-                    return Err(e);
-                };
-                let loss = is_loss(io);
+                // Only our own stdout fails here, with an `io::Error`.
+                let loss = e
+                    .chain()
+                    .find_map(|c| c.downcast_ref::<std::io::Error>())
+                    .is_none_or(is_loss);
                 if loss {
                     say!("wsh: {e:#}");
                 }
@@ -130,6 +142,10 @@ pub async fn run(
         }
     }
 
+    // On a data stream the output ends before the host's `Exit` arrives on the control stream (#405).
+    if session.exit_code().await.is_none() {
+        session.wait_closed(EXIT_WAIT).await;
+    }
     let exit_code = session.exit_code().await;
     let _ = session.close().await;
     let _ = client.disconnect().await;
@@ -152,7 +168,7 @@ pub async fn run(
             }
         },
     };
-    let code = if stderr_lost {
+    let code = if incomplete {
         status_after_loss(code)
     } else {
         code
@@ -194,6 +210,7 @@ async fn end_unread(session: &WshSession, client: &wsh_client::WshClient) -> i32
 /// Copy the command's stdout and stderr to ours until both end, or until stdout cannot be written.
 ///
 /// stderr that cannot be written is read and dropped, so that `2>&1 >file | head` gets the whole file.
+/// A connection that fails meanwhile is part of the answer; an error is one of ours, writing stdout.
 ///
 /// The handles are not `.lock()`ed: a lock held across an `await` blocks every other
 /// thread that prints (the client's own `eprintln!` for an exit, the tracing output),
@@ -204,14 +221,11 @@ async fn copy_output(session: &Arc<WshSession>) -> Result<Copied> {
         let mut stdout = std::io::stdout();
         let mut buf = vec![0u8; OUTPUT_BUFFER];
         loop {
-            let n = session
-                .read(&mut buf)
-                .await
-                .map_err(|e| anyhow::anyhow!("{e}"))
-                .context("failed reading exec output")?;
-            if n == 0 {
-                return Ok::<(), anyhow::Error>(());
-            }
+            let n = match session.read(&mut buf).await {
+                Ok(0) => return Ok::<_, anyhow::Error>(None),
+                Ok(n) => n,
+                Err(e) => return Ok(Some(e.to_string())),
+            };
             stdout
                 .write_all(&buf[..n])
                 .context("failed writing exec output")?;
@@ -225,14 +239,11 @@ async fn copy_output(session: &Arc<WshSession>) -> Result<Copied> {
         let mut buf = vec![0u8; OUTPUT_BUFFER];
         let mut lost = None;
         loop {
-            let n = session
-                .read_stderr(&mut buf)
-                .await
-                .map_err(|e| anyhow::anyhow!("{e}"))
-                .context("failed reading exec stderr")?;
-            if n == 0 {
-                return Ok::<_, anyhow::Error>(lost.map_or(Copied::All, Copied::StderrLost));
-            }
+            let n = match session.read_stderr(&mut buf).await {
+                Ok(0) => return Ok((None, lost)),
+                Ok(n) => n,
+                Err(e) => return Ok::<_, anyhow::Error>((Some(e.to_string()), lost)),
+            };
             if lost.is_none() {
                 lost = stderr
                     .write_all(&buf[..n])
@@ -241,7 +252,11 @@ async fn copy_output(session: &Arc<WshSession>) -> Result<Copied> {
             }
         }
     };
-    tokio::try_join!(stdout_side, stderr_side).map(|((), copied)| copied)
+    let (out, (err, stderr_lost)) = tokio::try_join!(stdout_side, stderr_side)?;
+    Ok(Copied {
+        cut_short: out.or(err),
+        stderr_lost,
+    })
 }
 
 /// Send local stdin to the command, and its end as EOF where the host can take it.

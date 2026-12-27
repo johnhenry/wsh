@@ -49,8 +49,8 @@ export interface HttpFetchOperatorOptions {
    */
   maxConcurrent?: number;
   /**
-   * The share of `maxConcurrent` one channel, so one host, may take. Default: half, rounded up. Here a request that is over also counts while the host has not taken what was
-   * written to it. A number above `maxConcurrent` means no share limit.
+   * The share of `maxConcurrent` one host may take, over all its channels (see `serve`). Default: half, rounded up. On each channel a request that is over also counts while
+   * the host has not taken what was written to it. A number above `maxConcurrent` means no share limit.
    */
   maxConcurrentPerChannel?: number;
   /** To the final response head, every hop together. Default 30000. */
@@ -59,7 +59,7 @@ export interface HttpFetchOperatorOptions {
   timeoutMs?: number;
   /** Default `wsh-http-fetch`. */
   userAgent?: string;
-  /** Every answer for a name, asked once for each hop. Default: the system resolver, asked for one name at a time for each channel. One that never settles holds its request's place in `maxConcurrent`. */
+  /** Every answer for a name, asked once for each hop. Default: the system resolver, asked for one name at a time for each host. One that never settles holds its request's place in `maxConcurrent`. */
   lookup?: (name: string, options: { family: 0 | 4 | 6 }) => Promise<ReadonlyArray<string | { address: string }>>;
   /** Connect a TCP socket to this address, which has been checked. Default: Node's own. One that never settles holds its request's place: heed `signal`. */
   dial?: (target: { address: string; port: number; family: 4 | 6; signal: AbortSignal }) => Promise<Socket>;
@@ -70,10 +70,13 @@ export interface HttpFetchOperator {
   /**
    * Open the `http-fetch` channel to the host `client` is logged in to, and answer on it. Rejects as `client.openRpc` does when the host does not offer the protocol or this key
    * may not open it. Closing the channel stops it, with every request on it.
+   *
+   * A host has one share of `maxConcurrent`, however often it is connected to: it is told by its key, when that was `pinned` or `known` (`client.hostKey.status`), or by
+   * `host`, a name you give it. Any other one has a share for each channel, and what all of these left unsettled counts in it: such a host could show another key each time.
    */
-  serve(client: WshClient): Promise<RpcChannel>;
-  /** Answer on an rpc channel opened another way. */
-  answer(channel: RpcChannel): void;
+  serve(client: WshClient, options?: { host?: string }): Promise<RpcChannel>;
+  /** Answer on an rpc channel opened another way. Without `host` (see `serve`) the channel has a share of its own. */
+  answer(channel: RpcChannel, options?: { host?: string }): void;
   /** Requests being answered now. */
   readonly running: number;
   /** Requests that are over and still hold a place in `maxConcurrent`, because a lookup or a `dial` they started has not settled. At `maxConcurrent` every request is refused. */

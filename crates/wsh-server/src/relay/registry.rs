@@ -78,8 +78,6 @@ pub struct PeerEntry {
     pub record_signature: Vec<u8>,
     /// When the peer registered.
     pub registered_at: Instant,
-    /// Last heartbeat / activity.
-    pub last_seen: Instant,
     /// Opaque connection handle (index into an internal connection table).
     pub connection_id: u64,
 }
@@ -142,7 +140,6 @@ impl PeerRegistry {
             }
         };
 
-        let now = Instant::now();
         let entry = PeerEntry {
             fingerprint: fingerprint.clone(),
             username: username.clone(),
@@ -156,8 +153,7 @@ impl PeerRegistry {
             public_key: metadata.public_key,
             seq: metadata.seq,
             record_signature: metadata.record_signature,
-            registered_at: now,
-            last_seen: now,
+            registered_at: Instant::now(),
             connection_id: conn_id,
         };
 
@@ -165,6 +161,7 @@ impl PeerRegistry {
         peers.insert(fingerprint.clone(), entry);
 
         let mut index = self.index.write().await;
+        index.remove(&fingerprint); // twice, it would be ambiguous
         index.insert(fingerprint.clone(), username.clone());
 
         info!(fingerprint = %&fingerprint[..8.min(fingerprint.len())], username = %username, "peer registered");
@@ -172,10 +169,14 @@ impl PeerRegistry {
         conn_id
     }
 
-    /// Unregister a peer by fingerprint.
-    pub async fn unregister(&self, fingerprint: &str) {
+    /// The connection `conn_id` has ended: its registration goes, but not one that the same peer has made on another connection since.
+    pub async fn unregister(&self, fingerprint: &str, conn_id: u64) {
         let mut peers = self.peers.write().await;
-        if peers.remove(fingerprint).is_some() {
+        if peers
+            .get(fingerprint)
+            .is_some_and(|p| p.connection_id == conn_id)
+        {
+            peers.remove(fingerprint);
             let mut index = self.index.write().await;
             index.remove(fingerprint);
             debug!(fingerprint = %&fingerprint[..8.min(fingerprint.len())], "peer unregistered");
@@ -188,14 +189,6 @@ impl PeerRegistry {
         self.peers.read().await.get(fingerprint).cloned()
     }
 
-    /// Touch a peer's last_seen timestamp.
-    pub async fn touch(&self, fingerprint: &str) {
-        let mut peers = self.peers.write().await;
-        if let Some(entry) = peers.get_mut(fingerprint) {
-            entry.last_seen = Instant::now();
-        }
-    }
-
     /// List all registered peers.
     pub async fn list(&self) -> Vec<PeerEntry> {
         let peers = self.peers.read().await;
@@ -204,43 +197,92 @@ impl PeerRegistry {
 
     /// Look up a peer by fingerprint prefix.
     pub async fn resolve(&self, prefix: &str) -> Option<PeerEntry> {
+        let peers = self.peers.read().await; // first, as everywhere else: in the other order they wait for each other
         let index = self.index.read().await;
         match index.resolve(prefix) {
-            Ok(Some((fp, _))) => {
-                let peers = self.peers.read().await;
-                peers.get(fp).cloned()
-            }
+            Ok(Some((fp, _))) => peers.get(fp).cloned(),
             _ => None,
         }
     }
 
-    /// Remove peers that have been idle for more than `max_idle_secs`.
-    pub async fn gc(&self, max_idle_secs: u64) -> Vec<String> {
+    /// Remove the registrations whose connection is not there any more, should its end not have removed them. However old
+    /// one is, it stays while the host is connected: a host registers once.
+    pub async fn retain(&self, is_connected: impl Fn(u64) -> bool) {
         let mut peers = self.peers.write().await;
-        let mut removed = Vec::new();
-
+        let mut index = self.index.write().await;
         peers.retain(|fp, entry| {
-            if entry.last_seen.elapsed().as_secs() > max_idle_secs {
-                removed.push(fp.clone());
-                false
-            } else {
-                true
-            }
-        });
-
-        if !removed.is_empty() {
-            let mut index = self.index.write().await;
-            for fp in &removed {
+            let stays = is_connected(entry.connection_id);
+            if !stays {
                 index.remove(fp);
             }
-            debug!(count = removed.len(), "GC removed idle peers");
-        }
-
-        removed
+            stays
+        });
     }
 
     /// Number of registered peers.
     pub async fn count(&self) -> usize {
         self.peers.read().await.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_registration_stays_as_long_as_its_connection() {
+        let registry = PeerRegistry::new();
+        let here = registry.register("fp1".into(), "a".into(), vec![]).await;
+        registry.register("fp2".into(), "b".into(), vec![]).await;
+        for _ in 0..2 {
+            registry.retain(|id| id == here).await;
+            assert_eq!(registry.count().await, 1);
+            assert!(registry.resolve("fp1").await.is_some());
+            assert!(registry.resolve("fp2").await.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_registers_again_is_listed_and_found_whenever_its_old_connection_ends() {
+        for old_ends in ["before", "after", "never"] {
+            let registry = PeerRegistry::new();
+            let register = || registry.register("fp1".into(), "host".into(), vec![]);
+            let old = register().await;
+            if old_ends == "before" {
+                registry.unregister("fp1", old).await;
+                assert!(registry.resolve("fp").await.is_none());
+            }
+            let new = register().await;
+            if old_ends == "after" {
+                registry.unregister("fp1", old).await;
+            }
+            assert_eq!(registry.list().await.len(), 1, "{old_ends}");
+            let found = registry.resolve("fp").await.map(|p| p.connection_id);
+            assert_eq!(found, Some(new), "{old_ends}");
+            registry.unregister("fp1", new).await;
+            assert_eq!(registry.count().await, 0, "{old_ends}");
+            assert!(registry.resolve("fp").await.is_none(), "{old_ends}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn looking_up_and_registering_at_the_same_time_do_not_wait_for_each_other() {
+        let registry = Arc::new(PeerRegistry::new());
+        let tasks = (0..8).map(|n| {
+            let registry = registry.clone();
+            tokio::spawn(async move {
+                for _ in 0..20_000 {
+                    if n % 2 == 0 {
+                        registry.resolve("fp").await;
+                    } else {
+                        let id = registry.register("fp1".into(), "host".into(), vec![]).await;
+                        registry.unregister("fp1", id).await;
+                    }
+                }
+            })
+        });
+        let all = futures_util::future::join_all(tasks);
+        let done = tokio::time::timeout(std::time::Duration::from_secs(60), all).await;
+        assert!(done.is_ok(), "they wait for each other");
     }
 }
