@@ -4,7 +4,7 @@
 import { describe, it, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { WshClient, generateKeyPair, exportPublicKeyRaw, exportPublicKeySSH, fingerprint, MSG } from '../../src/index.mjs';
@@ -355,8 +355,40 @@ describe('Rust wsh-server: who may do what with a session', () => {
     assert.equal(await appears(m), true, 'alice\'s own channel no longer works');
     assert.equal(existsSync(m0), false);
     await alice.sendControl(messages.fileChunk({ channelId: up.channelId, offset: 0, data: text('mine'), isFinal: true, totalSize: 4 }));
-    for (let i = 0; i < 50 && readFileSync(file, 'utf8') !== 'mine'; i++) await sleep(30);
+    for (let i = 0; i < 50 && !existsSync(file); i++) await sleep(30); // it is there when it is complete
     assert.equal(readFileSync(file, 'utf8'), 'mine');
+  }));
+
+  it('an upload that is cut off leaves the file as it was, and nothing beside it (#458)', () => withServer(async ({ home, login }) => {
+    const dir = path.join(home, 'files');
+    mkdirSync(dir);
+    const file = path.join(dir, 'old');
+    writeFileSync(file, 'what was there', { mode: 0o640 });
+    const client = await login('owner', 'alice');
+    const upload = async (c) => {
+      const up = await c.openSession({ type: 'file', command: `upload:${file}` });
+      return { up, chunk: (offset, data, isFinal) => c.sendControl(messages.fileChunk({ channelId: up.channelId, offset, data: text(data), isFinal, totalSize: 9 })) };
+    };
+    const only = async () => { for (let i = 0; i < 100 && readdirSync(dir).length > 1; i++) await sleep(30); return readdirSync(dir); };
+    // The client closes the channel; the client is gone.
+    const closed = await upload(client);
+    await closed.chunk(0, 'half', false);
+    await client.sendControl(messages.close({ channelId: closed.up.channelId }));
+    const gone = await login('owner', 'alice');
+    await (await upload(gone)).chunk(0, 'half', false);
+    await settled(gone);
+    gone.transport.close();
+    assert.deepEqual(await only(), ['old']);
+    assert.equal(readFileSync(file, 'utf8'), 'what was there');
+    // One that is complete.
+    const { up, chunk } = await upload(client);
+    const code = new Promise((r) => { up.onExit = r; });
+    await chunk(0, 'half', false);
+    await settled(client);
+    assert.equal(readFileSync(file, 'utf8'), 'what was there');
+    await chunk(4, 'whole', true);
+    assert.equal(await code, 0);
+    assert.deepEqual([readFileSync(file, 'utf8'), statSync(file).mode & 0o777, readdirSync(dir)], ['halfwhole', 0o640, ['old']]);
   }));
 
   it('every message that names a session is refused to who has nothing to do with it', () => withServer(async ({ login }) => {
