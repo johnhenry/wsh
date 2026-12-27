@@ -2515,6 +2515,8 @@ impl WshServer {
                         Ok(Some(bytes)) => {
                             if let Some(frame) = wisp::decode_frame(&bytes) {
                                 session.handle_incoming(frame).await;
+                                // It may have waited for a reader: that was not the guest's silence.
+                                heard = tokio::time::Instant::now();
                             } else {
                                 debug!(%fingerprint, "malformed WISP frame from guest, dropping");
                             }
