@@ -233,6 +233,25 @@ describe('createWshServer', () => {
         assert.ok(calls.some((c) => c[0] === 'resize' && c[1] === 120 && c[2] === 40));
       } finally { await client.disconnect(); await server.close(); }
     });
+
+    // The same steps as in test/rust/wsh-session-access.test.mjs, on `wsh-server`.
+    it('a 0 for columns or rows keeps the last size, with and without hosted sessions (#432)', async () => {
+      for (const sessions of [undefined, {}]) {
+        const sizes = [];
+        const spawn = (_file, _args, o) => {
+          sizes.push([o.cols, o.rows]);
+          return { onData() {}, onExit() {}, write() {}, resize: (c, r) => sizes.push([c, r]), kill() {} };
+        };
+        const { server, url } = await start({ auth: { authorizedKeys }, pty: { spawn, shell: '/bin/sh' }, sessions });
+        const client = await connect(url, keyPair);
+        try {
+          const session = await client.openSession({ type: 'pty', cols: 80, rows: 24 });
+          for (const [c, r] of [[100, 30], [0, 40], [90, 0]]) await session.resize(c, r);
+          for (let i = 0; i < 100 && sizes.length < 4; i++) await new Promise((r) => setTimeout(r, 20));
+          assert.deepEqual(sizes, [[80, 24], [100, 30], [100, 40], [90, 40]]);
+        } finally { await client.disconnect(); await server.close(); }
+      }
+    });
   });
 
   describe('fs', () => {

@@ -21,6 +21,9 @@
   took too long, is still tried over WebSocket.
 - Rust: over WebTransport, `wsh-server` often closed the connection before the refusal of a login was sent. The client saw a broken connection. It now waits up to a second for the client to have read it. With an older `wsh-server` the refusal can
   still get lost, and `wsh` then tries WebSocket too.
+- Rust: `Resize` changes the size of the terminal on `wsh-server`, and the program hears it (`SIGWINCH`). Until now a session kept the size it was opened with (#432). When several clients are attached, the last size that one of them asked for counts for all; a client that only
+  reads changes nothing. A restarted program gets the last size.
+- The Node host: a `Resize` with 0 columns or rows keeps the last size there; it went back to the size the terminal was opened with (#432).
 
 ## 0.72.0 / Rust `rust-v0.37.0` (2026-12-27)
 

@@ -374,6 +374,8 @@ messages:
       code: 0x13
       description: >
         Sent by the client to resize a PTY channel's terminal dimensions.
+        A session has one size: the last one that an attachment with
+        control asked for.  A 0 keeps what it was.
       fields:
         channel_id:
           type: u32

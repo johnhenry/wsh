@@ -35,7 +35,7 @@ const session = await client.openSession({
 session.onData = (data) => process.stdout.write(new TextDecoder().decode(data));
 
 await session.write('echo hello world\n');
-await session.resize(160, 50);   // terminal size is part of the session state
+await session.resize(160, 50);   // one size for everybody attached: the last one asked for
 await session.close();
 await client.disconnect();           // client.close() is the same call
 ```
