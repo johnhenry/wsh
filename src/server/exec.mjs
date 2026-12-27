@@ -10,6 +10,11 @@ import { spawn } from 'node:child_process';
 import { constants } from 'node:os';
 import { pausing } from './flow.mjs';
 
+/** More than a pipe holds: what a shell has written before it ended is not longer. */
+const MAX_IN_A_PIPE = 1024 * 1024;
+/** Pipes that bring nothing for this long, and at most twice as long, are closed when the session is over and the shell is gone. */
+const QUIET_MS = 500;
+
 /**
  * @param {{ cwd?: string, env?: object, shell?: boolean | string }} [opts]
  * @returns {(command: string, io: ExecIo) => Promise<number>}
@@ -42,7 +47,22 @@ export function spawnRunner({ cwd, env, shell = true } = {}) {
     io.onInput((bytes) => new Promise((done) => { try { proc.stdin.write(bytes, () => done()); } catch { done(); /* exited */ } }));
     io.onInputEnd(() => { try { proc.stdin.end(); } catch { /* exited */ } });
     io.onSignal((name) => { try { proc.kill(`SIG${name}`); } catch { /* exited or unknown */ } });
-    io.signal.addEventListener('abort', () => { try { proc.kill('SIGTERM'); } catch { /* exited */ } }, { once: true });
+    // The session is over: the shell is told. What it started can outlive it. Once the shell is gone its own output is still read, and then
+    // the pipes are closed: such a program ends when it writes on, as with ssh, and the host does not read for it for good.
+    const letGo = () => {
+      let left = MAX_IN_A_PIPE; let quiet = false;
+      const over = () => { clearInterval(timer); for (const p of [proc.stdin, proc.stdout, proc.stderr]) p.destroy(); };
+      const more = (chunk) => { quiet = false; left -= chunk.length; if (left < 0) over(); };
+      const timer = setInterval(() => { if (quiet) over(); quiet = !proc.stdout.isPaused(); }, QUIET_MS);
+      proc.stdout.on('data', more);
+      proc.stderr.on('data', more);
+      proc.once('close', () => clearInterval(timer));
+    };
+    io.signal.addEventListener('abort', () => {
+      if (proc.exitCode !== null || proc.signalCode !== null) { letGo(); return; }
+      proc.once('exit', letGo);
+      try { proc.kill('SIGTERM'); } catch { /* exited */ }
+    }, { once: true });
 
     proc.on('error', (err) => {
       io.write(`wsh: ${err.message}\n`).finally(() => resolve(127));

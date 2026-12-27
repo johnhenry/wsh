@@ -3,7 +3,7 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import v8 from 'node:v8';
@@ -11,6 +11,7 @@ import vm from 'node:vm';
 import { WshClient, generateKeyPair, exportPublicKeySSH } from '../src/index.mjs';
 import { createWshServer } from '../src/server/index.mjs';
 import { createConnectionFactory } from '../src/server/connection.mjs';
+import { spawnRunner } from '../src/server/exec.mjs';
 import { SessionRegistry } from '../src/session-registry.mjs';
 import { attach as attachMsg, close as closeMsg, open as openMsg, ping, sessionData, signal as signalMsg, MSG } from '../src/messages.gen.mjs';
 import { ptyInput, ptyOutput } from '../src/server/pty-io.mjs';
@@ -87,6 +88,50 @@ describe('output waits for the client, over WebSocket', () => {
     again.onData = (d) => { more += d.length; };
     await until('it gets output again', () => more > MIB);
     await s.close();
+  });
+});
+
+describe('what a command started ends with its session', () => {
+  const gone = (pid) => { try { process.kill(pid, 0); return false; } catch { return true; } };
+  // In both, `cat` is not the process that the host started, whatever the shell; in the second one that process has ended before.
+  for (const [what, command] of [
+    ['while the shell waits for it', (f) => `sh -c 'echo $$ > ${f}; exec cat /dev/zero'; true`],
+    ['when the shell has gone before', (f) => `cat /dev/zero & echo $! > ${f}`],
+  ]) {
+    for (const sessions of [false, true]) {
+      it(`${what}${sessions ? ' (hosted session)' : ''}`, async () => {
+        const dir = mkdtempSync(path.join(tmpdir(), 'wsh-left-')); const file = path.join(dir, 'pid');
+        const keyPair = await generateKeyPair(true);
+        const server = createWshServer({ auth: { authorizedKeys: `${await exportPublicKeySSH(keyPair.publicKey)} t\n` }, exec: true, sessions });
+        const { port } = await server.listen();
+        const c = new WshClient(); let pid;
+        try {
+          await c.connect(`ws://127.0.0.1:${port}`, { username: 't', keyPair });
+          const s = await c.openSession({ type: 'exec', command: command(file) });
+          let got = 0; s.onData = (d) => { got += d.length; };
+          await until('it writes', () => got > MIB);
+          pid = Number(readFileSync(file, 'utf8'));
+          assert.equal(gone(pid), false);
+          await s.close();
+          await until('it is gone', () => gone(pid));
+        } finally {
+          if (pid && !gone(pid)) process.kill(pid, 'SIGKILL');
+          await c.disconnect().catch(() => {}); await server.close(); rmSync(dir, { recursive: true, force: true });
+        }
+      });
+    }
+  }
+
+  it('but what the shell itself still says arrives, however slowly it is read', async () => {
+    const abort = new AbortController(); let got = 0; let ready;
+    const started = new Promise((r) => { ready = r; });
+    const io = { env: {}, signal: abort.signal, onInput() {}, onInputEnd() {}, onSignal() {},
+      write: async (d) => { ready(); await sleep(30); got += d.length; } };
+    const ended = spawnRunner()(`trap 'printf "%03000000d" 7; exit 3' TERM; printf 1; while :; do sleep 0.05; done`, io);
+    await started;
+    abort.abort();
+    assert.equal(await ended, 3);
+    await until('all of it', () => got === 3_000_001);
   });
 });
 

@@ -14,6 +14,7 @@
 - Node host: many small writes that wait for a command are put together, and many small messages that wait count for more than their bytes. A client may have as much on the way on each of its data streams as the window allows, on all 64 channels at once.
 - Node host as a relay: an operator that sends faster than its host's link takes is held up at its window, like a client of the host itself. Before, the relay ended the connection of the **host** once 32 MiB waited for it, and with
   it the bridge of every other operator. An operator that sends on without regard to its window is ended, with a reason; the host stays connected.
+- Node host: what a command started ends with its session when it writes on, as over `ssh`. Only the shell was ended; `cat /dev/zero; true` went on, and the host read its output until it was ended itself.
 - Node host: what is sent waits for the socket too, not only for the window that the client grants, and TCP keepalive is on (2 hours, as usual).
 - Rust: `wsh host command | head` ends when nobody reads its output any more, as `ssh` does (#412). It hangs up on the command and returns its exit status, or 255 when it reports none within 2 s.
   When stdout cannot be written for another reason, such as a full disk, it ends in the same way with a message. When only stderr cannot be written, stdout is still copied to its end. After a full disk on either
