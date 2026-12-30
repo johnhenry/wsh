@@ -6106,11 +6106,12 @@ mod wisp_reverse_connect_e2e_tests {
         (got, close, told)
     }
 
-    /// Guest and reader send much at the same time, and the guest reads slowly: neither direction waits for the other (wsh #455).
+    /// Two readers send to a guest, which sends much to the first. That one reads nothing for a moment, so that everything is full when it
+    /// goes on: neither direction may wait for the other then (wsh #455).
     #[tokio::test]
     async fn a_wisp_bridge_carries_much_data_both_ways() {
         use crate::relay::wisp::{decode_frame, encode_frame, WISP_DATA, WISP_REVERSE_OPEN};
-        const FRAMES: usize = 8000;
+        const FRAMES: usize = 6000;
         let _ = rustls::crypto::ring::default_provider().install_default();
         let (server, addr) = relay().await;
         let dial = |path: &str| {
@@ -6129,10 +6130,11 @@ mod wisp_reverse_connect_e2e_tests {
                 break frame.stream_id;
             }
         };
+        let (mut second, _) = dial("/wisp-connect/both?port=80").await.unwrap();
         let (mut to_guest, mut from_guest) = reader.split();
-        let (mut to_reader, mut from_reader) = guest.split();
+        let (mut to_reader, mut from_readers) = guest.split();
         let guest_sends = async {
-            let data = encode_frame(WISP_DATA, stream_id, &[1; 64]);
+            let data = encode_frame(WISP_DATA, stream_id, &[1; 8192]);
             for _ in 0..FRAMES {
                 let message = WsMessage::Binary(data.clone().into());
                 to_reader.send(message).await.unwrap();
@@ -6140,42 +6142,51 @@ mod wisp_reverse_connect_e2e_tests {
         };
         let reader_sends = async {
             for _ in 0..FRAMES {
-                let message = WsMessage::Binary(vec![2; 8192].into());
+                let message = WsMessage::Binary(vec![2; 64].into());
                 to_guest.send(message).await.unwrap();
             }
         };
-        async fn count<S, E>(from: &mut S, slowly: bool) -> usize
-        where
-            S: futures_util::Stream<Item = Result<WsMessage, E>> + Unpin,
-        {
+        let second_sends = async {
+            for _ in 0..FRAMES {
+                let message = WsMessage::Binary(vec![3; 64].into());
+                second.send(message).await.unwrap();
+            }
+        };
+        let reader_reads = async {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
             let mut got = 0;
             while got < FRAMES {
-                match from.next().await {
-                    Some(Ok(WsMessage::Binary(_))) => {
-                        got += 1;
-                        if slowly && got % 4 == 0 {
-                            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-                        }
-                    }
+                match from_guest.next().await {
+                    Some(Ok(WsMessage::Binary(_))) => got += 1,
                     Some(Ok(WsMessage::Ping(_) | WsMessage::Pong(_))) => {}
-                    _ => break,
+                    other => panic!("the reader was cut off after {got}: {other:?}"),
                 }
             }
-            got
-        }
+        };
+        let guest_reads = async {
+            let mut got = 0;
+            while got < 2 * FRAMES {
+                match from_readers.next().await {
+                    Some(Ok(WsMessage::Binary(b))) => {
+                        got += usize::from(decode_frame(&b).unwrap().frame_type == WISP_DATA);
+                    }
+                    Some(Ok(WsMessage::Ping(_) | WsMessage::Pong(_))) => {}
+                    other => panic!("the guest was cut off after {got}: {other:?}"),
+                }
+            }
+        };
         let all = async {
             tokio::join!(
                 guest_sends,
                 reader_sends,
-                count(&mut from_guest, false),
-                count(&mut from_reader, true)
+                second_sends,
+                reader_reads,
+                guest_reads
             )
         };
-        let (_, _, by_reader, by_guest) =
-            tokio::time::timeout(std::time::Duration::from_secs(120), all)
-                .await
-                .expect("the two wait for each other");
-        assert_eq!((by_reader, by_guest), (FRAMES, FRAMES));
+        tokio::time::timeout(std::time::Duration::from_secs(120), all)
+            .await
+            .expect("the two wait for each other");
     }
 
     #[tokio::test]
