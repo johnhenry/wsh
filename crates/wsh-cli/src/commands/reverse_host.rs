@@ -28,6 +28,8 @@ pub use super::reverse_gateway::RelayGateway;
 const NO_RULE_FOR_OPERATOR: &str = "this reverse host has no gateway rule for this operator";
 use super::reverse_gateway::{GatewayLink, OperatorGateway};
 
+/// The most data that goes out in one message.
+const PIECE_BYTES: usize = wsh_client::stream_frame::CHUNK_HARD_CAP_BYTES;
 const DEFAULT_PTY_REPLAY_LIMIT: usize = 256 * 1024;
 /// How long an exited child's output reader may take to reach the pty's EOF before Exit goes out.
 const OUTPUT_DRAIN_GRACE: Duration = Duration::from_secs(1);
@@ -1465,7 +1467,8 @@ impl ReverseHostRuntime {
                     format!("failed to handle file channel {}", data.channel_id)
                 })?;
 
-                for response in responses {
+                // A file is one response: it goes out in pieces that a peer takes as messages (#476).
+                for piece in responses.iter().flat_map(|r| r.chunks(PIECE_BYTES)) {
                     client
                         .as_ref()
                         .context("reverse host runtime is not currently bound to a relay client")?
@@ -1473,7 +1476,7 @@ impl ReverseHostRuntime {
                             msg_type: MsgType::SessionData,
                             payload: Payload::SessionData(SessionDataPayload {
                                 channel_id: data.channel_id,
-                                data: response,
+                                data: piece.to_vec(),
                             }),
                         })
                         .await

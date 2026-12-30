@@ -11,7 +11,7 @@ import {
 import { WshVirtualSessionBackend, normalizeSessionData } from './virtual-session.mjs';
 import { sealFrame, openFrame, ROLE_TAGS } from './e2e-frame.mjs';
 import {
-  ChunkAccumulator, encodeChunk, resolveCoalesceOptions, WriteCoalescer, StreamAuthenticationError,
+  ChunkAccumulator, encodeChunk, inPieces, resolveCoalesceOptions, WriteCoalescer, StreamAuthenticationError,
 } from './stream-frame.mjs';
 
 // ── Session states ────────────────────────────────────────────────────
@@ -607,7 +607,12 @@ export class WshSession {
     if (this.#stdinWriter === null) {
       throw new Error('Session not yet bound — stdin writer unavailable');
     }
-    await this.#sealInTurn(bytes, ({ nonce, ciphertext }) => this.#stdinWriter.write(encodeChunk(nonce, ciphertext)));
+    await this.#sealPieces(bytes, ({ nonce, ciphertext }) => this.#stdinWriter.write(encodeChunk(nonce, ciphertext)));
+  }
+
+  /** `#sealInTurn()` for each piece of `bytes` that a receiver takes (#476). All take their turn at once: no other write gets between them. */
+  async #sealPieces(bytes, send) {
+    await Promise.all(inPieces(bytes).map((piece) => this.#sealInTurn(piece, send)));
   }
 
   /**
@@ -718,10 +723,10 @@ export class WshSession {
         // What cannot be sealed is refused before it takes a counter.
         if (typeof data !== 'string' && !ArrayBuffer.isView(data) && !(data instanceof ArrayBuffer)) throw new TypeError('write: data must be a string or bytes');
         const bytes = typeof data === 'string' ? textEncoder.encode(data) : data;
-        await this.#sealInTurn(bytes, ({ nonce, ciphertext }) => this.#virtualBackend.writeEncrypted({ nonce, ciphertext, sessionId: this.#sessionId }));
+        await this.#sealPieces(bytes, ({ nonce, ciphertext }) => this.#virtualBackend.writeEncrypted({ nonce, ciphertext, sessionId: this.#sessionId }));
         return;
       }
-      await this.#virtualBackend.write(data);
+      await Promise.all(inPieces(normalizeSessionData(data)).map((piece) => this.#virtualBackend.write(piece)));
       return;
     }
     if (this.#stdinWriter === null) {

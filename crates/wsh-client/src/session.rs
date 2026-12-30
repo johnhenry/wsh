@@ -145,6 +145,8 @@ pub struct WshSession {
     /// (`CoalesceOverride::Disabled`) -- either way `write()` seals+frames
     /// each call immediately in that case.
     stream_coalescer: Mutex<Option<Arc<WriteCoalescer<StreamFlushFn>>>>,
+    /// Held by a write to a virtual session until all its messages are queued.
+    virtual_writes: Mutex<()>,
     /// The stderr half of a `stdio: "pipes"` exec channel, which the host delivers
     /// on a channel id of its own (`OpenOk.stderr_channel_id`).
     stderr: Option<Arc<WshSession>>,
@@ -334,11 +336,14 @@ async fn seal_and_write_stream_chunk(
             "an earlier write of this end-to-end encrypted session failed or was given up, and the host takes nothing after it".into(),
         ));
     }
-    let (nonce, ciphertext) = e2e_frame::seal_frame(key, session_id, role, turn.next, bytes)?;
-    let wire = stream_frame::encode_chunk(&nonce, &ciphertext)?;
-    turn.unfinished = true; // stays, if the write fails or this future is dropped
-    stream.write_all(&wire).await?;
-    turn.next += 1;
+    // In pieces that the receiver takes (#476).
+    for piece in stream_frame::in_pieces(bytes) {
+        let (nonce, ciphertext) = e2e_frame::seal_frame(key, session_id, role, turn.next, piece)?;
+        let wire = stream_frame::encode_chunk(&nonce, &ciphertext)?;
+        turn.unfinished = true; // stays, if the write fails or this future is dropped
+        stream.write_all(&wire).await?;
+        turn.next += 1;
+    }
     turn.unfinished = false;
     Ok(())
 }
@@ -367,6 +372,7 @@ impl WshSession {
             stream_accumulator: Mutex::new(None),
             stream_read_pending: Mutex::new(VecDeque::new()),
             stream_coalescer: Mutex::new(None),
+            virtual_writes: Mutex::new(()),
             stderr: None,
             file_chunks: FileChunks::new(),
             rpc_inbound: std::sync::OnceLock::new(),
@@ -395,6 +401,7 @@ impl WshSession {
             stream_accumulator: Mutex::new(None),
             stream_read_pending: Mutex::new(VecDeque::new()),
             stream_coalescer: Mutex::new(None),
+            virtual_writes: Mutex::new(()),
             stderr: None,
             file_chunks: FileChunks::new(),
             rpc_inbound: std::sync::OnceLock::new(),
@@ -708,40 +715,45 @@ impl WshSession {
                 }
             }
             SessionBackend::Virtual(_) => {
-                // Room in the queue first. From there on nothing waits for the host, so a counter is used up only by a frame
-                // that is sent, also when this future is dropped (#430), and frames are queued in the order of their counters.
-                let room = self
-                    .control_tx
-                    .reserve()
-                    .await
-                    .map_err(|_| WshError::Channel("control channel closed".into()))?;
-                let e2e_guard = self.e2e.lock().await;
-                let action = if let Some(e2e) = e2e_guard.as_ref() {
-                    let mut turn = e2e.sending.lock().await;
-                    let (nonce, ciphertext) = e2e_frame::seal_frame(
-                        &e2e.key,
-                        &e2e.session_id,
-                        e2e.send_role,
-                        turn.next,
-                        data,
-                    )?;
-                    turn.next += 1;
-                    ControlAction::EncryptedData {
-                        channel_id: self.channel_id,
-                        session_id: e2e.session_id.clone(),
-                        nonce,
-                        ciphertext,
-                    }
-                } else {
-                    ControlAction::Data {
-                        channel_id: self.channel_id,
-                        data: data.to_vec(),
-                    }
-                };
-                room.send(action);
+                // Large data goes out in pieces that the receiver takes (#476), and no other write gets between them.
+                let _turn = self.virtual_writes.lock().await;
+                for piece in stream_frame::in_pieces(data) {
+                    self.write_virtual(piece).await?;
+                }
                 Ok(())
             }
         }
+    }
+
+    /// Queue `data` as one message.
+    async fn write_virtual(&self, data: &[u8]) -> WshResult<()> {
+        // Room in the queue first. From there on nothing waits for the host, so a counter is used up only by a frame
+        // that is sent, also when this future is dropped (#430), and frames are queued in the order of their counters.
+        let room = self
+            .control_tx
+            .reserve()
+            .await
+            .map_err(|_| WshError::Channel("control channel closed".into()))?;
+        let e2e_guard = self.e2e.lock().await;
+        let action = if let Some(e2e) = e2e_guard.as_ref() {
+            let mut turn = e2e.sending.lock().await;
+            let (nonce, ciphertext) =
+                e2e_frame::seal_frame(&e2e.key, &e2e.session_id, e2e.send_role, turn.next, data)?;
+            turn.next += 1;
+            ControlAction::EncryptedData {
+                channel_id: self.channel_id,
+                session_id: e2e.session_id.clone(),
+                nonce,
+                ciphertext,
+            }
+        } else {
+            ControlAction::Data {
+                channel_id: self.channel_id,
+                data: data.to_vec(),
+            }
+        };
+        room.send(action);
+        Ok(())
     }
 
     /// Read data from the session's data stream.

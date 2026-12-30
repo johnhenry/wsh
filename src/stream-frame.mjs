@@ -74,6 +74,20 @@ export const CHUNK_SOFT_TARGET_BYTES = 16 * 1024;
 export const CHUNK_HARD_CAP_BYTES = 64 * 1024;
 
 /**
+ * `bytes` in pieces that every receiver takes: the cap above for a sealed chunk, and well below what a peer reads as one message
+ * (1 MiB in `wsh-server`). A receiver does not see where a write began or ended. No bytes are one empty piece.
+ * @param {ArrayBuffer|ArrayBufferView} bytes
+ * @returns {Uint8Array[]} views of `bytes`, not copies
+ */
+export function inPieces(bytes) {
+  const all = bytes instanceof Uint8Array ? bytes
+    : ArrayBuffer.isView(bytes) ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength) : new Uint8Array(bytes);
+  const pieces = [];
+  for (let at = 0; at === 0 || at < all.byteLength; at += CHUNK_HARD_CAP_BYTES) pieces.push(all.subarray(at, at + CHUNK_HARD_CAP_BYTES));
+  return pieces;
+}
+
+/**
  * Sanity bound on the wire length prefix, used only to fail fast on an
  * obviously-corrupt/malicious length field (e.g. a torn/garbled header)
  * rather than buffering unboundedly while waiting for a chunk that will

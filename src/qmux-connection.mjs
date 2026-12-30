@@ -25,6 +25,12 @@ import {
   isClientInitiated, QMuxProtocolError,
 } from './qmux.mjs';
 
+/**
+ * Most data in one STREAM frame, and so in one WebSocket message. The Rust peers take messages of up to 1 MiB: a frame that filled a
+ * stream's window of the same size was over that with its header (#476).
+ */
+const MAX_STREAM_FRAME_DATA = 64 * 1024;
+
 export const DEFAULTS = Object.freeze({
   initialMaxData: 8 * 1024 * 1024,          // 8 MiB per connection
   initialMaxStreamData: 1024 * 1024,        // 1 MiB per stream
@@ -139,7 +145,7 @@ class QMuxStream {
 
     let offset = 0;
     while (offset < bytes.byteLength) {
-      const chunk = await this.#waitForSendWindow(bytes.byteLength - offset);
+      const chunk = await this.#waitForSendWindow(Math.min(bytes.byteLength - offset, MAX_STREAM_FRAME_DATA));
       const slice = bytes.subarray(offset, offset + chunk);
       this.#conn._sendFrame(encodeStream({
         streamId: this.id,
