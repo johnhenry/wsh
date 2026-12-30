@@ -6060,10 +6060,10 @@ mod wisp_reverse_connect_e2e_tests {
         assert_eq!(reply_bytes, b"EXEC-OK:hello guest");
     }
 
-    /// A guest sends 1200 frames of 32 KiB and then CLOSE, to a reader that takes nothing for `pause`. What the reader got, the
-    /// close frame it saw, and the CLOSE that the guest saw.
+    /// A guest sends 1200 frames of 32 KiB and then CLOSE, to a reader that takes nothing for `pause`, or without one until the
+    /// guest is told that the stream has ended. What the reader got, the close frame it saw, and the CLOSE that the guest saw.
     async fn wisp_with_a_pause(
-        pause: std::time::Duration,
+        pause: Option<std::time::Duration>,
     ) -> (usize, Option<CloseFrame<'static>>, Option<u8>) {
         use crate::relay::wisp::{
             decode_frame, encode_close, encode_frame, WISP_CLOSE, WISP_DATA, WISP_REVERSE_OPEN,
@@ -6111,7 +6111,16 @@ mod wisp_reverse_connect_e2e_tests {
             }
         });
 
-        tokio::time::sleep(pause).await;
+        match pause {
+            Some(pause) => tokio::time::sleep(pause).await,
+            // The time starts again with each frame that the system's buffers still take, which can be some seconds into the pause.
+            None => {
+                let started = std::time::Instant::now();
+                while told.lock().unwrap().is_none() && started.elapsed().as_secs() < 180 {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            }
+        }
         let mut got = 0;
         let close = tokio::time::timeout(std::time::Duration::from_secs(60), async {
             loop {
@@ -6216,7 +6225,7 @@ mod wisp_reverse_connect_e2e_tests {
 
     #[tokio::test]
     async fn a_wisp_reader_that_pauses_for_a_while_gets_everything() {
-        let (got, close, told) = wisp_with_a_pause(std::time::Duration::from_secs(8)).await;
+        let (got, close, told) = wisp_with_a_pause(Some(std::time::Duration::from_secs(8))).await;
         assert_eq!(got, 1200);
         assert!(close.is_none(), "{close:?}");
         assert_eq!(told, None);
@@ -6224,7 +6233,7 @@ mod wisp_reverse_connect_e2e_tests {
 
     #[tokio::test]
     async fn a_wisp_reader_that_pauses_too_long_and_its_guest_are_told_that_output_is_missing() {
-        let (got, close, told) = wisp_with_a_pause(std::time::Duration::from_secs(35)).await;
+        let (got, close, told) = wisp_with_a_pause(None).await;
         assert!(got < 1200, "nothing waited");
         let close = close.expect("the reader sees a normal end");
         assert_eq!(close.code, CloseCode::Policy);
