@@ -308,6 +308,69 @@ fn take_request(
     Some(waiter.tx)
 }
 
+/// How much of the host's window input leaves free over WebSocket, so that a signal has room when the program reads nothing (wsh #484).
+const ROOM_FOR_SIGNALS: usize = 4096;
+
+/// The message that `action` is on the wire.
+fn action_envelope(action: ControlAction) -> Envelope {
+    match action {
+        ControlAction::Data { channel_id, data } => Envelope {
+            msg_type: MsgType::SessionData,
+            payload: Payload::SessionData(SessionDataPayload { channel_id, data }),
+        },
+        ControlAction::EncryptedData {
+            channel_id,
+            session_id,
+            nonce,
+            ciphertext,
+        } => Envelope {
+            msg_type: MsgType::EncryptedFrame,
+            payload: Payload::EncryptedFrame(EncryptedFramePayload {
+                channel_id,
+                nonce,
+                ciphertext,
+                session_id,
+            }),
+        },
+        ControlAction::Resize {
+            channel_id,
+            cols,
+            rows,
+        } => Envelope {
+            msg_type: MsgType::Resize,
+            payload: Payload::Resize(ResizePayload {
+                channel_id,
+                cols,
+                rows,
+            }),
+        },
+        ControlAction::Signal { channel_id, signal } => Envelope {
+            msg_type: MsgType::Signal,
+            payload: Payload::Signal(SignalPayload { channel_id, signal }),
+        },
+        ControlAction::Close { channel_id } => Envelope {
+            msg_type: MsgType::Close,
+            payload: Payload::Close(ClosePayload { channel_id }),
+        },
+        ControlAction::FileChunk {
+            channel_id,
+            offset,
+            data,
+            is_final,
+            total_size,
+        } => Envelope {
+            msg_type: MsgType::FileChunk,
+            payload: Payload::FileChunk(FileChunkPayload {
+                channel_id,
+                offset,
+                data,
+                is_final,
+                total_size,
+            }),
+        },
+    }
+}
+
 /// Whether to seal a direct or pipe-relayed session end to end (wsh #155).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SessionSeal {
@@ -359,6 +422,8 @@ pub struct WshClient {
     sessions: Arc<Mutex<HashMap<u32, Arc<WshSession>>>>,
     /// Sender for outgoing control actions from sessions.
     control_action_tx: mpsc::Sender<ControlAction>,
+    /// Signals only: they go before input that waits (wsh #484).
+    signal_tx: mpsc::Sender<ControlAction>,
     /// Handle for the control message dispatch task.
     dispatch_handle: Option<tokio::task::JoinHandle<()>>,
     /// Handle for the keepalive task.
@@ -580,6 +645,7 @@ impl WshClient {
         let transport = Arc::new(Mutex::new(transport));
 
         let (control_action_tx, control_action_rx) = mpsc::channel::<ControlAction>(256);
+        let (signal_tx, signal_rx) = mpsc::channel::<ControlAction>(16);
         let (outgoing_tx, outgoing_rx) = mpsc::channel::<Vec<u8>>(256);
         let response_tx: Arc<Mutex<HashMap<u8, Vec<Waiter>>>> =
             Arc::new(Mutex::new(HashMap::new()));
@@ -604,6 +670,7 @@ impl WshClient {
             token: None,
             sessions: sessions.clone(),
             control_action_tx,
+            signal_tx,
             dispatch_handle: None,
             keepalive_handle: None,
             outgoing_tx: outgoing_tx.clone(),
@@ -651,6 +718,7 @@ impl WshClient {
                     transport,
                     outgoing_rx,
                     control_action_rx,
+                    signal_rx,
                     response_tx,
                     sessions,
                     connected,
@@ -1592,7 +1660,7 @@ impl WshClient {
             ))),
             None => session,
         };
-        Ok(Arc::new(session))
+        Ok(Arc::new(session.with_signals(self.signal_tx.clone())))
     }
 
     /// Make `session` routable and replay what arrived for it before it was.
@@ -2654,6 +2722,7 @@ impl WshClient {
         transport: Arc<Mutex<AnyTransport>>,
         mut outgoing_rx: mpsc::Receiver<Vec<u8>>,
         mut action_rx: mpsc::Receiver<ControlAction>,
+        mut signal_rx: mpsc::Receiver<ControlAction>,
         response_tx: Arc<Mutex<HashMap<u8, Vec<Waiter>>>>,
         sessions: Arc<Mutex<HashMap<u32, Arc<WshSession>>>>,
         connected: Arc<Mutex<bool>>,
@@ -2670,17 +2739,22 @@ impl WshClient {
         // A write waits while the host has no room, and the host may have none until its output is read: the loop goes on reading.
         let writer = transport.lock().await.control_writer();
         let mut sending: Option<Handling<'_>> = None;
-        let start = |frame: Vec<u8>| -> Handling<'_> {
+        // A signal on its way while `sending` waits for room.
+        let mut signalling: Option<Handling<'_>> = None;
+        let start = |frames: Vec<Vec<u8>>, spare: usize| -> Handling<'_> {
             let (writer, transport) = (writer.clone(), transport.clone());
             Box::pin(async move {
-                let sent = match writer {
-                    Some(writer) => writer.write(&frame).await,
-                    None => transport.lock().await.send_control(&frame).await,
-                };
-                if let Err(e) = &sent {
-                    tracing::error!("failed to send control message: {}", e);
+                for frame in frames {
+                    let sent = match &writer {
+                        Some(writer) => writer.write(&frame, spare).await,
+                        None => transport.lock().await.send_control(&frame).await,
+                    };
+                    if let Err(e) = sent {
+                        tracing::error!("failed to send control message: {}", e);
+                        return false;
+                    }
                 }
-                sent.is_ok()
+                true
             })
         };
         loop {
@@ -2694,51 +2768,44 @@ impl WshClient {
                 Some(frame) = outgoing_rx.recv(), if sending.is_none() => {
                     // A sealed bridge: what leaves is sealed, in this (the sending) order.
                     let Some(frame) = seal.outgoing(frame) else { continue };
-                    sending = Some(start(frame));
+                    sending = Some(start(vec![frame], ROOM_FOR_SIGNALS));
                 }
 
-                // Handle control actions from sessions (resize, signal, close)
-                Some(action) = action_rx.recv(), if sending.is_none() => {
-                    let envelope = match action {
-                        ControlAction::Data { channel_id, data } => Envelope {
-                            msg_type: MsgType::SessionData,
-                            payload: Payload::SessionData(SessionDataPayload { channel_id, data }),
-                        },
-                        ControlAction::EncryptedData { channel_id, session_id, nonce, ciphertext } => Envelope {
-                            msg_type: MsgType::EncryptedFrame,
-                            payload: Payload::EncryptedFrame(EncryptedFramePayload {
-                                channel_id,
-                                nonce,
-                                ciphertext,
-                                session_id,
-                            }),
-                        },
-                        ControlAction::Resize { channel_id, cols, rows } => Envelope {
-                            msg_type: MsgType::Resize,
-                            payload: Payload::Resize(ResizePayload { channel_id, cols, rows }),
-                        },
-                        ControlAction::Signal { channel_id, signal } => Envelope {
-                            msg_type: MsgType::Signal,
-                            payload: Payload::Signal(SignalPayload { channel_id, signal }),
-                        },
-                        ControlAction::Close { channel_id } => Envelope {
-                            msg_type: MsgType::Close,
-                            payload: Payload::Close(ClosePayload { channel_id }),
-                        },
-                        ControlAction::FileChunk { channel_id, offset, data, is_final, total_size } => Envelope {
-                            msg_type: MsgType::FileChunk,
-                            payload: Payload::FileChunk(FileChunkPayload { channel_id, offset, data, is_final, total_size }),
-                        },
-                    };
-
-                    match frame_encode(&envelope) {
+                // A signal goes before what waits. On a sealed connection the frames have numbers and keep their order, so there it
+                // goes before what is not sealed yet.
+                Some(signal) = signal_rx.recv(),
+                    if signalling.is_none() && (sending.is_none() || (writer.is_some() && seal.scope().is_none())) =>
+                {
+                    match frame_encode(&action_envelope(signal)) {
                         Ok(frame) => {
                             let Some(frame) = seal.outgoing(frame) else { continue };
-                            sending = Some(start(frame));
+                            let started = Some(start(vec![frame], 0));
+                            if sending.is_none() {
+                                sending = started;
+                            } else {
+                                signalling = started;
+                            }
                         }
-                        Err(e) => {
-                            tracing::error!("failed to encode action: {}", e);
+                        Err(e) => tracing::error!("failed to encode a signal: {}", e),
+                    }
+                }
+
+                // Handle control actions from sessions (input, resize, close)
+                Some(action) = action_rx.recv(), if sending.is_none() => {
+                    let mut frames = Vec::new();
+                    // Signals sent before a `Close` must not come after it.
+                    if matches!(action, ControlAction::Close { .. }) {
+                        while let Ok(signal) = signal_rx.try_recv() {
+                            frames.extend(frame_encode(&action_envelope(signal)).ok());
                         }
+                    }
+                    match frame_encode(&action_envelope(action)) {
+                        Ok(frame) => frames.push(frame),
+                        Err(e) => tracing::error!("failed to encode action: {}", e),
+                    }
+                    let frames: Vec<_> = frames.into_iter().filter_map(|frame| seal.outgoing(frame)).collect();
+                    if !frames.is_empty() {
+                        sending = Some(start(frames, ROOM_FOR_SIGNALS));
                     }
                 }
 
@@ -2746,7 +2813,7 @@ impl WshClient {
                 result = async {
                     let mut t = transport.lock().await;
                     t.recv_control().await
-                }, if handling.is_none() && (sending.is_none() || writer.is_some()) => {
+                }, if handling.is_none() && ((sending.is_none() && signalling.is_none()) || writer.is_some()) => {
                     match result {
                         Ok(data) => {
                             handling = Some(Box::pin(Self::take_in(
@@ -2778,6 +2845,15 @@ impl WshClient {
 
                 sent = async { sending.as_mut().expect("guarded").await }, if sending.is_some() => {
                     sending = None;
+                    if !sent {
+                        let mut c = connected.lock().await;
+                        *c = false;
+                        break;
+                    }
+                }
+
+                sent = async { signalling.as_mut().expect("guarded").await }, if signalling.is_some() => {
+                    signalling = None;
                     if !sent {
                         let mut c = connected.lock().await;
                         *c = false;
@@ -3976,6 +4052,7 @@ mod tests {
             session_id: Some("sess-1".into()),
             token: None,
             sessions: sessions.clone(),
+            signal_tx: control_action_tx.clone(),
             control_action_tx,
             dispatch_handle: None,
             keepalive_handle: None,
@@ -4082,6 +4159,7 @@ mod tests {
             session_id: Some(session_id.to_string()),
             token: None,
             sessions: sessions.clone(),
+            signal_tx: control_action_tx.clone(),
             control_action_tx,
             dispatch_handle: None,
             keepalive_handle: None,

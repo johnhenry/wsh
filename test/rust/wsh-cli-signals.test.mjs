@@ -128,6 +128,36 @@ describe('signals end the Rust wsh (#471)', { skip: process.platform === 'win32'
       });
     }
 
+    if (transport === 'ws') {
+      // Over WebTransport the client does not see how much room the host has.
+      for (const [signal, status] of [['SIGTERM', 143], ['SIGINT', 130], ['SIGHUP', 129]]) {
+        it(`${transport}: one ${signal} reaches a command that does not read its input (#484)`, async () => {
+          await running(transport, 'much', 'echo ready; exec sleep 60', async ({ client, within, seen }) => {
+            await sleep(1_000);
+            client.kill(signal);
+            assert.equal(await within(5_000), status, seen.stderr);
+            assert.match(seen.stderr, /remote command exited with code/);
+          });
+        });
+      }
+
+      it(`${transport}: a signal goes before the input that waits, and a command that ignores it still gets all of that (#484)`, async () => {
+        const reader = (mode) => `exec '${process.execPath}' '${path.join(home, 'reader.mjs')}' 2000000 ${mode}`;
+        await Promise.all([
+          running(transport, 'much', reader('handle'), async ({ client, within, seen }) => {
+            client.kill('SIGTERM');
+            assert.equal(await within(5_000), 7, seen.stderr);
+            assert.ok(Number(/heard it after (\d+)/.exec(seen.last)[1]) < 6_000_000, seen.last);
+          }),
+          running(transport, 'much', reader('ignore'), async ({ client, within, seen }) => {
+            client.kill('SIGTERM');
+            assert.equal(await within(60_000), 0, seen.stderr);
+            assert.match(seen.last, /read all 20000000/);
+          }),
+        ]);
+      });
+    }
+
     it(`${transport}: the second signal ends it at once when the host is silent`, async () => {
       await running(transport, 'little', 'echo ready; cat', async ({ client, server, within, seen }) => {
         server.kill('SIGSTOP');
