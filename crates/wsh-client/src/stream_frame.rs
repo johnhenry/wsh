@@ -61,6 +61,7 @@
 //! per-chunk copies are for the two pieces (`nonce`, `ciphertext`) actually
 //! handed back to the caller.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use wsh_core::error::{WshError, WshResult};
 use wsh_core::messages::ChannelKind;
 
@@ -312,6 +313,25 @@ where
     options: CoalesceOptions,
     on_flush: F,
     state: tokio::sync::Mutex<CoalescerState>,
+    /// Held while a batch is sent: another one must not overtake it.
+    turn: tokio::sync::Mutex<()>,
+    /// A batch failed, or was given up half way: nothing after it would arrive.
+    failed: AtomicBool,
+}
+
+struct FailsUnlessSent<'a>(Option<&'a AtomicBool>);
+
+impl Drop for FailsUnlessSent<'_> {
+    fn drop(&mut self) {
+        if let Some(failed) = self.0 {
+            failed.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Why a write is refused after one that did not leave whole (#430).
+pub(crate) fn earlier_write_failed() -> WshError {
+    WshError::Channel("an earlier write of this end-to-end encrypted session failed or was given up, and the host takes nothing after it".into())
 }
 
 struct CoalescerState {
@@ -336,6 +356,8 @@ where
                 pending: Vec::new(),
                 batch_started_at: None,
             }),
+            turn: tokio::sync::Mutex::new(()),
+            failed: AtomicBool::new(false),
         }
     }
 
@@ -344,7 +366,12 @@ where
     /// `maybe_flush_on_timeout` (see `session.rs`'s stream write path,
     /// which races a per-write delay timer against subsequent writes)
     /// since this type has no free-running background task of its own.
+    ///
+    /// Refused once a batch has failed or was given up: these bytes would not arrive.
     pub async fn write(&self, bytes: &[u8]) -> WshResult<()> {
+        if self.failed.load(Ordering::Relaxed) {
+            return Err(earlier_write_failed());
+        }
         let should_flush_now = {
             let mut state = self.state.lock().await;
             state.pending.extend_from_slice(bytes);
@@ -364,14 +391,22 @@ where
     /// session close and once `max_delay_ms` elapses since the first
     /// buffered byte of the current batch).
     pub async fn flush(&self) -> WshResult<()> {
-        // Held while the batch is sent: another one must not overtake it.
-        let mut state = self.state.lock().await;
-        state.batch_started_at = None;
-        if state.pending.is_empty() {
+        let _turn = self.turn.lock().await;
+        let merged = {
+            let mut state = self.state.lock().await;
+            state.batch_started_at = None;
+            std::mem::take(&mut state.pending)
+        };
+        if merged.is_empty() {
             return Ok(());
         }
-        let merged = std::mem::take(&mut state.pending);
-        (self.on_flush)(merged).await
+        // Also when this future is dropped while the batch is on its way.
+        let mut unless_sent = FailsUnlessSent(Some(&self.failed));
+        let result = (self.on_flush)(merged).await;
+        if result.is_ok() {
+            unless_sent.0 = None;
+        }
+        result
     }
 
     /// How long until `max_delay_ms` elapses for the current batch, if a

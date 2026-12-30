@@ -720,8 +720,6 @@ export class WshSession {
       // write must never be mistaken for it.
       if (this.#capabilities.includes('stdin-eof') && (typeof data === 'string' ? data.length === 0 : data.byteLength === 0)) return;
       if (this.#e2eKey !== null) {
-        // What cannot be sealed is refused before it takes a counter.
-        if (typeof data !== 'string' && !ArrayBuffer.isView(data) && !(data instanceof ArrayBuffer)) throw new TypeError('write: data must be a string or bytes');
         const bytes = typeof data === 'string' ? textEncoder.encode(data) : data;
         await this.#sealPieces(bytes, ({ nonce, ciphertext }) => this.#virtualBackend.writeEncrypted({ nonce, ciphertext, sessionId: this.#sessionId }));
         return;

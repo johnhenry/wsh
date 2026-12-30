@@ -80,6 +80,8 @@ export const CHUNK_HARD_CAP_BYTES = 64 * 1024;
  * @returns {Uint8Array[]} views of `bytes`, not copies
  */
 export function inPieces(bytes) {
+  // Refused before anything takes a counter. An ArrayBuffer can be one of another realm.
+    if (!ArrayBuffer.isView(bytes) && Object.prototype.toString.call(bytes) !== '[object ArrayBuffer]') throw new TypeError('write: data must be a string or bytes');
   const all = bytes instanceof Uint8Array ? bytes
     : ArrayBuffer.isView(bytes) ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength) : new Uint8Array(bytes);
   const pieces = [];
