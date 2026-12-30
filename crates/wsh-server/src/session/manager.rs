@@ -851,14 +851,15 @@ impl SessionManager {
     ) {
         let mut rests = self.rests.lock().unwrap_or_else(PoisonError::into_inner);
         rests.retain(|r| r.waiting() > 0);
-        let new = attachments
-            .into_iter()
-            .map(|a| a.tx.rest(first.is_some_and(|f| f.tx.is_same(&a.tx))));
+        let new = attachments.into_iter().map(|a| {
+            let set_the_pace = first.is_some_and(|f| f.tx.is_same(&a.tx));
+            a.tx.rest(a.identity.clone(), set_the_pace)
+        });
         rests.extend(new.filter(|r| r.waiting() > 0));
     }
 
-    /// While too much waits for all on the server, cut off whoever is furthest
-    /// behind, wherever it is.
+    /// While too much waits for all on the server, cut off a client of the user
+    /// for whom the most waits: the one furthest behind, wherever it is.
     fn keep_to_the_total(&self, sessions: &mut HashMap<String, Session>) {
         self.since_counted.store(0, Ordering::Relaxed);
         let mut rests = self.rests.lock().unwrap_or_else(PoisonError::into_inner);
@@ -872,29 +873,58 @@ impl SessionManager {
         if total <= MAX_LAGGING_TOTAL {
             return;
         }
-        // The furthest behind is last.
-        let mut live: Vec<(usize, String, AttachmentQueue)> = sessions
-            .iter()
-            .flat_map(|(id, s)| behind(s).map(move |(n, a)| (n, id.clone(), a.tx.clone())))
-            .collect();
-        live.sort_by_key(|(n, ..)| *n);
-        rests.sort_by_cached_key(Rest::rank); // it changes meanwhile
+        enum Who {
+            Live(String, AttachmentQueue),
+            Over(usize),
+        }
+        // What waits for each user, and for which clients. In each list the furthest behind is last.
+        let mut users: HashMap<String, (usize, Vec<(usize, Who)>)> = HashMap::new();
+        let mut last = Vec::new();
+        for (at, rest) in rests.iter().enumerate() {
+            let n = rest.waiting();
+            if rest.goes_last(n) {
+                last.push((n, Who::Over(at)));
+            } else {
+                let user = users.entry(rest.user.clone()).or_default();
+                user.0 += n;
+                user.1.push((n, Who::Over(at)));
+            }
+        }
+        for (id, session) in sessions.iter() {
+            for (n, a) in behind(session) {
+                let user = users.entry(a.identity.clone()).or_default();
+                user.0 += n;
+                user.1.push((n, Who::Live(id.clone(), a.tx.clone())));
+            }
+        }
+        for clients in users.values_mut().map(|u| &mut u.1).chain([&mut last]) {
+            clients.sort_by_key(|(n, _)| *n);
+        }
         let mut left = HashSet::new();
+        let mut gone = HashSet::new();
         while total > MAX_LAGGING_TOTAL {
-            let of_live = live.last().map_or(0, |(n, ..)| *n);
-            let (goes_first, of_rests) = rests.last().map_or((false, 0), Rest::rank);
-            if of_live == 0 || (goes_first && of_rests >= of_live) {
-                let Some(rest) = rests.pop() else { break };
-                total = total.saturating_sub(of_rests);
-                rest.cut(why_cut_off("a session that is over", of_rests));
-            } else if let Some((n, id, queue)) = live.pop() {
-                total = total.saturating_sub(n);
-                if let Some(session) = sessions.get_mut(&id) {
-                    cut_off(session, &queue);
-                    left.insert(id);
+            let with_clients = users.values_mut().filter(|u| !u.1.is_empty());
+            let next = match with_clients.max_by_key(|u| u.0) {
+                Some((sum, clients)) => clients.pop().inspect(|(n, _)| *sum -= n),
+                None => last.pop(),
+            };
+            let Some((n, who)) = next else { break };
+            total = total.saturating_sub(n);
+            match who {
+                Who::Over(at) => {
+                    rests[at].cut(why_cut_off("a session that is over", n));
+                    gone.insert(at);
+                }
+                Who::Live(id, queue) => {
+                    if let Some(session) = sessions.get_mut(&id) {
+                        cut_off(session, &queue);
+                        left.insert(id);
+                    }
                 }
             }
         }
+        let mut at = 0..;
+        rests.retain(|_| at.next().is_some_and(|at| !gone.contains(&at)));
         for id in left {
             broadcast_presence(&sessions[&id], &id, None);
         }
@@ -2437,6 +2467,21 @@ mod tests {
             ids.push(session_with_output(&mgr, output).await);
         }
         (mgr, ids)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_user_with_one_viewer_keeps_it_while_more_waits_for_another_user() {
+        let (mgr, ids) = sessions(2, b"").await;
+        let _ = client(&mgr, &ids[0], 1, "readonly", "bob", 0.0).await;
+        pump(&mgr, &ids[0], 30 * MIB).await;
+        for n in 0..13 {
+            let _ = client(&mgr, &ids[1], 100 + n, "readonly", "carol", 0.0).await;
+        }
+        pump(&mgr, &ids[1], 20 * MIB).await;
+        // The furthest behind, but of a user with little.
+        assert_eq!(attached(&mgr, &ids[0]).await, [1]);
+        let others = attached(&mgr, &ids[1]).await.len();
+        assert!(others > 0 && others < 13, "{others}");
     }
 
     #[tokio::test(start_paused = true)]

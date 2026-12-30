@@ -16,6 +16,9 @@
 ### Fixed
 
 - Rust: when a guest behind a WISP tunnel and its reader both sent much, `wsh-server` could stop carrying either, and after 30 s cut the reader off with "output is missing", although it was reading (#455). The two directions no longer wait for each other. A guest is also told when its reader is gone while output is on its way.
+### Changed
+
+- When more than 256 MiB of output wait on the whole server, both hosts now detach a client of the user for whom the most waits (#440). It was the client that was furthest behind, also when that was the only one of its user, and only briefly slow.
 
 ## 0.74.0 / Rust `rust-v0.40.0` (2026-12-30)
 
