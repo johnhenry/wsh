@@ -32,7 +32,7 @@ import { RpcCreditLink, rpcChannelOfCredit, rpcCreditId } from '../rpc-virtual.m
 import { sealFrame, openFrame, ROLE_TAGS } from '../e2e-frame.mjs';
 import { CHUNK_HARD_CAP_BYTES, inPieces } from '../stream-frame.mjs';
 import { E2EResponder, E2E_FEATURE, E2E_SIGN_FEATURE } from '../e2e-exchange.mjs';
-import { MULTI_OPERATOR_FEATURE } from './relay.mjs';
+import { FLOODED_PEER, MULTI_OPERATOR_FEATURE } from './relay.mjs';
 import { gatewayFeatures, gatewayDatagrams } from './gateway-features.mjs';
 import { GATEWAY_FAIL } from '../gateway-errors.mjs';
 import { GATEWAY_CREDIT_FEATURE, GATEWAY_LOSSLESS_FEATURE, GATEWAY_LISTEN_END_FEATURE } from '../gateway-channel.mjs';
@@ -603,8 +603,9 @@ export function createConnectionFactory(cfg) {
     /** The peer sends without regard to its window, or a session has too much waiting: it is told why, and ended. */
     function refuseInput() {
       if (state.closed) return;
-      reportRefused('bad-request', TOO_MUCH_INPUT);
-      shutdown(TOO_MUCH_INPUT, TOO_MUCH_INPUT);
+      const why = relayHandle && cfg.relay?.operates(relayHandle) ? FLOODED_PEER : TOO_MUCH_INPUT;
+      reportRefused('bad-request', why);
+      shutdown(why, why);
     }
     /** Pass input that came in a message to a channel. */
     function channelInput(channelId, data) {

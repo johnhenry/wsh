@@ -50,6 +50,9 @@ const s = await client.openSession({ type: 'exec', command: 'echo hello' });
   cannot regress a peer. Failures answer an `Error` (the stock client surfaces it
   through `onError`); there is no acknowledgement of success on the wire, so poll
   `listPeers()` (or `server.peerFingerprints()`) if you need to know it landed.
+  A host is listed for as long as its connection is there. One that is lost without a word over WebSocket is noticed by TCP: on `wsh-server` after
+  about 10 minutes, on the Node relay after the system's keepalive time of 2 hours, and on both within about 15 minutes when data was on its way to it (Linux).
+  So a host whose computer sleeps for longer than that has to register again; `wsh agent` does that by itself.
 - **Bridge.** `ReverseConnect` is forwarded to the peer with `from_fingerprint`
   (and `username`) set from the operator's authenticated login, whatever the
   client wrote; the peer's `ReverseAccept`/`Reject` goes back, attributed to the

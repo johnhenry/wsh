@@ -10,6 +10,7 @@ import { spawn } from 'node:child_process';
 import { constants } from 'node:os';
 import { pausing } from './flow.mjs';
 
+const GROUPS = process.platform !== 'win32';
 /** More than a pipe holds: what a shell has written before it ended is not longer. */
 const MAX_IN_A_PIPE = 1024 * 1024;
 /** Pipes that bring nothing for this long, and at most twice as long, are closed when the session is over and the shell is gone. */
@@ -33,6 +34,8 @@ export function spawnRunner({ cwd, env, shell = true } = {}) {
         cwd,
         env: { ...(env ?? process.env), ...io.env },
         stdio: ['pipe', 'pipe', 'pipe'],
+        // A process group of its own, so that a signal reaches what the shell started. On Windows there is none, and it would open a console window.
+        detached: GROUPS,
       });
     } catch (err) {
       writeErr(`wsh: ${err.message}\n`).finally(() => resolve(127));
@@ -52,8 +55,12 @@ export function spawnRunner({ cwd, env, shell = true } = {}) {
     // Settles when the command's pipe has taken it, or when nobody will.
     io.onInput((bytes) => new Promise((done) => { try { proc.stdin.write(bytes, () => done()); } catch { done(); /* exited */ } }));
     io.onInputEnd(() => { try { proc.stdin.end(); } catch { /* exited */ } });
-    io.onSignal((name) => { try { proc.kill(`SIG${name}`); } catch { /* exited or unknown */ } });
-    // The session is over: the shell is told. What it started can outlive it. Once the shell is gone its own output is still read, and then
+    io.onSignal((name) => {
+      // Not after the shell has ended: its number can belong to another program then.
+      if (proc.pid === undefined || proc.exitCode !== null || proc.signalCode !== null) return;
+      try { if (GROUPS) process.kill(-proc.pid, `SIG${name}`); else proc.kill(`SIG${name}`); } catch { /* exited or unknown */ }
+    });
+    // The session is over: the shell is told, not its group. What it started can outlive it. Once the shell is gone its own output is still read, and then
     // the pipes are closed: such a program ends when it writes on, as with ssh, and the host does not read for it for good.
     let closed = false;
     const letGo = () => {

@@ -18,8 +18,19 @@ use tokio_tungstenite::WebSocketStream;
 use tracing::{debug, error, info, warn};
 use wsh_core::{WshError, WshResult};
 
-pub(crate) trait WsIo: AsyncRead + AsyncWrite + Unpin + Send {}
-impl<T> WsIo for T where T: AsyncRead + AsyncWrite + Unpin + Send {}
+pub(crate) trait WsIo: AsyncRead + AsyncWrite + Unpin + Send {
+    /// The TCP socket below, for its options.
+    fn socket(&self) -> Option<socket2::SockRef<'_>> {
+        None
+    }
+}
+impl WsIo for tokio_rustls::server::TlsStream<tokio::net::TcpStream> {
+    fn socket(&self) -> Option<socket2::SockRef<'_>> {
+        Some(socket2::SockRef::from(self.get_ref().0))
+    }
+}
+#[cfg(test)]
+impl WsIo for tokio::io::DuplexStream {}
 
 pub(crate) type BoxedWsIo = Box<dyn WsIo>;
 
@@ -31,6 +42,33 @@ pub struct WebSocketConnection {
     pub remote_addr: SocketAddr,
     /// When the TCP connection was accepted: the clock of the login deadline (wsh #248) starts here.
     pub accepted_at: tokio::time::Instant,
+}
+
+/// How long the connection of a host of the relay is silent before TCP asks whether it is still there, and how long it waits for each of the
+/// [`HOST_PROBES`] answers. The system of the host answers, also while the host itself has much to do: only one that is gone is ended.
+const HOST_SILENT: std::time::Duration = std::time::Duration::from_secs(300);
+const HOST_PROBE_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+const HOST_PROBES: u32 = 5;
+
+impl WebSocketConnection {
+    /// A host that registers is listed for as long as its connection is there: one that is lost without a word is noticed after about
+    /// 10 minutes, not after the system's 2 hours (wsh #452).
+    pub fn notice_its_loss_sooner(&self) {
+        let socket = self.ws_stream.get_ref().socket();
+        if let Some(Err(e)) = socket.as_deref().map(ask_sooner) {
+            debug!(remote = %self.remote_addr, error = %e, "no shorter TCP keepalive");
+        }
+    }
+}
+
+fn ask_sooner(socket: &socket2::Socket) -> std::io::Result<()> {
+    let times = socket2::TcpKeepalive::new()
+        .with_time(HOST_SILENT)
+        .with_interval(HOST_PROBE_EVERY);
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+    let times = times.with_retries(HOST_PROBES);
+    socket.set_tcp_keepalive(&times)
 }
 
 /// A guest's outbound WISP tunnel connection (`/wisp/<fingerprint>`), #38
@@ -314,6 +352,22 @@ fn ws_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
     }
 }
 
+/// The next binary message of the reading half of a WebSocket; `None` at its end. `max_message_size` limits it, and pings are
+/// answered by the library.
+pub async fn ws_next_raw<S>(from: &mut S) -> WshResult<Option<Vec<u8>>>
+where
+    S: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    loop {
+        match from.next().await {
+            Some(Ok(Message::Binary(data))) => return Ok(Some(data.to_vec())),
+            Some(Ok(Message::Close(_))) | None => return Ok(None),
+            Some(Ok(_)) => {}
+            Some(Err(e)) => return Err(WshError::Transport(format!("WS recv failed: {e}"))),
+        }
+    }
+}
+
 /// Receive the next raw binary WebSocket message, to be fed to
 /// `QMuxConnection::receive_bytes`.
 ///
@@ -419,5 +473,24 @@ mod route_tests {
             }
             _ => panic!("expected WispConnect route"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_registered_host_that_is_gone_is_noticed_after_ten_minutes() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let socket = socket2::SockRef::from(&stream);
+        ask_sooner(&socket).unwrap();
+        assert!(socket.keepalive().unwrap());
+        let silent = socket.tcp_keepalive_time().unwrap();
+        let probes =
+            socket.tcp_keepalive_interval().unwrap() * socket.tcp_keepalive_retries().unwrap();
+        assert_eq!((silent + probes).as_secs(), 600);
     }
 }

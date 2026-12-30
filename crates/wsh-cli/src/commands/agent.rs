@@ -12,7 +12,6 @@ use tokio::time::sleep;
 use tracing::warn;
 use wsh_client::{auth, KeyStore};
 use wsh_core::fingerprint;
-use wsh_core::messages::{Envelope, MsgType, Payload};
 
 use crate::commands::common::{connect_client, resolve_target};
 use crate::commands::reverse_host::{
@@ -215,17 +214,14 @@ pub async fn run(
             .await
             .expect("relay message receiver already taken");
 
-        let register = Envelope {
-            msg_type: MsgType::ReverseRegister,
-            payload: Payload::ReverseRegister(options.reverse_register_payload(
-                resolved.user.clone(),
-                public_key.clone(),
-                &signing_key,
-            )),
-        };
+        let registration = options.reverse_register_payload(
+            resolved.user.clone(),
+            public_key.clone(),
+            &signing_key,
+        );
 
         if let Err(err) = client
-            .send_fire_and_forget(register)
+            .register_reverse_host(registration)
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))
         {

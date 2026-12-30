@@ -6,6 +6,35 @@
 
 - Rust: `wsh`, `wsh-client` and `wsh-server` set TCP_NODELAY on the connection under a WebSocket (#504). When both ends have this version, much input took about a third less time over a link with a delay of 10 ms each way.
 
+## 0.75.0 / Rust `rust-v0.41.0` (2026-12-30)
+
+### Upgrading
+
+- **Rust, if you run a relay:** start it with `wsh-server --enable-relay` (#444). Until now a server without the option relayed too; the option only decided what it advertised. Without it now:
+  - hosts cannot register: `wsh reverse` ends with "relay is not enabled on this server", and `wsh agent run` logs it and tries again. A `wsh` up to `rust-v0.40.0` logs it too, but still says "Registered as peer" and goes on waiting;
+  - lists of hosts are empty, and connecting to a host is refused with the same reason;
+  - `wsh-server` logs "relay request refused", and the first time also "this server is not a relay: ... start it with --enable-relay".
+
+  This applies over WebSocket and WebTransport. The option exists in older versions too, so it can be added before the upgrade.
+
+- npm host: a command of the default `exec` runner has a process group and session of its own (not on Windows). Ctrl-C in the terminal of the host therefore no longer goes to the commands that run. To end them with the host, call `server.close()` on SIGINT, which sends SIGTERM to the shell of each.
+- npm: a range such as `^0.74.0` does not accept 0.75.0. Change it to `^0.75.0`.
+
+### Changed
+
+- When more than 256 MiB of output wait on the whole server, both hosts now detach a client of the user for whom the most waits (#440). It was the client that was furthest behind, also when that was the only one of its user, and only briefly slow.
+- Rust: on a session that 64 clients are attached to, 7 of the 8 further places are for all clients of the owner, also those that only watch; the last one stays free for a client that may type (#441).
+
+### Fixed
+
+- npm host: a signal for a command also reaches the programs that its shell started, as with `wsh-server` (#486). Where the shell started a program as a child, only the shell ended, and the program went on without knowing.
+- End-to-end encrypted sessions in JS (#482): a write that was under way when an earlier one failed is refused as well. It resolved, although the host took nothing after the failed one. Every write after a failed one now says so in the same words, with the first error as its `cause`, also where small writes are gathered.
+- An operator that sends more over the JavaScript relay than its host takes in is told that, not that input waits for a program (#442).
+- Rust: when a guest behind a WISP tunnel and its reader both sent much, `wsh-server` could stop carrying either, and after 30 s cut the reader off with "output is missing", although it was reading (#455). The two directions no longer wait for each other. A guest is also told when its reader is gone while output is on its way.
+- Rust: `wsh reverse` says "Registered as peer" once the relay has registered the host, and ends with the relay's reason when it refuses. `wsh agent run` reports the refusal and tries again later. New in `wsh-client`: `register_reverse_host()` (#499).
+- Rust: `wsh-server` without `--enable-relay` refuses relay requests as the Node host does: "relay is not enabled on this server", and an empty list of hosts (#444).
+- Rust: a host that is connected to the relay over WebSocket and is lost without a word leaves the list after about 10 minutes, not after 2 hours (#452). When data was on its way to it, it is TCP that gives up, on Linux after about 15 minutes.
+
 ## 0.74.0 / Rust `rust-v0.40.0` (2026-12-30)
 
 ### Upgrading
@@ -237,8 +266,8 @@ This release is about the Rust side. In the npm package only the docs and the te
   public, and one wider than `64:ff9b:1::/48` (local-use NAT64) opens no address in that. This holds for those Rust rules and for `allow` (and an `allowPrivate` list) of the Node gateway and `@johnhenry/wsh/address-guard`. **To reach such
   an address, name a block inside that prefix.** `spec/address-rules.vectors.json` has the cases, for both.
 - An IPv4-mapped address with a prefix below /96, such as `::ffff:10.0.0.0/8`, is refused as a rule, with a message that names what was probably meant (`10.0.0.0/8` or
-  `::ffff:10.0.0.0/104`). In Node it matched nothing; in Rust it was the IPv6 block around that notation (`::/8`), so `::1` was in it. **An `allow`, `deny`, `allowPrivate`
-  or `http-fetch` operator list with one now throws at start, `--relay-gateway-allow` and `--dynamic-allow` refuse it, and `wsh-server` logs and ignores it. Correct the
+  `::ffff:10.0.0.0/104`). In Node it matched nothing; in Rust it was the IPv6 block around that notation (`::/8`), so `::1` was in it. **`gateway.allowPrivate` of `createWshServer`, `allow` and `deny` of `checkAddress`
+  and `allow` of `createHttpFetchOperator` throw with one in it, `--relay-gateway-allow` and `--dynamic-allow` refuse it, and `wsh-server` logs and ignores it. Correct the
   rule.** `parseCidr` gives null for it.
 - Wisp core (`createWispServer`, `createWispRelay`, `wsh-wisp`): more of what one client can make a relay hold has a limit. Clients that follow the protocol and read
   what they are sent are served as before. Plan about 9 MiB for a connection whose destinations do not read (twice that where the carrier can pause).

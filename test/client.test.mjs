@@ -1576,6 +1576,36 @@ describe('WshSession E2E guards, at the level that chooses the arguments', () =>
     assert.deepEqual(got, ['with a new key']);
   });
 
+  it('a write that was sent after one that fails late is refused too (#482)', async () => {
+    const answers = [];
+    const { a } = await linkedPair('sess-late', () => new Promise((resolve, reject) => { answers.push({ resolve, reject }); }));
+    const writes = Promise.allSettled([a.write('one'), a.write('two'), a.write('three')]);
+    while (answers.length < 3) await settle();
+    answers[0].resolve();
+    answers[2].resolve();
+    await settle();
+    answers[1].reject(new Error('gone'));
+    const [one, two, three] = await writes;
+    assert.equal(one.status, 'fulfilled');
+    assert.equal(two.reason?.message, 'gone');
+    assert.match(three.reason?.message ?? '', /an earlier write .* failed/);
+    assert.equal(three.reason.cause, two.reason);
+  });
+
+  it('writes that are gathered say the same after a failed one (#482)', async () => {
+    const { WshSession } = await import('../src/session.mjs');
+    const session = new WshSession({ sendControl: async () => {} }, 1, {}, 'exec', { dataMode: 'stream', sessionId: 'sess-gathered' });
+    session._bind(new ReadableStream(), new WritableStream({ write() { throw new Error('gone'); } }));
+    session.enableE2E(await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']), { role: 'initiator' });
+    const large = () => session.write(new Uint8Array(300_000));
+    const results = await Promise.allSettled([large(), large(), session.write('small')]);
+    assert.equal(results[0].reason.message, 'gone');
+    for (const reason of [results[1].reason, results[2].reason, await large().catch((e) => e), await session.write('small').catch((e) => e)]) {
+      assert.match(reason.message, /an earlier write .* failed/);
+      assert.equal(reason.cause.message, 'gone');
+    }
+  });
+
   it('something that is no data is refused by itself: the writes after it arrive', async () => {
     const { a, wire } = await linkedPair();
     await assert.rejects(a.write(42), TypeError);
