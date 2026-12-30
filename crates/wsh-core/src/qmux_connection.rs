@@ -271,6 +271,30 @@ enum Room {
     InPart,
 }
 
+/// What tells the peer that a message of `needed` bytes waits, once for each limit.
+fn blocked_frames(
+    inner: &mut Inner,
+    stream_id: u64,
+    needed: i64,
+) -> Result<Vec<Vec<u8>>, QMuxError> {
+    let mut blocked = Vec::new();
+    if let Some(stream) = inner.streams.get_mut(&stream_id) {
+        let limit = (stream.send_taken as i64 + stream.send_window).max(0) as u64;
+        if needed > stream.send_window && stream.blocked_at != Some(limit) {
+            stream.blocked_at = Some(limit);
+            blocked.push(encode_stream_data_blocked(stream_id, limit)?);
+        }
+    }
+    let taken = inner.conn_send_taken as i64;
+    if needed > inner.conn_send_window && inner.last_data_blocked_at != taken {
+        inner.last_data_blocked_at = taken;
+        blocked.push(encode_data_blocked(
+            (taken + inner.conn_send_window).max(0) as u64,
+        )?);
+    }
+    Ok(blocked)
+}
+
 pub struct QMuxConnection {
     inner: Mutex<Inner>,
     send: Box<dyn Fn(&[u8]) + Send + Sync>,
@@ -489,6 +513,51 @@ impl QMuxConnection {
         }
     }
 
+    /// Wait until a message of `least` bytes would leave `spare` bytes of room, and say how large one may be that does. `None`: the
+    /// peer gives so little at a time that waiting for it could be for ever.
+    pub async fn room_for_message(
+        &self,
+        stream_id: u64,
+        least: usize,
+        spare: usize,
+    ) -> Result<Option<usize>, QMuxError> {
+        let needed = (least + spare) as i64;
+        loop {
+            let notified = self.send_notify.notified();
+            let blocked = {
+                let mut inner = self.inner.lock().unwrap();
+                if inner.closed {
+                    return Err(closed_while_waiting());
+                }
+                let (conn_window, conn_room) = (inner.conn_send_window, inner.conn_send_room);
+                let stream = inner.streams.get(&stream_id).ok_or_else(|| {
+                    QMuxError::new(
+                        ErrorCode::InternalError,
+                        format!("write to unknown stream {stream_id}"),
+                    )
+                })?;
+                let window = stream.send_window.min(conn_window);
+                // As in `take_room`. A stream that takes no more says so when the message is written.
+                if needed > stream.send_room.min(conn_room) / 2
+                    || matches!(
+                        stream.send_state,
+                        SendState::ResetSent | SendState::DataSent
+                    )
+                {
+                    return Ok(None);
+                }
+                if needed <= window && !stream.in_part {
+                    return Ok(Some(window as usize - spare));
+                }
+                blocked_frames(&mut inner, stream_id, needed)?
+            };
+            for frame in blocked {
+                (self.send)(&encode_record(&frame)?);
+            }
+            notified.await;
+        }
+    }
+
     fn take_room(&self, stream_id: u64, bytes: usize, spare: usize) -> Result<Room, QMuxError> {
         let mut inner = self.inner.lock().unwrap();
         if inner.closed {
@@ -520,17 +589,7 @@ impl QMuxConnection {
             return Ok(Room::InPart);
         }
         if needed > stream.send_window.min(conn_window) {
-            let mut blocked = Vec::new();
-            let limit = (stream.send_taken as i64 + stream.send_window).max(0) as u64;
-            if needed > stream.send_window && stream.blocked_at != Some(limit) {
-                stream.blocked_at = Some(limit);
-                blocked.push(encode_stream_data_blocked(stream_id, limit)?);
-            }
-            let taken = inner.conn_send_taken as i64;
-            if needed > conn_window && inner.last_data_blocked_at != taken {
-                inner.last_data_blocked_at = taken;
-                blocked.push(encode_data_blocked((taken + conn_window).max(0) as u64)?);
-            }
+            let blocked = blocked_frames(&mut inner, stream_id, needed)?;
             return Ok(Room::Wait(blocked));
         }
         stream.send_state = SendState::Send;
@@ -1680,6 +1739,13 @@ mod tests {
             .await
             .expect("has room now")
             .unwrap();
+        // How large a message may be that leaves the spare room, and none at all where the peer never gives that much.
+        let used = 1_100_000 + 3;
+        let left = 2 * DEFAULT_INITIAL_MAX_STREAM_DATA as usize - used;
+        let room = q.room_for_message(id, 1000, 4096).await.unwrap();
+        assert_eq!(room, Some(left - 4096));
+        let never = q.room_for_message(id, 3_000_000, 4096).await.unwrap();
+        assert_eq!(never, None);
         // More than the peer ever gives at a time: it goes out in parts, and what comes after it waits for its end.
         let (first, second) = (q.clone(), q.clone());
         let huge =
