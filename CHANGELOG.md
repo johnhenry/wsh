@@ -26,6 +26,7 @@
 - Rust: a session that the host refused to open after it had opened another one on the same connection fails at once with the host's reason, and so does a refused detach after one that worked. The refusal went to the earlier request, and `wsh-client` waited 30 s.
 - Rust: `wsh-server` that was stopped closed its connections right after the `Shutdown`, which did not always arrive: `wsh -N` then ended with 1 and "the connection to the host was lost", not with 3 (#478). It waits until each client has it now, for up to 1 s.
 - Rust: `wsh` and `wsh-client` notice over WebSocket that the host has gone silent, for example when the network drops the connection without a word (#471). They ask every 10 s and give the connection up after 30 to 40 s without an answer, as over WebTransport. With much input under way it takes longer, up to about 11 minutes. They waited for ever. Through a relay, only a silent relay is noticed, not a silent host behind it. A host that is slow to read the input is not affected.
+- JS and Rust, over WebSocket: a sender could go over what the other side allows, when new room arrived just as it was about to send, and the other side then closed the connection (#491). It was seen as `wsh` ending with status 255 and "control channel closed", in a large input for a command that starts to read after a pause.
 
 ## 0.73.2 / Rust `rust-v0.39.1` (2026-12-30)
 
