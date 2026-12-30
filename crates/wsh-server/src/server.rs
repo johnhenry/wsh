@@ -41,7 +41,7 @@ const MAX_RELAY_FORWARD_BYTES: usize = 8 * 1024 * 1024;
 const WISP_GUEST_PING: std::time::Duration =
     std::time::Duration::from_millis(if cfg!(test) { 200 } else { 30_000 });
 
-use futures_util::SinkExt;
+use futures_util::{SinkExt, StreamExt};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
