@@ -7,6 +7,8 @@ import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, rmSync, readFileSync, writeFileSync, existsSync, openSync, closeSync } from 'node:fs';
 import { tmpdir, userInfo } from 'node:os';
+import net from 'node:net';
+import dgram from 'node:dgram';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -16,6 +18,53 @@ const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..
 const WSH_BIN = process.env.WSH_BIN || path.join(REPO_ROOT, 'target', 'release', 'wsh');
 const SERVER_BIN = process.env.WSH_SERVER_BIN || path.join(REPO_ROOT, 'target', 'release', 'wsh-server');
 
+/** Reads its input at `rate` bytes a second; hears SIGTERM and goes on, or (`handle`) ends with 7. */
+const READER = `
+const [rate, mode] = [Number(process.argv[2]), process.argv[3]];
+let n = 0;
+process.on('SIGTERM', () => { if (mode === 'handle') { process.stdout.write('heard it after ' + n + '\\n', () => process.exit(7)); } });
+process.stdout.write('ready\\n');
+for await (const d of process.stdin) { n += d.length; await new Promise((r) => setTimeout(r, d.length / rate * 1000)); }
+console.log('read all ' + n);
+`;
+
+/** A link of `rate` bytes a second each way to `port` on this machine, for TCP (ws) or UDP (wt). */
+async function limitedLink(transport, port, rate) {
+  const closers = [];
+  /** Passes things on in order, each after the time it takes. `size` waits at most, or more is refused (UDP: lost). */
+  const lane = () => {
+    let free = 0; let waiting = 0;
+    return (bytes, deliver) => {
+      const now = performance.now();
+      if (transport === 'wt' && waiting > 256 * 1024) return;
+      free = Math.max(free, now) + bytes.length / rate * 1000;
+      waiting += bytes.length;
+      setTimeout(() => { waiting -= bytes.length; deliver(bytes); }, free - now + 10);
+    };
+  };
+  if (transport === 'ws') {
+    const server = net.createServer((near) => {
+      const far = net.connect(port, '127.0.0.1');
+      for (const [from, to] of [[near, far], [far, near]]) {
+        const pass = lane();
+        from.on('data', (d) => { from.pause(); pass(d, () => { if (!to.destroyed) to.write(d); from.resume(); }); });
+        from.on('error', () => {}); from.on('close', () => setTimeout(() => to.destroy(), 100));
+        closers.push(() => from.destroy());
+      }
+    });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    closers.push(() => server.close());
+    return { port: server.address().port, close: () => closers.forEach((f) => f()) };
+  }
+  const near = dgram.createSocket('udp4'); const far = dgram.createSocket('udp4');
+  let client; let open = true;
+  const [there, back] = [lane(), lane()];
+  near.on('message', (d, from) => { client = from.port; there(d, () => open && far.send(d, port, '127.0.0.1')); });
+  far.on('message', (d) => back(d, () => open && near.send(d, client, '127.0.0.1')));
+  await Promise.all([near, far].map((s) => new Promise((r) => s.bind(0, '127.0.0.1', r))));
+  return { port: near.address().port, close: () => { open = false; near.close(); far.close(); } };
+}
+
 describe('signals end the Rust wsh (#471)', { skip: process.platform === 'win32' && 'POSIX signals' }, () => {
   let home; let authorizedKeys;
   before(() => {
@@ -24,11 +73,12 @@ describe('signals end the Rust wsh (#471)', { skip: process.platform === 'win32'
     execFileSync(WSH_BIN, ['keygen', 'default'], { env: { PATH: process.env.PATH, HOME: home }, stdio: 'ignore' });
     authorizedKeys = readFileSync(path.join(home, '.wsh', 'keys', 'default.pub'), 'utf8');
     writeFileSync(path.join(home, 'much'), Buffer.alloc(20_000_000, 'x'));
+    writeFileSync(path.join(home, 'reader.mjs'), READER);
   });
   after(() => { if (home) rmSync(home, { recursive: true, force: true }); });
 
-  /** `wsh` with `input` ('much', 'little') runs `command`; `fn` gets it once the command has printed "ready". */
-  async function running(transport, input, command, fn) {
+  /** `wsh` with `input` ('much', 'little') runs `command`, over a link of `rate` if there is one; `fn` gets it once the command has printed "ready". */
+  async function running(transport, input, command, fn, rate) {
     const dir = mkdtempSync(path.join(home, 'server-'));
     mkdirSync(path.join(dir, '.wsh'), { mode: 0o700 });
     writeFileSync(path.join(dir, '.wsh', 'authorized_keys'), authorizedKeys, { mode: 0o600 });
@@ -36,22 +86,23 @@ describe('signals end the Rust wsh (#471)', { skip: process.platform === 'win32'
     writeFileSync(path.join(dir, 'cert.pem'), cert.cert);
     writeFileSync(path.join(dir, 'key.pem'), cert.privKey, { mode: 0o600 });
     const server = spawn(SERVER_BIN, ['--port', '0', '--cert', path.join(dir, 'cert.pem'), '--key', path.join(dir, 'key.pem')], { env: { ...process.env, HOME: dir, USERPROFILE: dir }, stdio: ['ignore', 'pipe', 'pipe'] });
-    let client; let stdin;
+    let client; let stdin; let link;
     try {
-      const port = await new Promise((resolve, reject) => {
+      let port = await new Promise((resolve, reject) => {
         let log = '';
         const more = (d) => { log += d; const m = /listening on [^\s]*:(\d+)/.exec(log.replace(/\x1b\[[0-9;]*m/g, '')); if (m) resolve(m[1]); };
         server.stdout.on('data', more); server.stderr.on('data', more);
         server.once('exit', () => reject(new Error(`wsh-server did not start: ${log}`)));
       });
+      if (rate) { link = await limitedLink(transport, Number(port), rate); port = String(link.port); }
       stdin = input === 'much' ? openSync(path.join(home, 'much'), 'r') : null;
       client = spawn(WSH_BIN, ['--accept-new-host-key', '-t', transport, ...(transport === 'wt' ? ['--cert-hash', cert.hashHex] : []), '-p', port, `${userInfo().username}@127.0.0.1`, command], {
         env: { PATH: process.env.PATH, HOME: home, USER: 'tester', TERM: 'xterm', SSL_CERT_FILE: path.join(dir, 'cert.pem') }, stdio: [stdin ?? 'pipe', 'pipe', 'pipe'],
       });
-      const seen = { bytes: 0, stderr: '' };
+      const seen = { bytes: 0, last: '', stderr: '' };
       let ready;
       const started = new Promise((r) => { ready = r; });
-      client.stdout.on('data', (d) => { if (!seen.bytes) ready(); seen.bytes += d.length; });
+      client.stdout.on('data', (d) => { if (!seen.bytes) ready(); seen.bytes += d.length; seen.last = (seen.last + d.subarray(-200).toString()).slice(-200); });
       client.stderr.on('data', (d) => { seen.stderr += d; });
       const ended = new Promise((r) => client.once('close', (code, signal) => r(code ?? signal)));
       await Promise.race([started, ended.then((how) => assert.fail(`wsh ended first (${how}): ${seen.stderr}`))]);
@@ -60,6 +111,7 @@ describe('signals end the Rust wsh (#471)', { skip: process.platform === 'win32'
     } finally {
       client?.kill('SIGKILL');
       server.kill('SIGKILL');
+      link?.close();
       if (stdin) closeSync(stdin);
     }
   }
@@ -69,7 +121,7 @@ describe('signals end the Rust wsh (#471)', { skip: process.platform === 'win32'
       it(`${transport}: ${signal} while the command does not read its input: once is enough, twice is at once`, async () => {
         await running(transport, 'much', 'echo ready; exec sleep 60', async ({ client, within, seen }) => {
           client.kill(signal);
-          assert.equal(await within(12_000), status, seen.stderr);
+          assert.equal(await within(15_000), status, seen.stderr);
           assert.match(seen.stderr, new RegExp(`the host does not take the ${signal}: disconnecting`));
         });
         await running(transport, 'much', 'echo ready; exec sleep 60', async ({ client, within, seen }) => {
@@ -87,13 +139,38 @@ describe('signals end the Rust wsh (#471)', { skip: process.platform === 'win32'
         client.kill('SIGTERM');
         assert.equal(await within(14_000), 143, seen.stderr);
       });
+      // Input that goes on coming does not keep it.
+      await running(transport, 'little', 'echo ready; cat', async ({ client, server, within, seen }) => {
+        server.kill('SIGSTOP');
+        const drip = setInterval(() => client.stdin.write('x'), 100);
+        client.stdin.on('error', () => {});
+        client.kill('SIGTERM');
+        try { assert.equal(await within(14_000), 143, seen.stderr); } finally { clearInterval(drip); }
+      });
+    });
+
+    it(`${transport}: a command that reads its input slowly is not cut off after one signal`, async () => {
+      const reader = (rate, mode) => `exec '${process.execPath}' '${path.join(home, 'reader.mjs')}' ${rate} ${mode}`;
+      const cases = [[800_000, 2_000_000], [2_000_000, 1_000_000]]; // the command is slow; the link is
+      await Promise.all(cases.flatMap(([rate, link]) => [
+        running(transport, 'much', reader(rate, 'ignore'), async ({ client, within, seen }) => {
+          client.kill('SIGTERM');
+          assert.equal(await within(90_000), 0, seen.stderr);
+          assert.match(seen.last, /read all 20000000/);
+        }, link),
+        running(transport, 'much', reader(rate, 'handle'), async ({ client, within, seen }) => {
+          client.kill('SIGTERM');
+          assert.equal(await within(90_000), 7, seen.stderr);
+          assert.match(seen.last, /heard it after/);
+        }, link),
+      ]));
     });
 
     it(`${transport}: a command that ignores the signal goes on, and its output is not cut while it waits for its reader`, async () => {
       await running(transport, 'little', 'trap "" TERM; echo ready; sleep 1; head -c 8000000 /dev/zero; exec cat', async ({ client, within, seen }) => {
         client.stdout.pause();
         client.kill('SIGTERM');
-        assert.equal(await within(12_000), 'still there', seen.stderr);
+        assert.equal(await within(15_000), 'still there', seen.stderr);
         client.stdout.resume();
         client.stdin.end();
         assert.equal(await within(10_000), 0, seen.stderr);

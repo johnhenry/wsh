@@ -42,9 +42,10 @@ const EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// How long a command whose output nobody takes has to end.
 const HANG_UP_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// How long the host has to take a signal.
+/// How long nothing may move before we leave after a signal that the host has not taken. Hosts give room for input in steps of up to
+/// 512 KiB, so a command that reads less than that in this time counts as one that does not read.
 #[cfg(unix)]
-const SIGNAL_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+const SIGNAL_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// How long the end of a session has to be sent when we leave after a signal.
 #[cfg(unix)]
@@ -304,8 +305,8 @@ fn forward_stdin(session: Arc<WshSession>) {
 
 /// Pass SIGINT, SIGTERM and SIGHUP to the remote command instead of dying with them.
 /// The same signal twice means the user wants out and the command is not listening:
-/// leave, with the conventional 128 + signal status. The same after one signal that the host does not take: it is gone, or has no room for the
-/// input that waits before the signal.
+/// leave, with the conventional 128 + signal status. The same after one signal that the host does not take while nothing moves: it is gone, or the
+/// command does not read the input that waits before the signal.
 #[cfg(unix)]
 fn forward_signals(session: Arc<WshSession>, client: Arc<wsh_client::WshClient>) {
     use tokio::signal::unix::{signal, SignalKind};
@@ -332,26 +333,23 @@ fn forward_signals(session: Arc<WshSession>, client: Arc<wsh_client::WshClient>)
                 let session = session.clone();
                 let client = client.clone();
                 tokio::spawn(async move {
-                    let sent = async {
+                    let taken = async {
                         if let Err(e) = session.signal(name).await {
                             debug!("forwarding {name} failed: {e}");
-                            return false;
+                            return;
                         }
                         say!("wsh: {name} sent to the remote command (again to disconnect)");
-                        true
+                        // The answer comes once the host has come to the signal.
+                        client.answers(std::time::Duration::MAX).await;
                     };
-                    match tokio::time::timeout(SIGNAL_WAIT, sent).await {
-                        Ok(true) => {
-                            if host_takes_what_we_send(&client).await {
-                                return;
-                            }
+                    tokio::select! {
+                        // It has it, or the connection is over, and `run` says how.
+                        () = taken => {}
+                        () = nothing_moves(&client) => {
+                            say!("wsh: the host does not take the {name}: disconnecting");
+                            leave(&session, 128 + number).await;
                         }
-                        // The session is over, and `run` says how.
-                        Ok(false) => return,
-                        Err(_) => {}
                     }
-                    say!("wsh: the host does not take the {name}: disconnecting");
-                    leave(&session, 128 + number).await;
                 });
             }
         });
@@ -361,17 +359,19 @@ fn forward_signals(session: Arc<WshSession>, client: Arc<wsh_client::WshClient>)
 #[cfg(not(unix))]
 fn forward_signals(_session: Arc<WshSession>, _client: Arc<wsh_client::WshClient>) {}
 
-/// Whether the host has come to what was sent so far. Its answer comes behind the output, which can take long, or wait for our own reader.
+/// Resolves once nothing has moved for [`SIGNAL_WAIT`]: the host gave no room for more input, and there was no output, nor any that waits for
+/// our own reader. What we send does not count, so input that comes in drips does not keep us with a host that is gone.
 #[cfg(unix)]
-async fn host_takes_what_we_send(client: &wsh_client::WshClient) -> bool {
-    loop {
-        let before = OUTPUT_STEPS.load(Ordering::Relaxed);
-        if client.answers(SIGNAL_WAIT).await {
-            return true;
-        }
-        let after = OUTPUT_STEPS.load(Ordering::Relaxed);
-        if before == after && after % 2 == 0 {
-            return false;
+async fn nothing_moves(client: &wsh_client::WshClient) {
+    let signs = || (OUTPUT_STEPS.load(Ordering::Relaxed), client.room_given());
+    let mut last = signs();
+    let mut since = tokio::time::Instant::now();
+    while since.elapsed() < SIGNAL_WAIT {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        let now = signs();
+        if now != last || now.0 % 2 == 1 {
+            last = now;
+            since = tokio::time::Instant::now();
         }
     }
 }

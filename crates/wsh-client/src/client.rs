@@ -377,6 +377,7 @@ pub struct WshClient {
     login_key: Option<ed25519_dalek::SigningKey>,
     /// Opens data streams without the transport lock (the dispatch loop holds it while it waits).
     stream_opener: Option<crate::transport::StreamOpener>,
+    room_given: Option<crate::transport::RoomGiven>,
 }
 
 /// Opens connections through the host and listens on it; cheap to clone, usable from any task.
@@ -557,6 +558,7 @@ impl WshClient {
                 Err(_) => return Err(WshError::Timeout),
             };
         let stream_opener = transport.stream_opener();
+        let room_given = transport.room_given();
         let transport = Arc::new(Mutex::new(transport));
 
         let (control_action_tx, control_action_rx) = mpsc::channel::<ControlAction>(256);
@@ -601,6 +603,7 @@ impl WshClient {
             host_key_newly_pinned: false,
             channel_binding_kinds: Vec::new(),
             stream_opener,
+            room_given,
         };
 
         // Perform handshake with timeout
@@ -770,6 +773,12 @@ impl WshClient {
                 && answered.wait_for(|last| *last >= id).await.is_ok()
         };
         time::timeout(wait, asked).await.unwrap_or(false)
+    }
+
+    /// How often the host gave us room for more input. It does that for input it has taken: while this grows, the host is there and input moves,
+    /// however slowly. What we send does not count.
+    pub fn room_given(&self) -> u64 {
+        self.room_given.as_ref().map_or(0, |room| room.count())
     }
 
     /// Take the reverse-connect receiver for handling incoming connections.
@@ -3917,6 +3926,7 @@ mod tests {
             host_key_newly_pinned: false,
             channel_binding_kinds: Vec::new(),
             stream_opener: None,
+            room_given: None,
             gateway: Default::default(),
         };
 
@@ -4023,6 +4033,7 @@ mod tests {
             host_key_newly_pinned: false,
             channel_binding_kinds: Vec::new(),
             stream_opener: None,
+            room_given: None,
             gateway: Default::default(),
         };
 

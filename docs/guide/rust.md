@@ -31,7 +31,7 @@ wsh --tty alice@host top                      # a terminal for the command
 stdout and stderr stay separate where the host offers `exec-pipes`, and the
 exit status is the command's. SIGINT, SIGTERM and SIGHUP are forwarded to the
 command; the same signal twice disconnects, and so does one that the host
-does not take within a few seconds. A plain `ws://` URL is accepted
+does not take while nothing moves for 10 s. A plain `ws://` URL is accepted
 only for a loopback host.
 
 Other subcommands: `connect` (an interactive shell), `scp`, `sftp`, `ls`,

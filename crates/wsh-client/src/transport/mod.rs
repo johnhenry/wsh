@@ -85,7 +85,34 @@ impl ControlWriter {
     }
 }
 
+/// Tells how often the host gave us room for more input, see [`WshClient::room_given`](crate::WshClient::room_given).
+pub(crate) enum RoomGiven {
+    WebSocket(std::sync::Arc<wsh_core::qmux_connection::QMuxConnection>),
+    WebTransport(wtransport::Connection),
+}
+
+impl RoomGiven {
+    pub(crate) fn count(&self) -> u64 {
+        match self {
+            Self::WebSocket(qmux) => qmux.room_given(),
+            Self::WebTransport(connection) => {
+                let frames = connection.quic_connection().stats().frame_rx;
+                frames.max_data + frames.max_stream_data
+            }
+        }
+    }
+}
+
 impl AnyTransport {
+    pub(crate) fn room_given(&self) -> Option<RoomGiven> {
+        match self {
+            Self::WebSocket(s) => Some(RoomGiven::WebSocket(s.control_writer().0)),
+            Self::WebTransport(s) => Some(RoomGiven::WebTransport(s.connection())),
+            #[cfg(test)]
+            Self::Test(_) => None,
+        }
+    }
+
     /// What writes to the control stream without the transport itself, so that a write that waits for room does not keep
     /// anybody from reading. `None`: write through the transport.
     pub(crate) fn control_writer(&self) -> Option<ControlWriter> {

@@ -183,6 +183,8 @@ struct Inner {
     // Connection-level flow control (send side: bytes *we* may still send)
     conn_send_offset: u64,
     conn_send_window: i64,
+    /// How often the peer gave us more room.
+    room_given: u64,
     /// Last conn_send_offset a DATA_BLOCKED was announced for, to avoid duplicates.
     last_data_blocked_at: i64,
 
@@ -270,6 +272,7 @@ impl QMuxConnection {
             closed: false,
             conn_send_offset: 0,
             conn_send_window: config.initial_max_data as i64,
+            room_given: 0,
             last_data_blocked_at: -1,
             conn_recv_buffered_up_to: 0,
             conn_recv_window: config.initial_max_data,
@@ -290,6 +293,12 @@ impl QMuxConnection {
             send_notify: Notify::new(),
             stream_open_notify: Notify::new(),
         }
+    }
+
+    /// How often the peer gave us room for more data, on a stream or the connection. It does that only for what it has taken, so this
+    /// grows as long as it takes something, whatever we send.
+    pub fn room_given(&self) -> u64 {
+        self.inner.lock().unwrap().room_given
     }
 
     // ── Handshake / stream lifecycle ────────────────────────────────
@@ -796,6 +805,7 @@ impl QMuxConnection {
                 let new_window = max_data as i64 - inner.conn_send_offset as i64;
                 if new_window > inner.conn_send_window {
                     inner.conn_send_window = new_window;
+                    inner.room_given += 1;
                     drop(inner);
                     self.send_notify.notify_waiters();
                 }
@@ -809,6 +819,7 @@ impl QMuxConnection {
                     let new_window = max_stream_data as i64 - s.send_offset as i64;
                     if new_window > s.send_window {
                         s.send_window = new_window;
+                        inner.room_given += 1;
                         drop(inner);
                         self.send_notify.notify_waiters();
                     }

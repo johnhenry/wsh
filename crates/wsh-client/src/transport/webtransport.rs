@@ -457,6 +457,10 @@ impl TransportSession for WebTransportSession {
 
 impl WebTransportSession {
     /// See [`AnyTransport::control_writer`](super::AnyTransport::control_writer).
+    pub(crate) fn connection(&self) -> Connection {
+        self.connection.clone()
+    }
+
     pub(crate) fn control_writer(&self) -> ControlSend {
         self.control_send.clone()
     }
