@@ -1167,11 +1167,7 @@ impl WshServer {
                 // Only now can the client learn the channel id (the Presence is
                 // still queued, undelivered), so everything is routable by then.
                 let error_channel = ctx.hears_channel.then_some(channel_id);
-                Self::spawn_attachment_forwarder(
-                    att_rx,
-                    ctx.peer_tx.clone(),
-                    error_channel,
-                );
+                Self::spawn_attachment_forwarder(att_rx, ctx.peer_tx.clone(), error_channel);
                 info!(
                     session_id,
                     channel_id,
