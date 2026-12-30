@@ -357,14 +357,13 @@ where
     /// session close and once `max_delay_ms` elapses since the first
     /// buffered byte of the current batch).
     pub async fn flush(&self) -> WshResult<()> {
-        let merged = {
-            let mut state = self.state.lock().await;
-            state.batch_started_at = None;
-            if state.pending.is_empty() {
-                return Ok(());
-            }
-            std::mem::take(&mut state.pending)
-        };
+        // Held while the batch is sent: another one must not overtake it.
+        let mut state = self.state.lock().await;
+        state.batch_started_at = None;
+        if state.pending.is_empty() {
+            return Ok(());
+        }
+        let merged = std::mem::take(&mut state.pending);
         (self.on_flush)(merged).await
     }
 

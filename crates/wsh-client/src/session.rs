@@ -191,19 +191,27 @@ struct E2eState {
     /// `#e2eRecvRoleTag` and as a hook for future stricter validation.
     #[allow(dead_code)]
     recv_role: RoleTag,
-    /// Next monotonic send counter (0, 1, 2, ...). Incremented by
-    /// `write()` on every seal. `Arc`-wrapped (rather than a bare
-    /// `AtomicU64`) so a stream-mode session's `WriteCoalescer` flush
-    /// closure -- which can't borrow `&self` (see `StreamFlushFn`) -- can
-    /// share the exact same counter instance the direct/non-coalesced path
-    /// uses.
-    send_counter: Arc<AtomicU64>,
+    /// Whose turn it is to send, and under which counter. `Arc`-wrapped so
+    /// that a stream-mode session's `WriteCoalescer` flush closure -- which
+    /// can't borrow `&self` (see `StreamFlushFn`) -- shares it with the
+    /// direct path.
+    sending: Arc<Mutex<SendTurn>>,
     /// Next monotonic receive counter this side expects from the peer.
     /// Incremented by `handle_control` on every `EncryptedFrame` regardless
     /// of whether it successfully opens, mirroring the JS side's
     /// `#e2eRecvCounter++` (a rejected frame still consumes the expected
     /// slot -- v1's strict-next-counter semantics don't retry).
     recv_counter: AtomicU64,
+}
+
+/// The state of the sealed frames this side sends. The peer takes them strictly in turn, so one that did not leave whole is the end
+/// of it: whatever is sent after it, the peer drops (#430).
+#[derive(Default)]
+struct SendTurn {
+    /// The counter of the next frame (0, 1, 2, ...).
+    next: u64,
+    /// A frame is on its way, or it failed there, or its write was given up (dropped) half way.
+    unfinished: bool,
 }
 
 enum SessionBackend {
@@ -316,13 +324,23 @@ async fn seal_and_write_stream_chunk(
     key: &[u8; 32],
     session_id: &str,
     role: RoleTag,
-    counter: &AtomicU64,
+    sending: &Mutex<SendTurn>,
     bytes: &[u8],
 ) -> WshResult<()> {
-    let counter_value = counter.fetch_add(1, Ordering::SeqCst);
-    let (nonce, ciphertext) = e2e_frame::seal_frame(key, session_id, role, counter_value, bytes)?;
+    // Held until the chunk is written: chunks go out whole, and in the order of their counters.
+    let mut turn = sending.lock().await;
+    if turn.unfinished {
+        return Err(WshError::Channel(
+            "an earlier write of this end-to-end encrypted session failed or was given up, and the host takes nothing after it".into(),
+        ));
+    }
+    let (nonce, ciphertext) = e2e_frame::seal_frame(key, session_id, role, turn.next, bytes)?;
     let wire = stream_frame::encode_chunk(&nonce, &ciphertext)?;
-    stream.write_all(&wire).await
+    turn.unfinished = true; // stays, if the write fails or this future is dropped
+    stream.write_all(&wire).await?;
+    turn.next += 1;
+    turn.unfinished = false;
+    Ok(())
 }
 
 impl WshSession {
@@ -596,7 +614,7 @@ impl WshSession {
             )
         })?;
 
-        let send_counter = Arc::new(AtomicU64::new(0));
+        let sending = Arc::new(Mutex::new(SendTurn::default()));
         {
             let mut e2e = self.e2e.lock().await;
             *e2e = Some(E2eState {
@@ -604,7 +622,7 @@ impl WshSession {
                 session_id: session_id.clone(),
                 send_role: role,
                 recv_role: role.peer(),
-                send_counter: send_counter.clone(),
+                sending: sending.clone(),
                 recv_counter: AtomicU64::new(0),
             });
         }
@@ -621,18 +639,18 @@ impl WshSession {
                     let stream = stream.clone();
                     let key = shared_secret;
                     let sealed_session_id = session_id.clone();
-                    let counter = send_counter.clone();
+                    let sending = sending.clone();
                     let flush: StreamFlushFn = Box::new(move |bytes: Vec<u8>| {
                         let stream = stream.clone();
                         let sealed_session_id = sealed_session_id.clone();
-                        let counter = counter.clone();
+                        let sending = sending.clone();
                         Box::pin(async move {
                             seal_and_write_stream_chunk(
                                 &stream,
                                 &key,
                                 &sealed_session_id,
                                 role,
-                                &counter,
+                                &sending,
                                 &bytes,
                             )
                             .await
@@ -675,7 +693,7 @@ impl WshSession {
                 let key = e2e.key;
                 let session_id = e2e.session_id.clone();
                 let role = e2e.send_role;
-                let counter = e2e.send_counter.clone();
+                let sending = e2e.sending.clone();
                 drop(e2e_guard);
 
                 let coalescer_guard = self.stream_coalescer.lock().await;
@@ -685,42 +703,43 @@ impl WshSession {
                     coalescer.write(data).await
                 } else {
                     drop(coalescer_guard);
-                    seal_and_write_stream_chunk(stream, &key, &session_id, role, &counter, data)
+                    seal_and_write_stream_chunk(stream, &key, &session_id, role, &sending, data)
                         .await
                 }
             }
             SessionBackend::Virtual(_) => {
+                // Room in the queue first. From there on nothing waits for the host, so a counter is used up only by a frame
+                // that is sent, also when this future is dropped (#430), and frames are queued in the order of their counters.
+                let room = self
+                    .control_tx
+                    .reserve()
+                    .await
+                    .map_err(|_| WshError::Channel("control channel closed".into()))?;
                 let e2e_guard = self.e2e.lock().await;
-                if let Some(e2e) = e2e_guard.as_ref() {
-                    let counter = e2e.send_counter.fetch_add(1, Ordering::SeqCst);
+                let action = if let Some(e2e) = e2e_guard.as_ref() {
+                    let mut turn = e2e.sending.lock().await;
                     let (nonce, ciphertext) = e2e_frame::seal_frame(
                         &e2e.key,
                         &e2e.session_id,
                         e2e.send_role,
-                        counter,
+                        turn.next,
                         data,
                     )?;
-                    let session_id = e2e.session_id.clone();
-                    drop(e2e_guard);
-                    self.control_tx
-                        .send(ControlAction::EncryptedData {
-                            channel_id: self.channel_id,
-                            session_id,
-                            nonce,
-                            ciphertext,
-                        })
-                        .await
-                        .map_err(|_| WshError::Channel("control channel closed".into()))
+                    turn.next += 1;
+                    ControlAction::EncryptedData {
+                        channel_id: self.channel_id,
+                        session_id: e2e.session_id.clone(),
+                        nonce,
+                        ciphertext,
+                    }
                 } else {
-                    drop(e2e_guard);
-                    self.control_tx
-                        .send(ControlAction::Data {
-                            channel_id: self.channel_id,
-                            data: data.to_vec(),
-                        })
-                        .await
-                        .map_err(|_| WshError::Channel("control channel closed".into()))
-                }
+                    ControlAction::Data {
+                        channel_id: self.channel_id,
+                        data: data.to_vec(),
+                    }
+                };
+                room.send(action);
+                Ok(())
             }
         }
     }

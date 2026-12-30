@@ -4577,6 +4577,85 @@ mod tests {
         assert_eq!(&buf[..n], reply);
     }
 
+    async fn sealed(session: WshSession) -> WshSession {
+        let session = session.with_session_credentials(Some("sess-430".to_string()), None);
+        session
+            .enable_e2e(
+                [7; 32],
+                crate::e2e_frame::RoleTag::Initiator,
+                CoalesceOverride::Disabled,
+            )
+            .await
+            .unwrap();
+        session
+    }
+
+    #[tokio::test]
+    async fn a_sealed_write_that_was_given_up_leaves_no_gap_in_the_counters() {
+        let mut rig = build_test_client("sess-430");
+        let session = sealed(WshSession::new_virtual(
+            1,
+            ChannelKind::Exec,
+            rig.client.control_action_tx.clone(),
+            vec![],
+        ))
+        .await;
+        for _ in 0..4 {
+            session.write(b"x").await.unwrap();
+        }
+        // The queue is full now.
+        tokio::time::timeout(Duration::from_millis(50), session.write(b"given up"))
+            .await
+            .unwrap_err();
+        for expected in 0..5_u64 {
+            let Some(ControlAction::EncryptedData {
+                nonce, ciphertext, ..
+            }) = rig.control_action_rx.recv().await
+            else {
+                panic!("not a sealed frame");
+            };
+            let plain =
+                crate::e2e_frame::open_frame(&[7; 32], "sess-430", expected, &nonce, &ciphertext)
+                    .unwrap();
+            assert_eq!(
+                plain,
+                if expected < 4 {
+                    b"x".as_slice()
+                } else {
+                    b"after"
+                }
+            );
+            if expected == 3 {
+                session.write(b"after").await.unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn after_a_chunk_that_went_out_in_part_every_write_is_refused() {
+        let rig = build_test_client("sess-430");
+        let (ours, theirs) = tokio::io::duplex(64);
+        let session = sealed(WshSession::new_stream(
+            1,
+            ChannelKind::Exec,
+            DuplexByteStream::boxed(ours, None),
+            rig.client.control_action_tx.clone(),
+            vec![],
+        ))
+        .await;
+        session.write(b"fits").await.unwrap();
+        // Nobody reads: this one stops half way.
+        tokio::time::timeout(Duration::from_millis(50), session.write(&[0; 1000]))
+            .await
+            .unwrap_err();
+        let e = tokio::time::timeout(Duration::from_secs(5), session.write(b"later"))
+            .await
+            .expect("does not wait")
+            .unwrap_err();
+        assert!(e.to_string().contains("an earlier write"), "{e}");
+        drop(theirs);
+    }
+
     #[tokio::test]
     async fn initiate_e2e_classical_round_trip_matches_between_both_sides() {
         let mut rig_a = build_test_client("sess-e2e-classical");

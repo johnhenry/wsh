@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- End-to-end encrypted sessions: when a `write()` failed, those after it resolved although the host dropped what they sent (#430). They are refused now, with the first error as the `cause`, until `enableE2E()` is given a new key.
+- Rust: the same in `wsh-client`, also for a `write` that was dropped half way, by a timeout for example. Where the session has no data stream, such a write leaves no trace, and the next ones arrive.
+
 ## 0.73.1 / Rust `rust-v0.39.0` (2026-12-27)
 
 This release is about the Rust side. In the npm package only the docs and the text of the spec change; a range such as `^0.73.0` takes it in.
