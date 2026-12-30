@@ -2848,6 +2848,18 @@ impl WshServer {
             .then_some((2, "relay not permitted for this key"))
     }
 
+    /// The first time it also says how this server becomes a relay: up to `rust-v0.40.0` it was one without the option.
+    fn log_relay_refusal(&self, fingerprint: &str, reason: &str) {
+        static HOW: std::sync::Once = std::sync::Once::new();
+        if !self.config.enable_relay {
+            HOW.call_once(|| {
+                warn!("this server is not a relay: hosts cannot register with it or be reached through it. If it should be one, start it with --enable-relay")
+            });
+        }
+        let fingerprint = &fingerprint[..8.min(fingerprint.len())];
+        warn!(%fingerprint, "relay request refused: {reason}");
+    }
+
     /// What the authorized_keys options of the key `fingerprint` allow (wsh #122). The first line for a key decides, as on the
     /// Node host; a key without options, or one that logged in some other way, has full access.
     fn key_permissions(&self, fingerprint: &str) -> crate::auth::permissions::KeyPermissions {
@@ -3357,18 +3369,18 @@ impl WshServer {
         match (&envelope.msg_type, &envelope.payload) {
             // ── Reverse peer messages ───────────────────────────────
             // Not without `--enable-relay` (wsh #444), nor for a key without `permit-relay` (wsh #122). The answers are the Node host's.
-            (MsgType::ReverseList, _) if !self.config.enable_relay => Ok(Some(Envelope {
-                msg_type: MsgType::ReversePeers,
-                payload: Payload::ReversePeers(ReversePeersPayload { peers: Vec::new() }),
-            })),
+            (MsgType::ReverseList, _) if !self.config.enable_relay => {
+                self.log_relay_refusal(&ctx.fingerprint, "it has no hosts to list");
+                Ok(Some(Envelope {
+                    msg_type: MsgType::ReversePeers,
+                    payload: Payload::ReversePeers(ReversePeersPayload { peers: Vec::new() }),
+                }))
+            }
             (MsgType::ReverseRegister | MsgType::ReverseList, _)
                 if self.relay_refusal(&ctx.fingerprint).is_some() =>
             {
                 let (code, message) = self.relay_refusal(&ctx.fingerprint).unwrap_or_default();
-                warn!(
-                    fingerprint = %&ctx.fingerprint[..8.min(ctx.fingerprint.len())],
-                    "relay request refused: {message}"
-                );
+                self.log_relay_refusal(&ctx.fingerprint, message);
                 Ok(Some(Envelope {
                     msg_type: MsgType::Error,
                     payload: Payload::Error(ErrorPayload {
@@ -3382,10 +3394,7 @@ impl WshServer {
                 if self.relay_refusal(&ctx.fingerprint).is_some() =>
             {
                 let (_, reason) = self.relay_refusal(&ctx.fingerprint).unwrap_or_default();
-                warn!(
-                    fingerprint = %&ctx.fingerprint[..8.min(ctx.fingerprint.len())],
-                    "relay request refused: {reason}"
-                );
+                self.log_relay_refusal(&ctx.fingerprint, reason);
                 Ok(Some(Envelope {
                     msg_type: MsgType::ReverseReject,
                     payload: Payload::ReverseReject(ReverseRejectPayload {

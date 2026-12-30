@@ -107,6 +107,7 @@ describe('Rust wsh-server without --enable-relay (#444)', () => {
       assert.deepEqual(await op.listPeers(), []);
       const rejected = await op.reverseConnect(await fingerprint(await exportPublicKeyRaw(peer.publicKey)), 5000);
       assert.equal(rejected.reason, 'relay is not enabled on this server');
+      assert.equal(server.logs.join('').split('start it with --enable-relay').length, 2, 'the log says once what to do');
     } finally {
       for (const c of clients) await c.disconnect().catch(() => {});
       server.stop();

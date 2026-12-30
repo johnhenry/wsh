@@ -4,7 +4,12 @@
 
 ### Upgrading
 
-- Rust: a relay has to be started with `wsh-server --enable-relay`. Without it, hosts can no longer register, be listed or be reached (#444). Until now the option only decided what the server advertised, so a relay without it worked. The same goes for hosts that register over WebSocket and over WebTransport.
+- **Rust, if you run a relay:** start it with `wsh-server --enable-relay` (#444). Until now a server without the option relayed too; the option only decided what it advertised. Without it now:
+  - hosts cannot register: `wsh reverse` logs "relay is not enabled on this server", but still prints "Registered as peer" before that, and goes on waiting (#499);
+  - lists of hosts are empty, and connecting to a host is refused with the same reason;
+  - `wsh-server` logs "relay request refused", and the first time also "this server is not a relay: ... start it with --enable-relay".
+
+  This applies over WebSocket and WebTransport. The option exists in older versions too, so it can be added before the upgrade.
 
 ### Changed
 
