@@ -115,7 +115,7 @@ out explicitly below rather than left to be discovered.
     account cannot create or rename files, or whose ACL is passed on to new files.
   - It needs room for the old file and the new one at once. If there is none, the upload fails and the old file stays.
   - If the target becomes one of those others during the upload, the upload fails and the target stays. If the target is deleted during the upload, the new file has mode 0600.
-  - The temporary file is removed when an upload ends early. It stays when the server is killed, or when the system does not let it be removed, for example because the folder was made read-only meanwhile. In that case the server's log has its name. The client gets it as an error when a write or the last chunk failed; a client that closed the upload itself hears nothing.
+  - The temporary file is removed when an upload ends early. Over WebTransport a client that was killed is noticed only after about half a minute, and the file stays until then. It also stays when the server is killed, or when the system does not let it be removed, for example because the folder was made read-only meanwhile. In that case the server's log has its name. The client gets it as an error when a write or the last chunk failed; a client that closed the upload itself hears nothing.
 - **The lossless close and the answering-side watch (#286): what they do and do not protect.** With `gateway-lossless-close` negotiated,
   a host (and a client, for a reverse forward) also probes the socket of the ANSWERING side once it has half-closed, so a vanished origin
   or service no longer holds a connection slot until the idle bound. It protects a host's slots and bounded state from peers that vanish; it

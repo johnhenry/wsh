@@ -8,8 +8,33 @@
 macro_rules! say {
     ($($arg:tt)*) => {{
         use std::io::Write as _;
-        let _ = writeln!(std::io::stderr(), $($arg)*);
+        let _ = $crate::apart(|| writeln!(std::io::stderr(), $($arg)*));
     }};
+}
+
+/// Do `write`, which may have to wait for whoever reads stderr, and let the other tasks go on meanwhile: a task that this one has
+/// just woken would wait with it, and that can be the connection.
+fn apart<T>(write: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    match Handle::try_current() {
+        Ok(rt) if rt.runtime_flavor() == RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(write)
+        }
+        _ => write(),
+    }
+}
+
+/// stderr for the log.
+struct LogStderr;
+
+impl std::io::Write for LogStderr {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        apart(|| std::io::Write::write(&mut std::io::stderr(), buf))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 mod commands;
@@ -658,14 +683,14 @@ async fn main() {
     // Initialize tracing. Diagnostics go to stderr: stdout is the remote command's.
     if cli.verbose {
         tracing_subscriber::fmt()
-            .with_writer(std::io::stderr)
+            .with_writer(|| LogStderr)
             .log_internal_errors(false) // it would report a stderr that cannot be written on stderr, and abort
             .with_env_filter("wsh=debug,wsh_cli=debug,wsh_client=debug,wsh_core=debug")
             .with_target(true)
             .init();
     } else {
         tracing_subscriber::fmt()
-            .with_writer(std::io::stderr)
+            .with_writer(|| LogStderr)
             .log_internal_errors(false) // it would report a stderr that cannot be written on stderr, and abort
             .with_env_filter("wsh=warn,wsh_cli=warn")
             .with_target(false)

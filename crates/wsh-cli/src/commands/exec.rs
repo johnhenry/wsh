@@ -41,6 +41,14 @@ const EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// How long a command whose output nobody takes has to end.
 const HANG_UP_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// How long the end of a session has to be sent when we leave after a signal.
+#[cfg(unix)]
+const LEAVE_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// How long a signal waits for what we say about it to be written.
+#[cfg(unix)]
+const TELL_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// How the output ended, when all of it that can be written is.
 struct Copied {
     /// Why the connection cut the output short, if it did.
@@ -147,8 +155,12 @@ pub async fn run(
         session.wait_closed(EXIT_WAIT).await;
     }
     let exit_code = session.exit_code().await;
-    let _ = session.close().await;
-    let _ = client.disconnect().await;
+    // Input that the host never took can still be in the way.
+    let _ = tokio::time::timeout(HANG_UP_WAIT, async {
+        let _ = session.close().await;
+        let _ = client.disconnect().await;
+    })
+    .await;
 
     let code = match exit_code {
         Some(code) => code,
@@ -285,7 +297,7 @@ fn forward_stdin(session: Arc<WshSession>) {
 
 /// Pass SIGINT, SIGTERM and SIGHUP to the remote command instead of dying with them.
 /// The same signal twice means the user wants out and the command is not listening:
-/// leave, with the conventional 128 + signal status.
+/// leave, with the conventional 128 + signal status, whatever still waits. One signal never ends us: the command may be slow, or ignore it.
 #[cfg(unix)]
 fn forward_signals(session: Arc<WshSession>) {
     use tokio::signal::unix::{signal, SignalKind};
@@ -304,16 +316,20 @@ fn forward_signals(session: Arc<WshSession>) {
             while stream.recv().await.is_some() {
                 seen += 1;
                 if seen > 1 {
-                    say!("\nwsh: {name} again: disconnecting");
-                    let _ = session.close().await;
-                    crate::commands::forward::cleanup();
-                    std::process::exit(128 + number);
+                    tell(format!("\nwsh: {name} again: disconnecting")).await;
+                    leave(&session, 128 + number).await;
                 }
-                if let Err(e) = session.signal(name).await {
-                    debug!("forwarding {name} failed: {e}");
-                } else {
-                    say!("wsh: {name} sent to the remote command (again to disconnect)");
-                }
+                tell(format!(
+                    "wsh: {name} sent to the remote command (again to disconnect)"
+                ))
+                .await;
+                // Not waited for here: it has its turn behind the input, and the next signal must be heard.
+                let session = session.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = session.signal(name).await {
+                        debug!("forwarding {name} failed: {e}");
+                    }
+                });
             }
         });
     }
@@ -321,3 +337,23 @@ fn forward_signals(session: Arc<WshSession>) {
 
 #[cfg(not(unix))]
 fn forward_signals(_session: Arc<WshSession>) {}
+
+/// Say `text` on stderr, and wait only a moment if whoever reads it does not.
+#[cfg(unix)]
+async fn tell(text: String) {
+    let said = tokio::spawn(async move { say!("{text}") });
+    let _ = tokio::time::timeout(TELL_WAIT, said).await;
+}
+
+/// End the session, if the host still takes that, and then `wsh`, whatever is still waiting.
+#[cfg(unix)]
+async fn leave(session: &Arc<WshSession>, status: i32) -> ! {
+    let session = session.clone();
+    // A task of its own: it may have something to log, and stderr may be full.
+    let closed = tokio::spawn(async move { session.close().await });
+    let _ = tokio::time::timeout(LEAVE_WAIT, closed).await;
+    // `exit` runs no destructors, and `--tty` has changed the terminal.
+    let _ = term::exit_raw_mode();
+    crate::commands::forward::cleanup();
+    std::process::exit(status);
+}

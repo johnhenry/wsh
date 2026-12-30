@@ -80,7 +80,10 @@ wsh --tty alice@host top                      # a terminal for the command: raw 
 
 stdout and stderr stay separate where the host offers `exec-pipes`; the exit status is the command's.
 SIGINT, SIGTERM and SIGHUP sent to `wsh` are forwarded to the command, and the same signal twice
-disconnects. `wsh connect` ends when the remote session does. Diagnostics go to stderr (`-v` for more),
+disconnects at once, with 128 + the signal's number, whatever still waits to be sent. One signal goes to the command and never ends `wsh` by itself: the
+command may ignore it, or be slow. It waits its turn behind the input that was read before it. If the command reads none, as in `wsh host 'sleep 300' < bigfile`,
+it can wait for ever, until the second signal. For a script: `timeout -k 5 60 wsh ...` sends SIGKILL if SIGTERM was not enough.
+`wsh connect` ends when the remote session does. Diagnostics go to stderr (`-v` for more),
 never into the command's stdout. A plain `ws://` URL is accepted only for a loopback host.
 
 **A name with several addresses** (`localhost` is usually `::1` and `127.0.0.1`) is tried on all of them, over both transports: each address gets a head start of 250 ms, or less when it
@@ -151,7 +154,7 @@ port): `wsh` prints `wsh: the host stopped listening on port P: REASON (the sess
 forward. This follows OpenSSH, where `ExitOnForwardFailure` covers setting a forward up, not one that ends later: the session keeps
 running. The one exception is `-N` with nothing left to do (the host ended every `-R`, and there is no `-L` and no `--share`): `wsh`
 says `nothing left to forward` and exits with **status 3**. A host that ends the whole session on purpose and says why (a `Shutdown`:
-an in-page host closed with a reason, sent to a client that states `shutdown-reason` as `wsh` now does; a server going down) is reported as `wsh: the host ended the session: REASON`, with **status 3**
+an in-page host closed with a reason, sent to a client that states `shutdown-reason` as `wsh` now does; a server going down, though `wsh` can also see only a lost connection then and end with status 1, #478) is reported as `wsh: the host ended the session: REASON`, with **status 3**
 for `-N` and `wsh connect`, instead of `the connection to the host was lost` and status 1 (which still mean a lost connection).
 `wsh user@host command` keeps 255 for a command that never reported its status (every other status is the command's) and prints the
 host's reason. Exit statuses: 0 done, 1 an error or a lost connection, 2 a usage error, 3 the host ended it on purpose.
