@@ -67,7 +67,9 @@ describe('exec on plain pipes without data streams (#446)', { skip: process.plat
 
     it(`4 MiB go in and come out, on both channels${what}`, async () => {
       const client = await connect(options);
-      const session = await client.openSession({ type: 'exec', command: 'tee /dev/stderr', stdio: 'pipes' });
+      // Not `tee /dev/stderr`: Linux does not open a socket by its name, which Node's pipes are.
+      const twice = 'process.stdin.on("data", (d) => { process.stdout.write(d); process.stderr.write(d); })';
+      const session = await client.openSession({ type: 'exec', command: `"${process.execPath}" -e '${twice}'`, stdio: 'pipes' });
       let out = 0; let err = 0;
       session.onData = (d) => { out += d.byteLength; };
       session.onStderr = (d) => { err += d.byteLength; };
