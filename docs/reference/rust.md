@@ -32,7 +32,7 @@ releases on the same page are the npm package and carry no binaries, and one of 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/johnhenry/wsh/main/scripts/install.sh | sh                       # wsh, into ~/.local/bin
 curl -fsSL https://raw.githubusercontent.com/johnhenry/wsh/main/scripts/install.sh | WSH_SERVER=1 sh          # wsh and wsh-server
-curl -fsSL https://raw.githubusercontent.com/johnhenry/wsh/main/scripts/install.sh | WSH_VERSION=rust-v0.41.0 sh  # a given release
+curl -fsSL https://raw.githubusercontent.com/johnhenry/wsh/main/scripts/install.sh | WSH_VERSION=rust-v0.42.0 sh  # a given release
 ```
 
 It finds the newest `rust-v*` release, picks the archive for the system, checks it against `SHA256SUMS` and installs it
@@ -41,7 +41,7 @@ It finds the newest `rust-v*` release, picks the archive for the system, checks 
 (static: any distribution; the second is Linux on arm64, such as a 64-bit Raspberry Pi). No Windows build. By hand, on Linux x86_64:
 
 ```sh
-TAG=rust-v0.41.0   # pick the latest rust-v* release
+TAG=rust-v0.42.0   # pick the latest rust-v* release
 TARGET=x86_64-unknown-linux-gnu
 BASE=https://github.com/johnhenry/wsh/releases/download/$TAG
 
@@ -59,8 +59,8 @@ wsh --version
 **From source** with a Rust toolchain, from a tag (the lockfile is committed, so use `--locked`):
 
 ```sh
-cargo install --git https://github.com/johnhenry/wsh --tag rust-v0.41.0 --locked wsh-cli      # installs `wsh`
-cargo install --git https://github.com/johnhenry/wsh --tag rust-v0.41.0 --locked wsh-server   # installs `wsh-server`
+cargo install --git https://github.com/johnhenry/wsh --tag rust-v0.42.0 --locked wsh-cli      # installs `wsh`
+cargo install --git https://github.com/johnhenry/wsh --tag rust-v0.42.0 --locked wsh-server   # installs `wsh-server`
 ```
 
 Or clone the repository and run `cargo build --release -p wsh-cli -p wsh-server`; the binaries are in `target/release/`.
@@ -88,8 +88,7 @@ or wait for ever if the command reads nothing, until the second signal. For a sc
 never into the command's stdout. A plain `ws://` URL is accepted only for a loopback host.
 
 **A host that has gone silent** (the network dropped the connection without a word, or the host is frozen) ends the session after 30 to 40 s, over both transports.
-Over WebSocket it takes longer while much input is under way, because a slow link looks the same: 10 s more for each 64 KiB, which is up to about 11 minutes with
-the 4 MiB that `wsh-server` lets a client send ahead. The same signal twice ends `wsh` at once in any case.
+Over WebSocket it can take up to 60 s while much input is under way. A link with less than about 40 kbit/s can be taken for a silent host then. The same signal twice ends `wsh` at once in any case.
 Through a relay (`--via`, or a reverse host) it is the relay that answers: one that goes silent is noticed, a silent host behind it is not.
 
 **A computer that sleeps** loses its session over WebTransport after about 30 s, because QUIC gives a connection up that long after the last packet, on both

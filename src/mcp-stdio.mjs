@@ -17,7 +17,7 @@ import { createPrivateKey, createPublicKey, sign as nodeSign } from 'node:crypto
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
-import { WshClient, mcpClientTransport, rpcProtocolFeature, RPC_PROTOCOL_NAME_RE } from './index.mjs';
+import { WshClient, mcpClientTransport, rpcProtocolFeature, RPC_ERROR, RPC_PROTOCOL_NAME_RE } from './index.mjs';
 
 /** A failure the bridge cannot recover from, with the process exit status it asks for (2: could not start; 1: lost for good). */
 export class McpBridgeError extends Error {
@@ -69,6 +69,8 @@ export async function loadIdentity(file) {
 
 const sleep = (ms) => new Promise((resolve) => { const t = setTimeout(resolve, ms); t.unref?.(); });
 const errorResponse = (id, code, message) => ({ jsonrpc: '2.0', id, error: { code, message } });
+/** The answer to a request that was in flight when the connection went. */
+const lostResponse = (id) => errorResponse(id, -32603, 'the connection to the wsh host was lost before this request was answered');
 
 /**
  * Bridge `input` / `output` (newline-delimited JSON-RPC, as MCP stdio does) to the `mcp` channel of the host at `url`.
@@ -163,7 +165,12 @@ export async function runMcpStdioBridge({
   function fromHost(transport, message) {
     if (!current || current.transport !== transport) return;
     const isResponse = message && message.id !== undefined && message.id !== null && typeof message.method !== 'string';
-    if (isResponse) inflight.delete(message.id);
+    if (isResponse) {
+      inflight.delete(message.id);
+      // Writing the request can fail before the end of the connection is reported (what the host sent last is delivered first).
+      // The channel then answers for itself, with a code of its own; to the client it is one and the same thing.
+      if (message.error?.code === RPC_ERROR.CANCELLED && message.error.data?.reason === 'channel-closed') message = lostResponse(message.id);
+    }
     try { emit(message); } catch (e) { note(`cannot write to the client: ${e.message}`); }
   }
 
@@ -174,7 +181,7 @@ export async function runMcpStdioBridge({
     current = null;
     client.disconnect().catch(() => {});
     if (closing) return;
-    for (const id of inflight) emit(errorResponse(id, -32603, 'the connection to the wsh host was lost before this request was answered'));
+    for (const id of inflight) emit(lostResponse(id));
     inflight.clear();
     void recover();
   }

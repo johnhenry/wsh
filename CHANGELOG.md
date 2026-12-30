@@ -1,16 +1,24 @@
 # Changelog
 
-## Unreleased
+## 0.75.1 / Rust `rust-v0.42.0` (2026-12-30)
+
+This release is mostly about `wsh`, the Rust client. In the npm package only `wsh-mcp` changes; a range such as `^0.75.0` takes it in.
+
+### Upgrading
+
+- Rust: with `wsh-client`, `WshSession::signal()` can arrive before data that was written earlier (#484).
 
 ### Changed
 
-- Rust: `wsh`, `wsh-client` and `wsh-server` set TCP_NODELAY on the connection under a WebSocket (#504). When both ends have this version, much input took about a third less time over a link with a delay of 10 ms each way.
+- Rust: `wsh`, `wsh-client` and `wsh-server` set TCP_NODELAY on the connection under a WebSocket (#504). When both ends have this version, much input took about a third less time over a link with a delay of 10 ms each way. A new `wsh` with a `wsh-server` up to `rust-v0.41.0` can be up to about 9 % slower with much input over a very fast connection (none with that delay); updating the server ends that.
 
 ### Fixed
 
+- `wsh-mcp`: a request that meets the end of the connection is always answered with `-32603` (#507). When it could no longer be written it was now and then answered with `-32001`, the code of a cancelled request.
 - Rust: a signal for `wsh host command` goes before the input that still waits in `wsh` (#484). Over WebSocket one signal now reaches a command that reads no input, so `timeout 5 wsh -t ws host 'sleep 300' < bigfile` ends. Over WebTransport, and on a sealed connection, it can still wait behind input that is already on its way.
-- Rust: with `wsh-client`, `WshSession::signal()` can therefore arrive before data that was written earlier.
 - Rust: `wsh-client` could stop for good when much input waited, the host took none until its own output was read, and the host then asked for something, such as a `Ping` (#449). Answers to the host have a queue of their own now, and go first. If the host leaves 256 answers waiting and asks for more, the connection ends after 30 to 40 s.
+- Rust: over WebSocket, `wsh` and `wsh-client` give up a silent host after at most 60 s, also while much input is under way (#485). It was up to about 11 minutes. A link of about 40 kbit/s or more is not taken for a silent host; a slower one can be, as before.
+- Rust: on macOS, `wsh host command` whose output goes to a socket could say "failed writing exec output: Socket is not connected" when the reader had gone, and turned a status of 0 into 255 (#503). It treats that as a pipe without a reader now.
 
 ## 0.75.0 / Rust `rust-v0.41.0` (2026-12-30)
 
