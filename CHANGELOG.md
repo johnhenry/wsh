@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Upgrading
+
+- Rust: when `wsh-server` is stopped, `wsh -N` ends with status 3 and "the host ended the session", also a `wsh` of 0.38.0. It was status 1 and a lost connection. This is so since `rust-v0.39.0`.
+
+### Fixed
+
+- Rust: signals end `wsh host command` also while input waits for the host (#471). When a command did not read its input, as in `wsh host 'sleep 300' < bigfile`, neither Ctrl-C nor SIGTERM had any effect, not even the second time.
+- Rust: one signal is enough when the host does not take it within 5 to 10 s. `wsh` then says so and ends with 128 + the signal's number.
+- Rust: after the second signal, `wsh --tty` puts the settings of the terminal back.
+
 ## 0.73.1 / Rust `rust-v0.39.0` (2026-12-27)
 
 This release is about the Rust side. In the npm package only the docs and the text of the spec change; a range such as `^0.73.0` takes it in.

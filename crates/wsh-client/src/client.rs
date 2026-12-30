@@ -750,6 +750,28 @@ impl WshClient {
         self.gateway.shutdown_reason()
     }
 
+    /// Whether the host answers a ping within `wait`. The ping waits its turn behind what was sent before, so `true` also says that the host has
+    /// come to that. `false` can also mean that it has no room for the input that goes first, or that its answer waits behind output that nobody
+    /// here reads.
+    pub async fn answers(&self, wait: Duration) -> bool {
+        static NEXT: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(crate::gateway::FIRST_QUESTION);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let ping = Envelope {
+            msg_type: MsgType::Ping,
+            payload: Payload::PingPong(PingPongPayload { id }),
+        };
+        let Ok(frame) = frame_encode(&ping) else {
+            return false;
+        };
+        let mut answered = self.gateway.answers();
+        let asked = async {
+            self.outgoing_tx.send(frame).await.is_ok()
+                && answered.wait_for(|last| *last >= id).await.is_ok()
+        };
+        time::timeout(wait, asked).await.unwrap_or(false)
+    }
+
     /// Take the reverse-connect receiver for handling incoming connections.
     ///
     /// Can only be called once (moves the receiver out). Returns `None` on
@@ -2959,9 +2981,11 @@ impl WshClient {
                     }
                 }
 
-                // Ignore pong responses (keepalive ack)
+                // For `answers`; the keepalive does not wait for its own.
                 MsgType::Pong => {
-                    tracing::trace!("received pong");
+                    if let Payload::PingPong(pp) = &envelope.payload {
+                        gateway.pong(pp.id);
+                    }
                 }
 
                 MsgType::Exit

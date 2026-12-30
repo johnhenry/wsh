@@ -80,7 +80,9 @@ wsh --tty alice@host top                      # a terminal for the command: raw 
 
 stdout and stderr stay separate where the host offers `exec-pipes`; the exit status is the command's.
 SIGINT, SIGTERM and SIGHUP sent to `wsh` are forwarded to the command, and the same signal twice
-disconnects. `wsh connect` ends when the remote session does. Diagnostics go to stderr (`-v` for more),
+disconnects. One is enough when the host does not take it within 5 to 10 s: it is gone, or the command does not read its input and no more fits before the
+signal. `wsh` then ends with 128 + the signal's number.
+`wsh connect` ends when the remote session does. Diagnostics go to stderr (`-v` for more),
 never into the command's stdout. A plain `ws://` URL is accepted only for a loopback host.
 
 **A name with several addresses** (`localhost` is usually `::1` and `127.0.0.1`) is tried on all of them, over both transports: each address gets a head start of 250 ms, or less when it
