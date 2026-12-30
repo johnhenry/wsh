@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- `wsh-mcp`: a request that meets the end of the connection is always answered with `-32603` (#507). When it could no longer be written it was now and then answered with `-32001`, the code of a cancelled request.
 - Rust: a signal for `wsh host command` goes before the input that still waits in `wsh` (#484). Over WebSocket one signal now reaches a command that reads no input, so `timeout 5 wsh -t ws host 'sleep 300' < bigfile` ends. Over WebTransport, and on a sealed connection, it can still wait behind input that is already on its way.
 - Rust: with `wsh-client`, `WshSession::signal()` can therefore arrive before data that was written earlier.
 
