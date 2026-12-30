@@ -4,7 +4,7 @@
 
 ### Upgrading
 
-- Rust: when `wsh-server` is stopped, `wsh -N` ends with status 3 and "the host ended the session", also a `wsh` of 0.38.0. It was status 1 and a lost connection. This is so since `rust-v0.39.0`.
+- Rust: when `wsh-server` is stopped, `wsh -N` usually ends with status 3 and "the host ended the session", also a `wsh` of 0.38.0. Status 1 and a lost connection, as it was always before, can still occur (#478). This is so since `rust-v0.39.0`.
 
 ### Fixed
 

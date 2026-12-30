@@ -153,7 +153,7 @@ port): `wsh` prints `wsh: the host stopped listening on port P: REASON (the sess
 forward. This follows OpenSSH, where `ExitOnForwardFailure` covers setting a forward up, not one that ends later: the session keeps
 running. The one exception is `-N` with nothing left to do (the host ended every `-R`, and there is no `-L` and no `--share`): `wsh`
 says `nothing left to forward` and exits with **status 3**. A host that ends the whole session on purpose and says why (a `Shutdown`:
-an in-page host closed with a reason, sent to a client that states `shutdown-reason` as `wsh` now does; a server going down) is reported as `wsh: the host ended the session: REASON`, with **status 3**
+an in-page host closed with a reason, sent to a client that states `shutdown-reason` as `wsh` now does; a server going down, though `wsh` can also see only a lost connection then and end with status 1, #478) is reported as `wsh: the host ended the session: REASON`, with **status 3**
 for `-N` and `wsh connect`, instead of `the connection to the host was lost` and status 1 (which still mean a lost connection).
 `wsh user@host command` keeps 255 for a command that never reported its status (every other status is the command's) and prints the
 host's reason. Exit statuses: 0 done, 1 an error or a lost connection, 2 a usage error, 3 the host ended it on purpose.
