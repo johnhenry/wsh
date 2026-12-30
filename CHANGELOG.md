@@ -8,7 +8,7 @@
 
 ### Fixed
 
-- Rust: on macOS, `wsh host command` whose output goes to a socket could say "failed writing exec output: Socket is not connected" and end with status 255 when the reader had gone (#503). It ends silently now, as with a pipe.
+- Rust: on macOS, `wsh host command` whose output goes to a socket could say "failed writing exec output: Socket is not connected" when the reader had gone, and turned a status of 0 into 255 (#503). It treats that as a pipe without a reader now.
 
 ## 0.75.0 / Rust `rust-v0.41.0` (2026-12-30)
 
