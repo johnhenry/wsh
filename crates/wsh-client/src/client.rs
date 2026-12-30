@@ -810,6 +810,57 @@ impl WshClient {
         self.send_control_message(envelope).await
     }
 
+    /// Register with a relay as a host that others can reach. An error is the relay's reason for refusing.
+    ///
+    /// A relay does not answer a registration that it accepts (wsh #499), so this also asks for the list of hosts: the
+    /// relay answers in order, so a refusal comes before the list.
+    pub async fn register_reverse_host(
+        &self,
+        registration: ReverseRegisterPayload,
+    ) -> WshResult<()> {
+        let (refused_tx, refused) = oneshot::channel();
+        let (listed_tx, listed) = oneshot::channel();
+        let request = next_request();
+        {
+            let mut responses = self.response_tx.lock().await;
+            for (answer, tx) in [
+                (MsgType::Error, refused_tx),
+                (MsgType::ReversePeers, listed_tx),
+            ] {
+                responses.entry(answer.into()).or_default().push(Waiter {
+                    tx,
+                    matcher: None,
+                    request,
+                });
+            }
+        }
+        self.send_control_message(Envelope {
+            msg_type: MsgType::ReverseRegister,
+            payload: Payload::ReverseRegister(registration),
+        })
+        .await?;
+        self.send_control_message(Envelope {
+            msg_type: MsgType::ReverseList,
+            payload: Payload::ReverseList(ReverseListPayload {}),
+        })
+        .await?;
+
+        // The answer takes both waiters away, as in `send_and_wait_matching`.
+        let answer = async {
+            tokio::select! {
+                Ok(envelope) = refused => Some(envelope.payload),
+                Ok(envelope) = listed => Some(envelope.payload),
+                else => None,
+            }
+        };
+        match time::timeout(Duration::from_secs(30), answer).await {
+            Ok(Some(Payload::Error(e))) => Err(WshError::Other(e.message)),
+            Ok(Some(_)) => Ok(()),
+            Ok(None) => Err(WshError::Transport("response channel dropped".into())),
+            Err(_) => Err(WshError::Timeout),
+        }
+    }
+
     /// `ReverseConnect` with operator proof (wsh #117, #145): the peer may answer with a signed
     /// `ReverseChallenge` before it accepts; this verifies it (it names the peer asked for and
     /// THIS operator's fingerprint, so a relay that rewrote `from_fingerprint` shows) and
@@ -4905,6 +4956,49 @@ mod tests {
             client.attach_session("c", true, None).await.unwrap();
         };
         tokio::join!(host, attach);
+        assert!(rig.response_tx.lock().await.is_empty(), "nobody waits");
+    }
+
+    #[tokio::test]
+    async fn a_host_hears_whether_the_relay_registered_it() {
+        let mut rig = build_test_client("sess-499");
+        let mut sent = std::mem::replace(&mut rig.outgoing_rx, mpsc::channel(1).1);
+        let registration = || ReverseRegisterPayload {
+            username: "peer".into(),
+            capabilities: Vec::new(),
+            peer_type: "host".into(),
+            shell_backend: "exec-only".into(),
+            supports_attach: false,
+            supports_replay: false,
+            supports_echo: false,
+            supports_term_sync: false,
+            public_key: vec![1; 32],
+            seq: 1,
+            record_signature: Vec::new(),
+        };
+        let peers = || Payload::ReversePeers(ReversePeersPayload { peers: Vec::new() });
+        let relay = async {
+            // Refused: the error answers the registration, and the list comes all the same.
+            sent.recv().await.unwrap();
+            sent.recv().await.unwrap();
+            let refusal = error("relay is not enabled on this server", None);
+            arrives(&rig, MsgType::Error, refusal).await;
+            arrives(&rig, MsgType::ReversePeers, peers()).await;
+            // Accepted: only the list is answered.
+            sent.recv().await.unwrap();
+            sent.recv().await.unwrap();
+            arrives(&rig, MsgType::ReversePeers, peers()).await;
+        };
+        let host = async {
+            let refused = rig.client.register_reverse_host(registration()).await;
+            let refused = refused.unwrap_err().to_string();
+            assert!(refused.contains("relay is not enabled"), "{refused}");
+            rig.client
+                .register_reverse_host(registration())
+                .await
+                .unwrap();
+        };
+        tokio::join!(relay, host);
         assert!(rig.response_tx.lock().await.is_empty(), "nobody waits");
     }
 
