@@ -332,7 +332,7 @@ fn forward_signals(session: Arc<WshSession>) {
                     "wsh: {name} sent to the remote command (again to disconnect)"
                 ))
                 .await;
-                // Not waited for here: it has its turn behind the input, and the next signal must be heard.
+                // Not waited for here: it can have to wait behind the input, and the next signal must be heard.
                 let session = session.clone();
                 tokio::spawn(async move {
                     if let Err(e) = session.signal(name).await {

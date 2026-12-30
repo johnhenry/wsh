@@ -73,11 +73,12 @@ pub(crate) enum ControlWriter {
 }
 
 impl ControlWriter {
-    /// Write one whole frame, as [`frame_encode`](wsh_core::codec::frame_encode) builds it.
-    pub(crate) async fn write(&self, frame: &[u8]) -> WshResult<()> {
+    /// Write one whole frame, as [`frame_encode`](wsh_core::codec::frame_encode) builds it. Over WebSocket it waits until the host has
+    /// room for `spare` bytes more, and a frame with less to spare can go before it.
+    pub(crate) async fn write(&self, frame: &[u8], spare: usize) -> WshResult<()> {
         match self {
             Self::WebSocket(qmux, stream) => qmux
-                .write_stream(*stream, frame)
+                .write_message(*stream, frame, spare)
                 .await
                 .map_err(WshError::from),
             Self::WebTransport(send) => webtransport::write_control(send, frame).await,
