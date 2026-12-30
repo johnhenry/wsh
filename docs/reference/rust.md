@@ -80,11 +80,9 @@ wsh --tty alice@host top                      # a terminal for the command: raw 
 
 stdout and stderr stay separate where the host offers `exec-pipes`; the exit status is the command's.
 SIGINT, SIGTERM and SIGHUP sent to `wsh` are forwarded to the command, and the same signal twice
-disconnects. One is enough when the host does not take it and nothing moves for 10 s: the host is gone, or the command does not read its input and no more
-fits before the signal. `wsh` then ends with 128 + the signal's number. Something moves when there is output, also output that waits for its reader, or when
-the host makes room for more input, which it does only as the command reads. It does so in steps of up to 512 KiB, so a command that reads less than about
-50 KB/s can be cut off too, if so much input waits that the signal does not get through. What `wsh` sends does not count: a host that is gone ends it after
-10 s, whatever still comes in on standard input.
+disconnects at once, with 128 + the signal's number, whatever still waits to be sent. One signal goes to the command and never ends `wsh` by itself: the
+command may ignore it, or be slow. It waits its turn behind the input that was read before it. If the command reads none, as in `wsh host 'sleep 300' < bigfile`,
+it can wait for ever, until the second signal. For a script: `timeout -k 5 60 wsh ...` sends SIGKILL if SIGTERM was not enough.
 `wsh connect` ends when the remote session does. Diagnostics go to stderr (`-v` for more),
 never into the command's stdout. A plain `ws://` URL is accepted only for a loopback host.
 

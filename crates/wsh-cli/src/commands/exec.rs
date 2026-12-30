@@ -18,7 +18,6 @@
 //!   it always did, on the host's terminal); use `--tty` or `wsh connect` to type to it.
 
 use std::io::{IsTerminal as _, Write as _};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -42,25 +41,9 @@ const EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// How long a command whose output nobody takes has to end.
 const HANG_UP_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// How long nothing may move before we leave after a signal that the host has not taken. Hosts give room for input in steps of up to
-/// 512 KiB, so a command that reads less than that in this time counts as one that does not read.
-#[cfg(unix)]
-const SIGNAL_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
-
 /// How long the end of a session has to be sent when we leave after a signal.
 #[cfg(unix)]
 const LEAVE_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
-
-/// Counts the output: one step before a piece is written, one after. So it is odd while we wait for our own reader.
-static OUTPUT_STEPS: AtomicU64 = AtomicU64::new(0);
-
-/// Write output of the session. A session has one task that does this.
-pub(crate) fn counted<T>(write: impl FnOnce() -> T) -> T {
-    OUTPUT_STEPS.fetch_add(1, Ordering::Relaxed);
-    let written = write();
-    OUTPUT_STEPS.fetch_add(1, Ordering::Relaxed);
-    written
-}
 
 /// How the output ended, when all of it that can be written is.
 struct Copied {
@@ -105,7 +88,7 @@ pub async fn run(
         say!("wsh: --tty ignored: standard input is not a terminal");
     }
 
-    let client = Arc::new(connect_client(&resolved, identity).await?);
+    let client = connect_client(&resolved, identity).await?;
     let use_pipes = !want_tty && !stdin_is_tty && client.has_feature(EXEC_PIPES_FEATURE).await;
     let (cols, rows) = if want_tty {
         let (cols, rows) = term::get_terminal_size();
@@ -128,7 +111,7 @@ pub async fn run(
         .context("failed to open exec session")?;
     save_last_session(&resolved, port, identity)?;
 
-    forward_signals(session.clone(), client.clone());
+    forward_signals(session.clone());
 
     // Not all of the output is where it should be.
     let mut incomplete = false;
@@ -251,8 +234,10 @@ async fn copy_output(session: &Arc<WshSession>) -> Result<Copied> {
                 Ok(n) => n,
                 Err(e) => return Ok(Some(e.to_string())),
             };
-            counted(|| stdout.write_all(&buf[..n])).context("failed writing exec output")?;
-            counted(|| stdout.flush()).context("failed flushing stdout")?;
+            stdout
+                .write_all(&buf[..n])
+                .context("failed writing exec output")?;
+            stdout.flush().context("failed flushing stdout")?;
         }
     };
     // Drained alongside stdout: stderr that nobody reads would fill its queue and
@@ -268,7 +253,10 @@ async fn copy_output(session: &Arc<WshSession>) -> Result<Copied> {
                 Err(e) => return Ok::<_, anyhow::Error>((Some(e.to_string()), lost)),
             };
             if lost.is_none() {
-                lost = counted(|| stderr.write_all(&buf[..n]).and_then(|()| stderr.flush())).err();
+                lost = stderr
+                    .write_all(&buf[..n])
+                    .and_then(|()| stderr.flush())
+                    .err();
             }
         }
     };
@@ -305,10 +293,9 @@ fn forward_stdin(session: Arc<WshSession>) {
 
 /// Pass SIGINT, SIGTERM and SIGHUP to the remote command instead of dying with them.
 /// The same signal twice means the user wants out and the command is not listening:
-/// leave, with the conventional 128 + signal status. The same after one signal that the host does not take while nothing moves: it is gone, or the
-/// command does not read the input that waits before the signal.
+/// leave, with the conventional 128 + signal status, whatever still waits. One signal never ends us: the command may be slow, or ignore it.
 #[cfg(unix)]
-fn forward_signals(session: Arc<WshSession>, client: Arc<wsh_client::WshClient>) {
+fn forward_signals(session: Arc<WshSession>) {
     use tokio::signal::unix::{signal, SignalKind};
 
     for (kind, name, number) in [
@@ -320,7 +307,6 @@ fn forward_signals(session: Arc<WshSession>, client: Arc<wsh_client::WshClient>)
             continue;
         };
         let session = session.clone();
-        let client = client.clone();
         tokio::spawn(async move {
             let mut seen = 0;
             while stream.recv().await.is_some() {
@@ -329,26 +315,12 @@ fn forward_signals(session: Arc<WshSession>, client: Arc<wsh_client::WshClient>)
                     say!("\nwsh: {name} again: disconnecting");
                     leave(&session, 128 + number).await;
                 }
-                // Not waited for here: the signal may have to wait, and the next one must be heard.
+                say!("wsh: {name} sent to the remote command (again to disconnect)");
+                // Not waited for here: it has its turn behind the input, and the next signal must be heard.
                 let session = session.clone();
-                let client = client.clone();
                 tokio::spawn(async move {
-                    let taken = async {
-                        if let Err(e) = session.signal(name).await {
-                            debug!("forwarding {name} failed: {e}");
-                            return;
-                        }
-                        say!("wsh: {name} sent to the remote command (again to disconnect)");
-                        // The answer comes once the host has come to the signal.
-                        client.answers(std::time::Duration::MAX).await;
-                    };
-                    tokio::select! {
-                        // It has it, or the connection is over, and `run` says how.
-                        () = taken => {}
-                        () = nothing_moves(&client) => {
-                            say!("wsh: the host does not take the {name}: disconnecting");
-                            leave(&session, 128 + number).await;
-                        }
+                    if let Err(e) = session.signal(name).await {
+                        debug!("forwarding {name} failed: {e}");
                     }
                 });
             }
@@ -357,24 +329,7 @@ fn forward_signals(session: Arc<WshSession>, client: Arc<wsh_client::WshClient>)
 }
 
 #[cfg(not(unix))]
-fn forward_signals(_session: Arc<WshSession>, _client: Arc<wsh_client::WshClient>) {}
-
-/// Resolves once nothing has moved for [`SIGNAL_WAIT`]: the host gave no room for more input, and there was no output, nor any that waits for
-/// our own reader. What we send does not count, so input that comes in drips does not keep us with a host that is gone.
-#[cfg(unix)]
-async fn nothing_moves(client: &wsh_client::WshClient) {
-    let signs = || (OUTPUT_STEPS.load(Ordering::Relaxed), client.room_given());
-    let mut last = signs();
-    let mut since = tokio::time::Instant::now();
-    while since.elapsed() < SIGNAL_WAIT {
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-        let now = signs();
-        if now != last || now.0 % 2 == 1 {
-            last = now;
-            since = tokio::time::Instant::now();
-        }
-    }
-}
+fn forward_signals(_session: Arc<WshSession>) {}
 
 /// End the session, if the host still takes that, and then `wsh`, whatever is still waiting.
 #[cfg(unix)]

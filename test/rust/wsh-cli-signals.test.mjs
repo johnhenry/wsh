@@ -118,12 +118,7 @@ describe('signals end the Rust wsh (#471)', { skip: process.platform === 'win32'
 
   for (const transport of ['ws', 'wt']) {
     for (const [signal, status] of [['SIGTERM', 143], ['SIGINT', 130], ['SIGHUP', 129]]) {
-      it(`${transport}: ${signal} while the command does not read its input: once is enough, twice is at once`, async () => {
-        await running(transport, 'much', 'echo ready; exec sleep 60', async ({ client, within, seen }) => {
-          client.kill(signal);
-          assert.equal(await within(15_000), status, seen.stderr);
-          assert.match(seen.stderr, new RegExp(`the host does not take the ${signal}: disconnecting`));
-        });
+      it(`${transport}: ${signal} while the command does not read its input: the second one ends it at once`, async () => {
         await running(transport, 'much', 'echo ready; exec sleep 60', async ({ client, within, seen }) => {
           client.kill(signal);
           await sleep(300);
@@ -133,19 +128,22 @@ describe('signals end the Rust wsh (#471)', { skip: process.platform === 'win32'
       });
     }
 
-    it(`${transport}: one signal ends it when the host is silent`, async () => {
+    it(`${transport}: the second signal ends it at once when the host is silent`, async () => {
       await running(transport, 'little', 'echo ready; cat', async ({ client, server, within, seen }) => {
         server.kill('SIGSTOP');
         client.kill('SIGTERM');
-        assert.equal(await within(14_000), 143, seen.stderr);
+        await sleep(300);
+        client.kill('SIGTERM');
+        assert.equal(await within(2_000), 143, seen.stderr);
       });
-      // Input that goes on coming does not keep it.
-      await running(transport, 'little', 'echo ready; cat', async ({ client, server, within, seen }) => {
-        server.kill('SIGSTOP');
-        const drip = setInterval(() => client.stdin.write('x'), 100);
-        client.stdin.on('error', () => {});
+    });
+
+    // The input takes its time here, and the signal has to wait for most of it.
+    it(`${transport}: one signal never ends it: a command that reads nothing for a while goes on when it does`, async () => {
+      await running(transport, 'much', 'trap "" TERM; echo ready; sleep 20; exec wc -c', async ({ client, within, seen }) => {
         client.kill('SIGTERM');
-        try { assert.equal(await within(14_000), 143, seen.stderr); } finally { clearInterval(drip); }
+        assert.equal(await within(40_000), 0, seen.stderr);
+        assert.match(seen.last, /20000000/);
       });
     });
 

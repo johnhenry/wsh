@@ -902,8 +902,6 @@ pub(crate) struct GatewayHub {
     /// The reason of a `Shutdown` the host sent (wsh #349): kept here, with the rest of what one
     /// connection's dispatch loop knows about its end, so `WshClient::shutdown_reason` can read it.
     shutdown_reason: Mutex<Option<String>>,
-    /// The last ping of [`WshClient::answers`](crate::WshClient::answers) that the host has answered.
-    answered: tokio::sync::watch::Sender<u64>,
     /// Bridged to a reverse host through a relay (`reverse_connect`, wsh #350): what the host stated in its `ReverseAccept`.
     /// `None` on a direct connection, where the `ServerHello` describes the host.
     bridge: Mutex<Option<Bridge>>,
@@ -918,9 +916,6 @@ pub(crate) struct Bridge {
     /// the host. Otherwise a request would be answered by the relay's own gateway, or by nobody, so none is sent.
     pub(crate) carries_gateway: bool,
 }
-
-/// The ids of the pings of [`WshClient::answers`](crate::WshClient::answers) begin here, past those of the keepalive.
-pub(crate) const FIRST_QUESTION: u64 = 1 << 40;
 
 impl Default for GatewayHub {
     /// A hub that is not connected to anything (tests).
@@ -939,7 +934,6 @@ impl GatewayHub {
             state: Mutex::new(HubState::default()),
             shares: crate::share::ShareHub::new(out.clone()),
             shutdown_reason: Mutex::new(None),
-            answered: tokio::sync::watch::Sender::new(0),
             bridge: Mutex::new(None),
             out,
         }
@@ -972,22 +966,6 @@ impl GatewayHub {
     /// The reason of the host's `Shutdown`, if one came.
     pub(crate) fn shutdown_reason(&self) -> Option<String> {
         self.shutdown_reason.lock().expect("hub").clone()
-    }
-
-    /// The host answered this ping.
-    pub(crate) fn pong(&self, id: u64) {
-        self.answered.send_if_modified(|last| {
-            let newer = id > *last && id >= FIRST_QUESTION;
-            if newer {
-                *last = id;
-            }
-            newer
-        });
-    }
-
-    /// The answers from now on, by the id of the ping.
-    pub(crate) fn answers(&self) -> tokio::sync::watch::Receiver<u64> {
-        self.answered.subscribe()
     }
 
     /// Credit is on when the host advertised `gateway-credit` (we always list it in `Hello`).

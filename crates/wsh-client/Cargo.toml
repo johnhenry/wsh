@@ -29,7 +29,7 @@ hex = "0.4"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 futures-util = "0.3"
 url = "2"
-wtransport = { version = "0.7", features = ["dangerous-configuration", "quinn"] }
+wtransport = { version = "0.7", features = ["dangerous-configuration"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

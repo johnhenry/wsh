@@ -377,7 +377,6 @@ pub struct WshClient {
     login_key: Option<ed25519_dalek::SigningKey>,
     /// Opens data streams without the transport lock (the dispatch loop holds it while it waits).
     stream_opener: Option<crate::transport::StreamOpener>,
-    room_given: Option<crate::transport::RoomGiven>,
 }
 
 /// Opens connections through the host and listens on it; cheap to clone, usable from any task.
@@ -558,7 +557,6 @@ impl WshClient {
                 Err(_) => return Err(WshError::Timeout),
             };
         let stream_opener = transport.stream_opener();
-        let room_given = transport.room_given();
         let transport = Arc::new(Mutex::new(transport));
 
         let (control_action_tx, control_action_rx) = mpsc::channel::<ControlAction>(256);
@@ -603,7 +601,6 @@ impl WshClient {
             host_key_newly_pinned: false,
             channel_binding_kinds: Vec::new(),
             stream_opener,
-            room_given,
         };
 
         // Perform handshake with timeout
@@ -751,34 +748,6 @@ impl WshClient {
     /// "the connection was lost".
     pub fn shutdown_reason(&self) -> Option<String> {
         self.gateway.shutdown_reason()
-    }
-
-    /// Whether the host answers a ping within `wait`. The ping waits its turn behind what was sent before, so `true` also says that the host has
-    /// come to that. `false` can also mean that it has no room for the input that goes first, or that its answer waits behind output that nobody
-    /// here reads.
-    pub async fn answers(&self, wait: Duration) -> bool {
-        static NEXT: std::sync::atomic::AtomicU64 =
-            std::sync::atomic::AtomicU64::new(crate::gateway::FIRST_QUESTION);
-        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let ping = Envelope {
-            msg_type: MsgType::Ping,
-            payload: Payload::PingPong(PingPongPayload { id }),
-        };
-        let Ok(frame) = frame_encode(&ping) else {
-            return false;
-        };
-        let mut answered = self.gateway.answers();
-        let asked = async {
-            self.outgoing_tx.send(frame).await.is_ok()
-                && answered.wait_for(|last| *last >= id).await.is_ok()
-        };
-        time::timeout(wait, asked).await.unwrap_or(false)
-    }
-
-    /// How often the host gave us room for more input. It does that for input it has taken: while this grows, the host is there and input moves,
-    /// however slowly. What we send does not count.
-    pub fn room_given(&self) -> u64 {
-        self.room_given.as_ref().map_or(0, |room| room.count())
     }
 
     /// Take the reverse-connect receiver for handling incoming connections.
@@ -2990,11 +2959,9 @@ impl WshClient {
                     }
                 }
 
-                // For `answers`; the keepalive does not wait for its own.
+                // Ignore pong responses (keepalive ack)
                 MsgType::Pong => {
-                    if let Payload::PingPong(pp) = &envelope.payload {
-                        gateway.pong(pp.id);
-                    }
+                    tracing::trace!("received pong");
                 }
 
                 MsgType::Exit
@@ -3926,7 +3893,6 @@ mod tests {
             host_key_newly_pinned: false,
             channel_binding_kinds: Vec::new(),
             stream_opener: None,
-            room_given: None,
             gateway: Default::default(),
         };
 
@@ -4033,7 +3999,6 @@ mod tests {
             host_key_newly_pinned: false,
             channel_binding_kinds: Vec::new(),
             stream_opener: None,
-            room_given: None,
             gateway: Default::default(),
         };
 
