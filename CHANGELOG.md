@@ -5,7 +5,7 @@
 ### Fixed
 
 - End-to-end encrypted sessions: when a `write()` failed, those after it resolved although the host dropped what they sent (#430). They are refused now, with the first error as the `cause`, until `enableE2E()` is given a new key.
-- Rust: the same in `wsh-client`, also for a `write` that was dropped half way, by a timeout for example. Where the session has no data stream, such a write leaves no trace, and the next ones arrive.
+- Rust: the same in `wsh-client`, also for a `write` that was dropped half way, by a timeout for example. Where the session has no data stream, such a write of up to 64 KiB leaves no trace, a larger one can have arrived in part, and the next ones arrive.
 - A single `write()` of more than 64 KiB on an end-to-end encrypted session with a data stream resolved, but the other side took neither it nor anything after it (#476). It goes out in pieces now, in JS and in `wsh-client`, and older versions on the other side take them.
 - On sessions without a data stream, encrypted or not, a single write of more than 1 MiB could end the connection to `wsh-server`, and one of more than 16 MiB any connection. The same for output that a command runner of the npm host gives in one piece, and for a file that is downloaded from a Rust reverse host. These go out in messages of up to 64 KiB, and so do the frames of all streams over WebSocket.
 - `wsh-client`: `close()` of an end-to-end encrypted session ends within some seconds when the host does not take what waits. With small writes behind a large one it could wait for ever.
