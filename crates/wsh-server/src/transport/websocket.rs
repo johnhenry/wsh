@@ -310,6 +310,22 @@ fn ws_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
     }
 }
 
+/// The next binary message of the reading half of a WebSocket; `None` at its end. `max_message_size` limits it, and pings are
+/// answered by the library.
+pub async fn ws_next_raw<S>(from: &mut S) -> WshResult<Option<Vec<u8>>>
+where
+    S: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    loop {
+        match from.next().await {
+            Some(Ok(Message::Binary(data))) => return Ok(Some(data.to_vec())),
+            Some(Ok(Message::Close(_))) | None => return Ok(None),
+            Some(Ok(_)) => {}
+            Some(Err(e)) => return Err(WshError::Transport(format!("WS recv failed: {e}"))),
+        }
+    }
+}
+
 /// Receive the next raw binary WebSocket message, to be fed to
 /// `QMuxConnection::receive_bytes`.
 ///

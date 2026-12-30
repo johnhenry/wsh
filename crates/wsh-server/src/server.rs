@@ -2669,46 +2669,48 @@ impl WshServer {
         let (stream_id, mut reverse_rx) = session.open_reverse(local_port).await;
         info!(remote = %remote_addr, %fingerprint, stream_id, local_port, "WISP reverse-connect bridge established");
 
-        loop {
-            tokio::select! {
-                incoming = websocket::ws_recv_raw(&mut ws_stream) => {
-                    match incoming {
-                        Ok(Some(bytes)) => {
-                            if !session.send_reverse_data(stream_id, &bytes).await {
-                                break;
-                            }
-                        }
-                        Ok(None) => {
-                            session.close_reverse(stream_id, 0).await;
-                            break;
-                        }
-                        Err(e) => {
-                            warn!(%fingerprint, stream_id, error = %e, "WISP reverse-connect read error");
-                            session.close_reverse(stream_id, 5 /* CLOSE_REASON_ERROR */).await;
-                            break;
+        // Each direction goes on by itself. When one waited for the other, and the guest's tunnel for both, nothing moved (wsh #455).
+        let (mut to_reader, mut from_reader) = ws_stream.split();
+        // Ends with the reason for the guest, when it does not know yet.
+        let input = async {
+            loop {
+                match websocket::ws_next_raw(&mut from_reader).await {
+                    Ok(Some(bytes)) => {
+                        if !session.send_reverse_data(stream_id, &bytes).await {
+                            return None;
                         }
                     }
-                }
-                event = reverse_rx.recv() => {
-                    match event {
-                        Some(wisp::ReverseEvent::Data(bytes)) => {
-                            if let Err(e) = websocket::ws_send_raw(&mut ws_stream, &bytes).await {
-                                warn!(%fingerprint, stream_id, error = %e, "failed to forward reverse data to external client");
-                                break;
-                            }
-                        }
-                        Some(wisp::ReverseEvent::Closed) | None => {
-                            // What is missing must not look like the normal end of a transfer.
-                            let reason = session.was_cut(stream_id).then(|| CloseFrame {
-                                code: CloseCode::Policy,
-                                reason: "output is missing: too little was read for 30 s".into(),
-                            });
-                            let _ = ws_stream.close(reason).await;
-                            break;
-                        }
+                    Ok(None) => return Some(0),
+                    Err(e) => {
+                        warn!(%fingerprint, stream_id, error = %e, "WISP reverse-connect read error");
+                        return Some(5 /* CLOSE_REASON_ERROR */);
                     }
                 }
             }
+        };
+        let output = async {
+            while let Some(wisp::ReverseEvent::Data(bytes)) = reverse_rx.recv().await {
+                if let Err(e) = to_reader.send(Message::Binary(bytes.into())).await {
+                    warn!(%fingerprint, stream_id, error = %e, "failed to forward reverse data to external client");
+                    return Some(5 /* CLOSE_REASON_ERROR */);
+                }
+            }
+            // What is missing must not look like the normal end of a transfer.
+            let reason = session.was_cut(stream_id).then(|| CloseFrame {
+                code: CloseCode::Policy,
+                reason: "output is missing: too little was read for 30 s".into(),
+            });
+            let _ = to_reader.send(Message::Close(reason)).await;
+            None
+        };
+        let untold = tokio::select! {
+            untold = input => untold,
+            untold = output => untold,
+        };
+        // First: the guest's tunnel must not wait for a reader that is gone.
+        drop(reverse_rx);
+        if let Some(reason) = untold {
+            session.close_reverse(stream_id, reason).await;
         }
 
         session.was_cut(stream_id); // nobody asks any more
