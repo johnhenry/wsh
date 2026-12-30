@@ -127,6 +127,8 @@ pub struct WshSession {
     /// Sender for control messages (resize, signal, close) — sent to the client's
     /// control dispatch loop.
     control_tx: tokio::sync::mpsc::Sender<ControlAction>,
+    /// Sender for signals: a queue of their own, where the client has one.
+    signal_tx: tokio::sync::mpsc::Sender<ControlAction>,
     /// End-to-end encryption state (wsh #19), set by
     /// `enable_e2e`. `None` means E2E is not active and `write()`/
     /// `handle_control` use plaintext `SessionData` as before.
@@ -358,6 +360,7 @@ impl WshSession {
         capabilities: Vec<String>,
     ) -> Self {
         Self {
+            signal_tx: control_tx.clone(),
             channel_id,
             kind,
             data_mode: SessionDataMode::Stream,
@@ -387,6 +390,7 @@ impl WshSession {
         capabilities: Vec<String>,
     ) -> Self {
         Self {
+            signal_tx: control_tx.clone(),
             channel_id,
             kind,
             data_mode: SessionDataMode::Virtual,
@@ -915,9 +919,18 @@ impl WshSession {
             .map_err(|_| WshError::Channel("control channel closed".into()))
     }
 
-    /// Send a signal to the session process.
+    /// Where signals go, if not into the queue of the input. Builder-style.
+    pub(crate) fn with_signals(
+        mut self,
+        signal_tx: tokio::sync::mpsc::Sender<ControlAction>,
+    ) -> Self {
+        self.signal_tx = signal_tx;
+        self
+    }
+
+    /// Send a signal to the session process. It goes before input that still waits here (wsh #484).
     pub async fn signal(&self, sig: &str) -> WshResult<()> {
-        self.control_tx
+        self.signal_tx
             .send(ControlAction::Signal {
                 channel_id: self.channel_id,
                 signal: sig.to_string(),

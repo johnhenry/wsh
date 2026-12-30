@@ -80,6 +80,10 @@ struct StreamState {
     /// be <= 0 while blocked (never below 0 by more than a single
     /// in-flight chunk, since we only ever reserve what's available).
     send_window: i64,
+    /// `send_window` when the peer last gave room: what it gives at a time is not less.
+    send_room: i64,
+    /// A message is being written as room comes: nothing else may come between its parts.
+    in_part: bool,
 
     recv_state: RecvState,
     /// Bytes delivered to the application (StreamData events).
@@ -103,6 +107,8 @@ impl StreamState {
             send_offset: 0,
             send_taken: 0,
             send_window: send_window as i64,
+            send_room: send_window as i64,
+            in_part: false,
             recv_state: RecvState::Recv,
             recv_offset: 0,
             recv_buffered_up_to: 0,
@@ -192,6 +198,8 @@ struct Inner {
     /// Bytes that writers have taken room for, on all streams, sent or not (see `StreamState::send_taken`).
     conn_send_taken: u64,
     conn_send_window: i64,
+    /// Like `StreamState::send_room`, for the connection.
+    conn_send_room: i64,
     /// Last conn_send_taken a DATA_BLOCKED was announced for, to avoid duplicates.
     last_data_blocked_at: i64,
 
@@ -252,6 +260,14 @@ impl Default for QMuxConnectionConfig {
     }
 }
 
+/// Whether a message can go out, see [`QMuxConnection::write_message`].
+enum Room {
+    Taken,
+    /// With what to tell the peer.
+    Wait(Vec<Vec<u8>>),
+    InPart,
+}
+
 pub struct QMuxConnection {
     inner: Mutex<Inner>,
     send: Box<dyn Fn(&[u8]) + Send + Sync>,
@@ -279,6 +295,7 @@ impl QMuxConnection {
             closed: false,
             conn_send_taken: 0,
             conn_send_window: config.initial_max_data as i64,
+            conn_send_room: config.initial_max_data as i64,
             last_data_blocked_at: -1,
             conn_recv_buffered_up_to: 0,
             conn_recv_window: config.initial_max_data,
@@ -427,6 +444,100 @@ impl QMuxConnection {
         Ok(())
     }
 
+    /// Write `message` whole, once there is room for it and for `spare` bytes more. While it waits nothing of it is written, so that
+    /// another message of the same stream, with less to spare, can go first. One that is too large for what the peer gives at a time
+    /// is written as [`write_stream`](Self::write_stream) does it, and others wait until it is through.
+    pub async fn write_message(
+        &self,
+        stream_id: u64,
+        message: &[u8],
+        spare: usize,
+    ) -> Result<(), QMuxError> {
+        loop {
+            let notified = self.send_notify.notified();
+            match self.take_room(stream_id, message.len(), spare)? {
+                Room::Taken => {
+                    let mut parts = message.chunks(MAX_STREAM_FRAME_DATA);
+                    while let Some(part) = parts.next() {
+                        if let Err(e) = self.send_taken(stream_id, part) {
+                            self.give_back(parts.map(<[u8]>::len).sum());
+                            return Err(e);
+                        }
+                    }
+                    return Ok(());
+                }
+                Room::Wait(blocked) => {
+                    for frame in blocked {
+                        (self.send)(&encode_record(&frame)?);
+                    }
+                    notified.await;
+                }
+                Room::InPart => {
+                    let written = self.write_stream(stream_id, message).await;
+                    if let Some(stream) = self.inner.lock().unwrap().streams.get_mut(&stream_id) {
+                        stream.in_part = false;
+                    }
+                    self.send_notify.notify_waiters();
+                    return written;
+                }
+            }
+        }
+    }
+
+    fn take_room(&self, stream_id: u64, bytes: usize, spare: usize) -> Result<Room, QMuxError> {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.closed {
+            return Err(closed_while_waiting());
+        }
+        let (conn_window, conn_room) = (inner.conn_send_window, inner.conn_send_room);
+        let stream = inner.streams.get_mut(&stream_id).ok_or_else(|| {
+            QMuxError::new(
+                ErrorCode::InternalError,
+                format!("write to unknown stream {stream_id}"),
+            )
+        })?;
+        if matches!(
+            stream.send_state,
+            SendState::ResetSent | SendState::DataSent
+        ) {
+            return Err(QMuxError::new(
+                ErrorCode::StreamStateError,
+                format!("stream {stream_id} is closed for writing"),
+            ));
+        }
+        if stream.in_part {
+            return Ok(Room::Wait(Vec::new()));
+        }
+        let needed = (bytes + spare) as i64;
+        // A peer may give more only when half of its window is used: waiting for more than half could be for ever.
+        if needed > stream.send_room.min(conn_room) / 2 {
+            stream.in_part = true;
+            return Ok(Room::InPart);
+        }
+        if needed > stream.send_window.min(conn_window) {
+            // Said each time that the wait goes on, as `write_stream` does it: with it goes the acknowledgement of what the peer gave
+            // last. A `wsh-server` up to `rust-v0.41.0` gives room for the connection and for the stream in two small frames, and
+            // its TCP holds the second back until the first is acknowledged, which Linux delays by 40 ms when nothing is sent.
+            let mut blocked = Vec::new();
+            if needed > stream.send_window {
+                let limit = (stream.send_taken as i64 + stream.send_window).max(0) as u64;
+                blocked.push(encode_stream_data_blocked(stream_id, limit)?);
+            }
+            let taken = inner.conn_send_taken as i64;
+            if needed > conn_window && inner.last_data_blocked_at != taken {
+                inner.last_data_blocked_at = taken;
+                blocked.push(encode_data_blocked((taken + conn_window).max(0) as u64)?);
+            }
+            return Ok(Room::Wait(blocked));
+        }
+        stream.send_state = SendState::Send;
+        stream.send_window -= bytes as i64;
+        stream.send_taken += bytes as u64;
+        inner.conn_send_window -= bytes as i64;
+        inner.conn_send_taken += bytes as u64;
+        Ok(Room::Taken)
+    }
+
     /// Wait until at least 1 byte of send window is available and
     /// reserve it; returns how many bytes may be sent now (<= requested).
     async fn wait_for_send_window(
@@ -512,13 +623,16 @@ impl QMuxConnection {
     /// Send bytes that room was taken for. When the stream has ended meanwhile, the other streams get the room back.
     fn send_taken(&self, stream_id: u64, data: &[u8]) -> Result<(), QMuxError> {
         self.send_stream_chunk(stream_id, data, false)
-            .inspect_err(|_| {
-                let mut inner = self.inner.lock().unwrap();
-                inner.conn_send_taken -= data.len() as u64;
-                inner.conn_send_window += data.len() as i64;
-                drop(inner);
-                self.send_notify.notify_waiters();
-            })
+            .inspect_err(|_| self.give_back(data.len()))
+    }
+
+    /// Room in the connection's window that was taken and is not used.
+    fn give_back(&self, bytes: usize) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.conn_send_taken -= bytes as u64;
+        inner.conn_send_window += bytes as i64;
+        drop(inner);
+        self.send_notify.notify_waiters();
     }
 
     fn send_stream_chunk(&self, stream_id: u64, data: &[u8], fin: bool) -> Result<(), QMuxError> {
@@ -768,6 +882,7 @@ impl QMuxConnection {
                 let mut inner = self.inner.lock().unwrap();
                 if let Some(v) = params.initial_max_data {
                     inner.conn_send_window = v as i64 - inner.conn_send_taken as i64;
+                    inner.conn_send_room = inner.conn_send_window;
                 }
                 inner.peer_max_streams_bidi = Some(
                     params
@@ -817,6 +932,7 @@ impl QMuxConnection {
                 let new_window = max_data as i64 - inner.conn_send_taken as i64;
                 if new_window > inner.conn_send_window {
                     inner.conn_send_window = new_window;
+                    inner.conn_send_room = new_window;
                     drop(inner);
                     self.send_notify.notify_waiters();
                 }
@@ -830,6 +946,7 @@ impl QMuxConnection {
                     let new_window = max_stream_data as i64 - s.send_taken as i64;
                     if new_window > s.send_window {
                         s.send_window = new_window;
+                        s.send_room = new_window;
                         drop(inner);
                         self.send_notify.notify_waiters();
                     }
@@ -1521,6 +1638,70 @@ mod tests {
         }
         write_task.await.unwrap().unwrap();
         assert_eq!(total, 20);
+    }
+
+    #[tokio::test]
+    async fn a_message_with_less_to_spare_goes_before_one_that_waits_for_room() {
+        let (events, _keep) = mpsc::unbounded_channel();
+        let sent = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let out = sent.clone();
+        let q = Arc::new(QMuxConnection::new(
+            QMuxConnectionConfig::default(),
+            move |record| out.lock().unwrap().extend_from_slice(record),
+            events,
+        ));
+        let id = q.open_stream().await.unwrap();
+        // The peer gives no room: all but the last part of the window is used, and one message waits.
+        let large = vec![1u8; 100_000];
+        let writer = q.clone();
+        let writing = tokio::spawn(async move {
+            for _ in 0..11 {
+                writer.write_message(id, &large, 4096).await.unwrap();
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!writing.is_finished());
+        let before = sent.lock().unwrap().len();
+        assert!(before < 1_010_000, "nothing of the one that waits is out");
+        let blocked = encode_stream_data_blocked(id, DEFAULT_INITIAL_MAX_STREAM_DATA).unwrap();
+        assert!(sent.lock().unwrap().ends_with(&blocked), "the peer is told");
+        // Room for the connection alone does not help, and the peer is told again: it may hold the rest back until it hears from here.
+        let length = sent.lock().unwrap().len();
+        let more = encode_max_data(2 * DEFAULT_INITIAL_MAX_DATA).unwrap();
+        q.receive_bytes(&encode_record(&more).unwrap());
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(sent.lock().unwrap().len() > length);
+        assert!(sent.lock().unwrap().ends_with(&blocked), "and again");
+        let small = q.write_message(id, b"now", 0);
+        tokio::time::timeout(std::time::Duration::from_secs(5), small)
+            .await
+            .expect("does not wait")
+            .unwrap();
+        assert!(sent.lock().unwrap().ends_with(b"now"));
+        let more = encode_max_stream_data(id, 2 * DEFAULT_INITIAL_MAX_STREAM_DATA).unwrap();
+        q.receive_bytes(&encode_record(&more).unwrap());
+        tokio::time::timeout(std::time::Duration::from_secs(5), writing)
+            .await
+            .expect("has room now")
+            .unwrap();
+        // More than the peer ever gives at a time: it goes out in parts, and what comes after it waits for its end.
+        let (first, second) = (q.clone(), q.clone());
+        let huge =
+            tokio::spawn(async move { first.write_message(id, &vec![2; 3_000_000], 0).await });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let next = tokio::spawn(async move { second.write_message(id, b"then", 0).await });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!huge.is_finished() && !next.is_finished());
+        let more = encode_max_stream_data(id, 8 * DEFAULT_INITIAL_MAX_STREAM_DATA).unwrap();
+        q.receive_bytes(&encode_record(&more).unwrap());
+        for write in [huge, next] {
+            tokio::time::timeout(std::time::Duration::from_secs(5), write)
+                .await
+                .expect("has room now")
+                .unwrap()
+                .unwrap();
+        }
+        assert!(sent.lock().unwrap().ends_with(b"then"));
     }
 
     #[tokio::test]
