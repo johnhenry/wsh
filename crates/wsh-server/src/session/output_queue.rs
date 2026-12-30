@@ -82,6 +82,8 @@ const NOT_KEPT_UP: u32 = 6;
 /// What still waits for an attachment whose session is over.
 #[derive(Debug)]
 pub struct Rest {
+    /// Whose it is.
+    pub user: String,
     /// It set the pace, and was waited for until the end.
     set_the_pace: bool,
     waiting: Arc<watch::Sender<usize>>,
@@ -93,14 +95,10 @@ impl Rest {
         *self.waiting.borrow()
     }
 
-    /// Which of them goes first, the last one: whoever is furthest behind; but those who set the pace only after all others. What they have
-    /// not read yet is no more than they were allowed, unless the turn came to them while they were behind.
-    pub fn rank(&self) -> (bool, usize) {
-        let waiting = self.waiting();
-        (
-            !self.set_the_pace || waiting > MAX_LAST_OF_THE_FIRST,
-            waiting,
-        )
+    /// Whether it goes only after all others: it set the pace. What it has not read yet is no more than it was allowed, unless the turn
+    /// came to it while it was behind.
+    pub fn goes_last(&self, waiting: usize) -> bool {
+        self.set_the_pace && waiting <= MAX_LAST_OF_THE_FIRST
     }
 
     pub fn cut(&self, why: String) {
@@ -199,8 +197,9 @@ impl AttachmentQueue {
         self.cut.send_replace(Some(Cut { why }));
     }
 
-    pub fn rest(&self, set_the_pace: bool) -> Rest {
+    pub fn rest(&self, user: String, set_the_pace: bool) -> Rest {
         Rest {
+            user,
             set_the_pace,
             waiting: self.waiting.clone(),
             cut: self.cut.clone(),

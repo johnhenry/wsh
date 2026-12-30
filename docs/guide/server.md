@@ -137,7 +137,7 @@ browser-safe.
 
 ## exec and pty
 
-`exec: true` runs each command with `/bin/sh`. Pass an options object for
+`exec: true` runs each command with `/bin/sh`, in a process group of its own, which gets the client's signals. Pass an options object for
 `{ cwd, env, shell, timeoutMs, clientEnv }`, or a custom `run(command, io)`
 function for a restricted host with no shell at all. A runner gets the user,
 the requested environment, an abort signal, `write()`, `writeErr()` (stderr,

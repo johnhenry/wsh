@@ -79,11 +79,11 @@ async function jsRelay(authorizedKeys, relayOptions = {}) {
   return { url: `ws://127.0.0.1:${port}`, host: (home) => ({ target: `ws://127.0.0.1:${port}/`, env: cleanEnv(home) }) };
 }
 
-async function rustRelay(authorizedKeys) {
+async function rustRelay(authorizedKeys, options = ['--enable-relay']) {
   const home = scratchHome();
   mkdirSync(path.join(home, '.wsh'));
   writeFileSync(path.join(home, '.wsh', 'authorized_keys'), `${authorizedKeys}\n`);
-  const proc = spawn(SERVER_BIN, ['--port', '0', '--generate-cert', '--enable-relay', '--config', '/dev/null/none'], { env: cleanEnv(home), stdio: ['ignore', 'pipe', 'pipe'] });
+  const proc = spawn(SERVER_BIN, ['--port', '0', '--generate-cert', ...options, '--config', '/dev/null/none'], { env: cleanEnv(home), stdio: ['ignore', 'pipe', 'pipe'] });
   procs.push(proc);
   let logs = '';
   const port = await new Promise((resolve, reject) => {
@@ -420,3 +420,25 @@ for (const [kind, makeRelay] of [['JS', jsRelay], ['Rust', rustRelay]]) {
     });
   });
 }
+
+describe('the Rust CLI as a reverse host that the relay refuses (#499)', () => {
+  for (const [what, options, prefix, reason] of [
+    ['a wsh-server without --enable-relay', [], '', /relay is not enabled on this server/],
+    ['a key without permit-relay', ['--enable-relay'], 'restrict,permit-exec ', /relay not permitted for this key/],
+  ]) {
+    it(`${what}: \`wsh reverse\` ends with the relay's reason and does not say that it is registered`, async () => {
+      const host = await hostIdentity();
+      const relay = await rustRelay(`${prefix}${host.pub}`, options);
+      const h = relay.host(host.home);
+      const proc = spawn(WSH_BIN, ['-t', 'ws', '--accept-new-host-key', 'reverse', h.target], { env: h.env, stdio: ['ignore', 'pipe', 'pipe'] });
+      procs.push(proc);
+      let out = ''; let err = '';
+      proc.stdout.on('data', (d) => { out += d; }); proc.stderr.on('data', (d) => { err += d; });
+      let code; proc.on('close', (c) => { code = c; });
+      await until(() => code !== undefined, `wsh to end (${out}${err})`);
+      assert.notEqual(code, 0);
+      assert.match(err, reason);
+      assert.doesNotMatch(out, /Registered/);
+    });
+  }
+});

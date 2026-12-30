@@ -56,6 +56,10 @@ function connectionLostError() {
   return Object.assign(new Error('wsh: the connection ended while the session was open'), { name: 'ConnectionLostError', code: 'connection-lost' });
 }
 
+/** How the sealed frames of one key go out: `failedAt` is the number of the first that did not leave, `before` settles with the last that did. */
+const newSending = () => ({ failedAt: Infinity, cause: undefined, before: Promise.resolve(), told: false });
+const afterFailure = ({ cause }) => new Error('Cannot write: an earlier write of this end-to-end encrypted session failed, and the host takes nothing after it', { cause });
+
 /** Input sent again after a resume goes in messages of at most this many bytes. */
 const INPUT_RESEND_CHUNK_BYTES = 16 * 1024;
 
@@ -152,7 +156,7 @@ export class WshSession {
   #e2eSendCounter = 0;
 
   /** Whether a sealed frame did not leave, and why: the peer takes nothing after it (#430). A new object for each key. */
-  #e2eSending = { failed: false, cause: undefined };
+  #e2eSending = newSending();
 
   /** @type {number} Next expected incoming frame counter from the peer. */
   #e2eRecvCounter = 0;
@@ -576,7 +580,7 @@ export class WshSession {
     this.#e2eSendRoleTag = ROLE_TAGS[role];
     this.#e2eRecvRoleTag = role === 'initiator' ? ROLE_TAGS.responder : ROLE_TAGS.initiator;
     this.#e2eSendCounter = 0;
-    this.#e2eSending = { failed: false, cause: undefined };
+    this.#e2eSending = newSending();
     this.#e2eRecvCounter = 0;
 
     if (this.#dataMode === 'stream') {
@@ -623,17 +627,18 @@ export class WshSession {
    */
   async #sealInTurn(bytes, send) {
     const sending = this.#e2eSending;
-    const goOn = () => {
-      if (sending.failed) throw new Error('Cannot write: an earlier write of this end-to-end encrypted session failed, and the host takes nothing after it', { cause: sending.cause });
-    };
-    const fail = (err) => { if (!sending.failed) { sending.failed = true; sending.cause = err; } };
-    goOn();
+    const goOn = (counter) => { if (sending.failedAt < counter) throw afterFailure(sending); };
+    goOn(this.#e2eSendCounter);
     const counter = this.#e2eSendCounter++;
+    const fail = (err) => { if (counter < sending.failedAt) { sending.failedAt = counter; sending.cause = err; } };
     const sealed = sealFrame(this.#e2eKey, this.#sessionId, this.#e2eSendRoleTag, counter, bytes);
     const turn = Promise.all([sealed, this.#sealing]).then(([frame]) => {
-      goOn();
-      const sent = Promise.resolve(send(frame));
-      sent.catch(fail);
+      goOn(counter);
+      const own = Promise.resolve(send(frame));
+      own.catch(fail);
+      // Not before those that were sent earlier: when one of them fails late, the receiver does not take this one (#482).
+      const sent = sending.before.then(() => { goOn(counter); return own; });
+      sending.before = sent.catch(() => {});
       return { sent };
     });
     this.#sealing = turn.catch(fail);
@@ -738,7 +743,17 @@ export class WshSession {
 
     if (this.#e2eKey !== null) {
       if (this.#streamCoalescer) {
-        await this.#streamCoalescer.write(bytes);
+        const sending = this.#e2eSending;
+        if (sending.failedAt < Infinity) throw afterFailure(sending);
+        try {
+          await this.#streamCoalescer.write(bytes);
+        } catch (err) {
+          // Writes that were gathered after the one that failed get its error too: only the first says it as it is.
+          if (err !== sending.cause) throw err;
+          if (sending.told) throw afterFailure(sending);
+          sending.told = true;
+          throw err;
+        }
       } else {
         await this.#sealAndWriteStreamChunk(bytes);
       }
