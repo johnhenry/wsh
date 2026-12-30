@@ -681,9 +681,12 @@ impl WebSocketSession {
                     biased;
                     msg = ws_read.next() => msg,
                     _ = ask.tick() => {
+                        let under_way = sent.load(Ordering::Relaxed).saturating_sub(arrived);
                         let next = asked.lock().ok().and_then(|asked| asked.front().copied());
-                        let next = next.unwrap_or_else(|| sent.load(Ordering::Relaxed));
-                        if unanswered >= MAX_UNANSWERED + next.saturating_sub(arrived) / BYTES_PER_TICK {
+                        let before_next = next.map_or(under_way, |next| next.saturating_sub(arrived));
+                        // With much under way, no less than for a whole part, also if the next ping is near: a slow link can stand still.
+                        let ahead = before_next.max(under_way.min(BYTES_PER_PING));
+                        if unanswered >= MAX_UNANSWERED + ahead / BYTES_PER_TICK {
                             tracing::error!(
                                 "the host has not answered for {} s: giving the connection up",
                                 ask_every.as_secs() * unanswered
