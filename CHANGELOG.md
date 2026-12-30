@@ -19,6 +19,7 @@
   Both report such an error and go on waiting for their answer. With an older host, or through a relay, the JS client still takes it as the refusal.
 - Rust: when the host refuses `attach_session()` or `list_sessions()` with an `Error`, `wsh-client` fails at once with the host's message (#439). It only logged the error, and failed with a timeout after 30 s. With a host that does not send `channel_id` yet, an error about another channel that comes while such a request waits now fails the request.
 - Rust: a session that the host refused to open after it had opened another one on the same connection fails at once with the host's reason, and so does a refused detach after one that worked. The refusal went to the earlier request, and `wsh-client` waited 30 s.
+- Rust: `wsh-server` that was stopped closed its connections right after the `Shutdown`, which did not always arrive: `wsh -N` then ended with 1 and "the connection to the host was lost", not with 3 (#478). It waits until each client has it now, for up to 1 s.
 
 ## 0.73.2 / Rust `rust-v0.39.1` (2026-12-30)
 

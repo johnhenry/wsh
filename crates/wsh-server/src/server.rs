@@ -30,6 +30,8 @@ use crate::upload::Upload;
 const FLOODED_HOST: &str = "the host does not keep up with what this connection sends it";
 /// How long an operator that is ended has to read the reason.
 const REASON_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long the clients have to take the `Shutdown` when the server stops. Long enough for a lost packet to be sent again.
+const GOODBYE: std::time::Duration = std::time::Duration::from_secs(1);
 /// More than the two output pipes of a command can hold when it ends (at most 1 MiB each on Linux without privileges).
 const MAX_PIPE_BYTES: usize = 2 * 1024 * 1024;
 /// The most a peer may wrap in one `RelayForward` it writes itself (the JS relay's bound).
@@ -530,10 +532,20 @@ impl WshServer {
         })
     }
 
-    /// Closes the connection of every client, after a `Shutdown` where the client states that it knows what that means; whether there was one.
-    pub fn goodbye(&self) -> impl Fn() -> bool {
+    /// Closes the connection of every client, after a `Shutdown` where the client states that it knows what that means. Done once they have it,
+    /// or after [`GOODBYE`].
+    pub fn goodbye(&self) -> impl std::future::Future<Output = ()> {
         let shutdown_tx = self.shutdown_tx.clone();
-        move || shutdown_tx.send(()).is_ok()
+        async move {
+            let _ = shutdown_tx.send(());
+            // Each connection has its receiver until it is over.
+            let _ = tokio::time::timeout(GOODBYE, async {
+                while shutdown_tx.receiver_count() > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await;
+        }
     }
 
     /// How long a connection may take, from the moment it is accepted, to complete its login
@@ -1860,6 +1872,7 @@ impl WshServer {
         // handshakes included (wsh #248); once the connection is `Authenticated` there is nothing left to wait for.
         let login_deadline = self.login_timeout().map(|t| conn.accepted_at + t);
 
+        let mut said_goodbye = false;
         let loop_result: WshResult<()> = 'session: loop {
             let login_due = login_deadline.filter(|_| !matches!(state, ConnState::Authenticated));
             tokio::select! {
@@ -1875,6 +1888,7 @@ impl WshServer {
                         };
                         if let Ok(frame) = frame_encode(&shutdown_msg) {
                             best_effort_final(write_control(&qmux, &seal, CONTROL_STREAM_ID, frame)).await;
+                            said_goodbye = true;
                         }
                     }
                     break 'session Ok(());
@@ -2473,6 +2487,15 @@ impl WshServer {
                 .await;
         }
 
+        // Closed in order: dropping a socket with unread input can take back the `Shutdown` (#478).
+        if said_goodbye {
+            let _ = tokio::time::timeout(GOODBYE, async {
+                let _ = conn.ws_stream.close(None).await;
+                while let Ok(Some(_)) = websocket::ws_recv_raw(&mut conn.ws_stream).await {}
+            })
+            .await;
+        }
+
         // The reason goes after all that was written, and this client is one that reads slowly: it gets some time.
         if let Err(WshError::Other(why)) = &loop_result {
             if why == TOO_SLOW || why == FLOODED_HOST || why == TOO_MUCH_INPUT {
@@ -2723,7 +2746,12 @@ impl WshServer {
                     };
                     if ctx.hears_shutdown {
                         if let Ok(frame) = frame_encode(&shutdown_msg) {
-                            let _ = send.write_all(&frame).await;
+                            // Until the client has it: dropping the connection discards what was not sent yet (#478).
+                            let _ = tokio::time::timeout(GOODBYE, async {
+                                let _ = send.write_all(&frame).await;
+                                let _ = send.finish().await;
+                            })
+                            .await;
                         }
                     }
                     break;
