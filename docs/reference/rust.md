@@ -87,6 +87,10 @@ never into the command's stdout. A plain `ws://` URL is accepted only for a loop
 Over WebSocket it takes longer while much input is under way, because a slow link looks the same: 10 s more for each 64 KiB, which is up to about 11 minutes with
 the 4 MiB that `wsh-server` lets a client send ahead. The same signal twice ends `wsh` at once in any case.
 
+**A computer that sleeps** loses its session over WebTransport after about 30 s, because QUIC gives a connection up that long after the last packet, on both
+sides: `wsh` then ends with status 255 (#473). Over WebSocket the session goes on afterwards (measured with 60 s), as long as the network has kept the
+connection. So `-t ws` is the better choice for a laptop.
+
 **A name with several addresses** (`localhost` is usually `::1` and `127.0.0.1`) is tried on all of them, over both transports: each address gets a head start of 250 ms, or less when it
 refuses at once, and the first that connects is used. The certificate is checked against the name whichever address answers.
 
