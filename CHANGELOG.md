@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changed
+
+- Rust: `wsh`, `wsh-client` and `wsh-server` set TCP_NODELAY on the connection under a WebSocket (#504). Much input took about a third less time over a link with a delay of 10 ms each way.
+
 ### Fixed
 
 - Rust: a signal for `wsh host command` goes before the input that still waits in `wsh` (#484). Over WebSocket one signal now reaches a command that reads no input, so `timeout 5 wsh -t ws host 'sleep 300' < bigfile` ends. Over WebTransport, and on a sealed connection, it can still wait behind input that is already on its way.
