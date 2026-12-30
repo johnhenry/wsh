@@ -260,7 +260,12 @@ describe('the Node host: a half-close does not end the other direction', () => {
     const st = {};
     const origin = net.createServer({ allowHalfOpen: true }, (s) => {
       st.sock = s; s.on('error', () => {});
-      s.on('end', () => { s.write(Buffer.alloc(4 * MiB, 1)); }); // more than the credit window: the host cannot send it all
+      s.on('end', () => {
+        s.write(Buffer.alloc(4 * MiB, 1)); // more than the credit window: the host cannot send it all
+        // macOS can take all of that at once, and then does not tell an origin with nothing left to write that the host has gone (#506).
+        const more = setInterval(() => { s.write('x'); }, 100);
+        s.once('close', () => { clearInterval(more); });
+      });
       s.resume();
     });
     const port = await serve(origin);
