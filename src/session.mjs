@@ -151,6 +151,9 @@ export class WshSession {
   /** @type {number} Next outgoing frame counter for this side. */
   #e2eSendCounter = 0;
 
+  /** Whether a sealed frame did not leave, and why: the peer takes nothing after it (#430). A new object for each key. */
+  #e2eSending = { failed: false, cause: undefined };
+
   /** @type {number} Next expected incoming frame counter from the peer. */
   #e2eRecvCounter = 0;
 
@@ -573,6 +576,7 @@ export class WshSession {
     this.#e2eSendRoleTag = ROLE_TAGS[role];
     this.#e2eRecvRoleTag = role === 'initiator' ? ROLE_TAGS.responder : ROLE_TAGS.initiator;
     this.#e2eSendCounter = 0;
+    this.#e2eSending = { failed: false, cause: undefined };
     this.#e2eRecvCounter = 0;
 
     if (this.#dataMode === 'stream') {
@@ -608,14 +612,28 @@ export class WshSession {
 
   /**
    * Seal `bytes` and send them, in the order of the calls: a small frame is sealed before a large one that was started first, and the
-   * receiver takes a frame that is out of turn for a replay (#425). Only the start of `send` is waited for by the next one.
+   * receiver takes a frame that is out of turn for a replay (#425). Only the start of `send` is waited for by the next one. Once a frame has
+   * not left, those after it are refused: the receiver would drop them (#430).
    * @private
    */
   async #sealInTurn(bytes, send) {
+    // What cannot be sealed is refused before it takes a counter. An ArrayBuffer can be one of another realm.
+    if (!ArrayBuffer.isView(bytes) && Object.prototype.toString.call(bytes) !== '[object ArrayBuffer]') throw new TypeError('write: data must be a string or bytes');
+    const sending = this.#e2eSending;
+    const goOn = () => {
+      if (sending.failed) throw new Error('Cannot write: an earlier write of this end-to-end encrypted session failed, and the host takes nothing after it', { cause: sending.cause });
+    };
+    const fail = (err) => { if (!sending.failed) { sending.failed = true; sending.cause = err; } };
+    goOn();
     const counter = this.#e2eSendCounter++;
     const sealed = sealFrame(this.#e2eKey, this.#sessionId, this.#e2eSendRoleTag, counter, bytes);
-    const turn = Promise.all([sealed, this.#sealing]).then(([frame]) => ({ sent: send(frame) }));
-    this.#sealing = turn.catch(() => {});
+    const turn = Promise.all([sealed, this.#sealing]).then(([frame]) => {
+      goOn();
+      const sent = Promise.resolve(send(frame));
+      sent.catch(fail);
+      return { sent };
+    });
+    this.#sealing = turn.catch(fail);
     await (await turn).sent;
   }
 

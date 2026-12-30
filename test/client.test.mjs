@@ -1,5 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { runInNewContext } from 'node:vm';
 import { WshTransport } from '../src/transport.mjs';
 import { MSG, keyExchange } from '../src/messages.gen.mjs';
 import { generateMlKemKeyPair, mlKemEncapsulate, mlKemDecapsulate } from '../src/mlkem.mjs';
@@ -1487,7 +1488,7 @@ describe('WshSession data-stream EOF vs EXIT/CLOSE control-message race (wsh #24
 // entirely, satisfied every existing assertion.
 
 describe('WshSession E2E guards, at the level that chooses the arguments', () => {
-  async function linkedPair(sessionId = 'sess-guard') {
+  async function linkedPair(sessionId = 'sess-guard', send = async (msg, wire) => { wire.push(msg); }) {
     const { WshSession } = await import('../src/session.mjs');
     // enableE2E wants a CryptoKey, not raw bytes -- the real one comes from
     // initiateE2E's key exchange; an imported AES-GCM key is the same shape.
@@ -1498,7 +1499,7 @@ describe('WshSession E2E guards, at the level that chooses the arguments', () =>
     const b = new WshSession(dummyTransport, 1, {}, 'pty', { dataMode: 'virtual', sessionId });
     // Captured, not auto-delivered: these tests decide what B receives.
     const wire = [];
-    a._activateVirtual(async (msg) => { wire.push(msg); });
+    a._activateVirtual((msg) => send(msg, wire));
     b._activateVirtual(async () => {});
     a.enableE2E(secret, { role: 'initiator' });
     b.enableE2E(secret, { role: 'responder' });
@@ -1533,6 +1534,49 @@ describe('WshSession E2E guards, at the level that chooses the arguments', () =>
       const counters = wire.map(({ nonce }) => Number(new DataView(nonce.buffer, nonce.byteOffset, 8).getBigUint64(0, false)));
       assert.deepEqual(counters, Array.from({ length: 20 }, (_, i) => i));
     }
+  });
+
+  it('refuses every write after one whose frame did not leave (#430), until there is a new key', async () => {
+    const secret = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+    let sends = 0;
+    const { a, b, wire } = await linkedPair('sess-failed', async (msg, out) => { if (++sends === 2) throw new Error('no room'); out.push(msg); });
+    await a.write('one');
+    const results = await Promise.allSettled([a.write('two'), a.write('three'), a.write(new Uint8Array(200_000))]);
+    assert.deepEqual(results.map((r) => r.status), ['rejected', 'rejected', 'rejected']);
+    assert.equal(results[0].reason.message, 'no room');
+    assert.match(results[1].reason.message, /an earlier write .* failed/);
+    assert.equal(results[1].reason.cause, results[0].reason);
+    await assert.rejects(a.write('four'), /an earlier write .* failed/);
+    assert.equal(wire.length, 1, 'nothing more is sent');
+
+    a.enableE2E(secret, { role: 'initiator' });
+    b.enableE2E(secret, { role: 'responder' });
+    const got = [];
+    b.onData = (d) => got.push(new TextDecoder().decode(d));
+    await a.write('with a new key');
+    b._handleControlMessage(wire[1]);
+    await settle();
+    assert.deepEqual(got, ['with a new key']);
+  });
+
+  it('something that is no data is refused by itself: the writes after it arrive', async () => {
+    const { a, wire } = await linkedPair();
+    await assert.rejects(a.write(42), TypeError);
+    await a.write('fine');
+    assert.equal(new DataView(wire[0].nonce.buffer, wire[0].nonce.byteOffset, 8).getBigUint64(0, false), 0n);
+    await a.write(runInNewContext('new ArrayBuffer(3)')); // of another realm, such as an iframe
+    assert.equal(wire.length, 2);
+  });
+
+  it('the same on a data stream', async () => {
+    const { WshSession } = await import('../src/session.mjs');
+    const session = new WshSession({ sendControl: async () => {} }, 1, {}, 'exec', { dataMode: 'stream', sessionId: 'sess-stream' });
+    const sent = [];
+    session._bind(new ReadableStream(), new WritableStream({ write(chunk) { sent.push(chunk); } }));
+    session.enableE2E(await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']), { role: 'initiator', coalesce: false });
+    await assert.rejects(session.write(42), TypeError);
+    await session.write('fine');
+    assert.equal(sent.length, 1);
   });
 
   it('never seals two frames under the same nonce (#39)', async () => {

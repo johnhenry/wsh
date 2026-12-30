@@ -8,6 +8,12 @@
   stdout. A command that read its input to the end never ended there. An `exec` runner has `io.writeErr()` for stderr; what it writes with `io.write()` stays in stdout.
 - Rust: `wsh` says so when the input has ended, the host cannot tell the command, and the command goes on for 5 s (#446).
 
+### Fixed
+
+- End-to-end encrypted sessions: when a `write()` failed, those after it resolved although the host dropped what they sent (#430). They are refused now, with the first error as the `cause`, until `enableE2E()` is given a new key.
+- Rust: the same in `wsh-client`, also for a `write` that was dropped half way, by a timeout for example. Where the session has no data stream, such a write leaves no trace, and the next ones arrive.
+- `wsh-client`: `close()` of an end-to-end encrypted session ends within some seconds when the host does not take what waits. With small writes behind a large one it could wait for ever.
+
 ## 0.73.2 / Rust `rust-v0.39.1` (2026-12-30)
 
 This release is about `wsh`, the Rust client. In the npm package only the docs change; a range such as `^0.73.0` takes it in.
