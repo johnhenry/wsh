@@ -83,6 +83,10 @@ SIGINT, SIGTERM and SIGHUP sent to `wsh` are forwarded to the command, and the s
 disconnects. `wsh connect` ends when the remote session does. Diagnostics go to stderr (`-v` for more),
 never into the command's stdout. A plain `ws://` URL is accepted only for a loopback host.
 
+**A host that has gone silent** (the network dropped the connection without a word, or the host is frozen) ends the session after 30 to 40 s, over both transports.
+Over WebSocket it takes longer while much input is under way, because a slow link looks the same: 10 s more for each 64 KiB, which is up to about 11 minutes with
+the 4 MiB that `wsh-server` lets a client send ahead. The same signal twice ends `wsh` at once in any case.
+
 **A name with several addresses** (`localhost` is usually `::1` and `127.0.0.1`) is tried on all of them, over both transports: each address gets a head start of 250 ms, or less when it
 refuses at once, and the first that connects is used. The certificate is checked against the name whichever address answers.
 
