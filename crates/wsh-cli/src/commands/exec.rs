@@ -61,11 +61,11 @@ struct Copied {
     stderr_lost: Option<std::io::Error>,
 }
 
-/// Somebody wanted this output and could not have it, as with a full disk. A reader that has gone (`| head`; a reset, if it is a socket)
-/// wants no more, and with ssh too that is no error.
+/// Somebody wanted this output and could not have it, as with a full disk. A reader that has gone (`| head`; with a socket it can be a
+/// reset, and on macOS "not connected") wants no more, and with ssh too that is no error.
 fn is_loss(e: &std::io::Error) -> bool {
-    use std::io::ErrorKind::{BrokenPipe, ConnectionReset};
-    !matches!(e.kind(), BrokenPipe | ConnectionReset)
+    use std::io::ErrorKind::{BrokenPipe, ConnectionReset, NotConnected};
+    !matches!(e.kind(), BrokenPipe | ConnectionReset | NotConnected)
 }
 
 /// Lost output is not a success, whatever the command says.
