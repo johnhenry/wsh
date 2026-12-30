@@ -4708,6 +4708,99 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_large_sealed_write_arrives_on_a_stream() {
+        use crate::e2e_frame::RoleTag;
+        for coalesce in [CoalesceOverride::Default, CoalesceOverride::Disabled] {
+            let rig = build_test_client("sess-476");
+            let (ours, theirs) = tokio::io::duplex(1024);
+            let [from, to] =
+                [(ours, RoleTag::Initiator), (theirs, RoleTag::Responder)].map(|(end, role)| {
+                    let session = WshSession::new_stream(
+                        1,
+                        ChannelKind::Exec,
+                        DuplexByteStream::boxed(end, None),
+                        rig.client.control_action_tx.clone(),
+                        vec![],
+                    );
+                    (
+                        session.with_session_credentials(Some("sess-476".to_string()), None),
+                        role,
+                    )
+                });
+            for (session, role) in [&from, &to] {
+                session.enable_e2e([7; 32], *role, coalesce).await.unwrap();
+            }
+            let data: Vec<u8> = (0..200_000_u32).map(|i| (i % 251) as u8).collect();
+            let write = async {
+                from.0.write(&data).await.unwrap();
+                from.0.close_stdin().await.unwrap();
+            };
+            let read = async {
+                let mut got = Vec::new();
+                let mut buf = vec![0; 100_000];
+                while got.len() < data.len() {
+                    let n = to.0.read(&mut buf).await.unwrap();
+                    assert!(n > 0, "it ended after {} bytes", got.len());
+                    got.extend_from_slice(&buf[..n]);
+                }
+                got
+            };
+            let ((), got) = tokio::join!(write, read);
+            assert!(got == data);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_large_write_to_a_virtual_session_goes_out_in_pieces_and_whole() {
+        for seal in [false, true] {
+            let mut rig = build_test_client("sess-430");
+            let mut session = WshSession::new_virtual(
+                1,
+                ChannelKind::Exec,
+                rig.client.control_action_tx.clone(),
+                vec![],
+            );
+            if seal {
+                session = sealed(session).await;
+            }
+            // More than the queue holds, and another write that wants to go in between.
+            let large = vec![1; 1_000_000];
+            let writes = async {
+                let (a, b) = tokio::join!(session.write(&large), session.write(b"next"));
+                a.unwrap();
+                b.unwrap();
+            };
+            let actions = &mut rig.control_action_rx;
+            let read = async {
+                let mut got = Vec::new();
+                let mut counter = 0;
+                while got.len() < large.len() + 4 {
+                    let piece = match actions.recv().await.unwrap() {
+                        ControlAction::Data { data, .. } => data,
+                        ControlAction::EncryptedData {
+                            nonce, ciphertext, ..
+                        } => crate::e2e_frame::open_frame(
+                            &[7; 32],
+                            "sess-430",
+                            counter,
+                            &nonce,
+                            &ciphertext,
+                        )
+                        .unwrap(),
+                        _ => panic!("not data"),
+                    };
+                    counter += 1;
+                    assert!(piece.len() <= 65_536, "{}", piece.len());
+                    got.extend(piece);
+                }
+                got
+            };
+            let ((), got) = tokio::join!(writes, read);
+            assert!(got[..large.len()] == large && got[large.len()..] == *b"next");
+        }
+    }
+
+    #[tokio::test]
     async fn initiate_e2e_classical_round_trip_matches_between_both_sides() {
         let mut rig_a = build_test_client("sess-e2e-classical");
         let mut rig_b = build_test_client("sess-e2e-classical");

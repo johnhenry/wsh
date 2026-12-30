@@ -30,6 +30,7 @@ import { TARGET_NAME_RE } from '../host-backends.mjs';
 import { RpcChannel, RPC_FEATURE, RPC_VIRTUAL_FEATURE, RPC_MAX_MESSAGE_PREFIX, rpcProtocolFeature } from '../rpc.mjs';
 import { RpcCreditLink, rpcChannelOfCredit, rpcCreditId } from '../rpc-virtual.mjs';
 import { sealFrame, openFrame, ROLE_TAGS } from '../e2e-frame.mjs';
+import { CHUNK_HARD_CAP_BYTES, inPieces } from '../stream-frame.mjs';
 import { E2EResponder, E2E_FEATURE, E2E_SIGN_FEATURE } from '../e2e-exchange.mjs';
 import { MULTI_OPERATOR_FEATURE } from './relay.mjs';
 import { gatewayFeatures, gatewayDatagrams } from './gateway-features.mjs';
@@ -493,6 +494,10 @@ export function createConnectionFactory(cfg) {
 
     const send = (msg) => {
       if (state.closed) return Promise.resolve();
+      // A peer takes messages up to a limit: output that a runner gave as one large piece goes out in several (#476).
+      if (msg.type === MSG.SESSION_DATA && msg.data?.byteLength > CHUNK_HARD_CAP_BYTES) {
+        return Promise.all(inPieces(msg.data).map((data) => send({ ...msg, data })));
+      }
       if (msg.type === MSG.OPEN_OK && typeof msg.session_id === 'string') sessionOfChannel.set(msg.channel_id, msg.session_id);
       if (e2eSessions.size === 0) return deliver(msg);
       // E2E is on for something: everything goes through one chain, so a sealed frame cannot be overtaken

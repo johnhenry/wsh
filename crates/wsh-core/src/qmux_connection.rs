@@ -36,6 +36,10 @@ use crate::qmux::{
     TransportParameters,
 };
 
+/// Most data in one STREAM frame, and so in one WebSocket message. Peers take messages of up to 1 MiB: a frame that filled a stream's
+/// window of the same size was over that with its header (wsh #476).
+const MAX_STREAM_FRAME_DATA: usize = 64 * 1024;
+
 pub const DEFAULT_INITIAL_MAX_DATA: u64 = 8 * 1024 * 1024;
 pub const DEFAULT_INITIAL_MAX_STREAM_DATA: u64 = 1024 * 1024;
 pub const DEFAULT_INITIAL_MAX_STREAMS_BIDI: u64 = 100;
@@ -409,7 +413,7 @@ impl QMuxConnection {
         let mut offset = 0usize;
         while offset < data.len() {
             let chunk_len = self
-                .wait_for_send_window(stream_id, data.len() - offset)
+                .wait_for_send_window(stream_id, (data.len() - offset).min(MAX_STREAM_FRAME_DATA))
                 .await?;
             let slice = &data[offset..offset + chunk_len];
             self.send_stream_chunk(stream_id, slice, false)?;
@@ -1500,6 +1504,25 @@ mod tests {
         }
         write_task.await.unwrap().unwrap();
         assert_eq!(total, 20);
+    }
+
+    #[tokio::test]
+    async fn a_write_that_fills_the_window_goes_out_in_frames_of_64_kib() {
+        let mut pair = make_pair();
+        handshake(&pair).await;
+        let stream_id = pair.client.open_stream().await.unwrap();
+        let payload: Vec<u8> = (0..3_000_000_u32).map(|i| i as u8).collect();
+        let (client, sent) = (pair.client.clone(), payload.clone());
+        let write = tokio::spawn(async move { client.write_stream(stream_id, &sent).await });
+        let mut got = Vec::new();
+        while got.len() < payload.len() {
+            if let QMuxEvent::StreamData { data, .. } = pair.server_events.recv().await.unwrap() {
+                assert!(data.len() <= MAX_STREAM_FRAME_DATA, "{}", data.len());
+                got.extend(data);
+            }
+        }
+        write.await.unwrap().unwrap();
+        assert!(got == payload);
     }
 
     #[tokio::test]

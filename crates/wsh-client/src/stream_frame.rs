@@ -75,6 +75,13 @@ pub const CHUNK_SOFT_TARGET_BYTES: usize = 16 * 1024;
 /// Hard cap on plaintext chunk size; ciphertext+tag never exceeds this + 16.
 pub const CHUNK_HARD_CAP_BYTES: usize = 64 * 1024;
 
+/// `bytes` in pieces that every receiver takes: the cap above for a sealed chunk, and well below what a peer reads as one message.
+/// A receiver does not see where a write began or ended. No bytes are one empty piece.
+pub(crate) fn in_pieces(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let empty = bytes.is_empty().then_some(bytes);
+    empty.into_iter().chain(bytes.chunks(CHUNK_HARD_CAP_BYTES))
+}
+
 /// Sanity bound on the wire length prefix, used only to fail fast on an
 /// obviously-corrupt/malicious length field rather than buffering
 /// unboundedly while waiting for a chunk that will never complete.

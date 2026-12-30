@@ -1511,7 +1511,7 @@ describe('WshSession E2E guards, at the level that chooses the arguments', () =>
   it('delivers frames in order whatever their size, and all of them before onExit and onClose', async () => {
     for (let round = 0; round < 10; round++) {
       const { a, b, wire } = await linkedPair();
-      for (let i = 0; i < 20; i++) await a.write(new Uint8Array(i % 2 ? 100 : 200_000).fill(i));
+      for (let i = 0; i < 20; i++) await a.write(new Uint8Array(i % 2 ? 100 : 60_000).fill(i));
       const got = [];
       b.onData = (d) => got.push(d[0]);
       b.onExit = () => got.push('exit');
@@ -1527,7 +1527,7 @@ describe('WshSession E2E guards, at the level that chooses the arguments', () =>
   it('sends the frames of writes that are not awaited in the order of the calls, and CLOSE after them (#425)', async () => {
     for (let round = 0; round < 10; round++) {
       const { a, wire } = await linkedPair();
-      const writes = Array.from({ length: 20 }, (_, i) => a.write(new Uint8Array(i % 2 ? 100 : 200_000)));
+      const writes = Array.from({ length: 20 }, (_, i) => a.write(new Uint8Array(i % 2 ? 100 : 60_000)));
       await a.close();
       assert.equal(wire.length, 20, 'all of them are out when close() has returned');
       await Promise.all(writes);
