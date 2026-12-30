@@ -18,8 +18,19 @@ use tokio_tungstenite::WebSocketStream;
 use tracing::{debug, error, info, warn};
 use wsh_core::{WshError, WshResult};
 
-pub(crate) trait WsIo: AsyncRead + AsyncWrite + Unpin + Send {}
-impl<T> WsIo for T where T: AsyncRead + AsyncWrite + Unpin + Send {}
+pub(crate) trait WsIo: AsyncRead + AsyncWrite + Unpin + Send {
+    /// The TCP socket below, for its options.
+    fn socket(&self) -> Option<socket2::SockRef<'_>> {
+        None
+    }
+}
+impl WsIo for tokio_rustls::server::TlsStream<tokio::net::TcpStream> {
+    fn socket(&self) -> Option<socket2::SockRef<'_>> {
+        Some(socket2::SockRef::from(self.get_ref().0))
+    }
+}
+#[cfg(test)]
+impl WsIo for tokio::io::DuplexStream {}
 
 pub(crate) type BoxedWsIo = Box<dyn WsIo>;
 
@@ -31,8 +42,6 @@ pub struct WebSocketConnection {
     pub remote_addr: SocketAddr,
     /// When the TCP connection was accepted: the clock of the login deadline (wsh #248) starts here.
     pub accepted_at: tokio::time::Instant,
-    /// The TCP socket under `ws_stream`, for its options.
-    pub socket: Option<socket2::Socket>,
 }
 
 /// How long the connection of a host of the relay is silent before TCP asks whether it is still there, and how long it waits for each of the
@@ -46,7 +55,8 @@ impl WebSocketConnection {
     /// A host that registers is listed for as long as its connection is there: one that is lost without a word is noticed after about
     /// 10 minutes, not after the system's 2 hours (wsh #452).
     pub fn notice_its_loss_sooner(&self) {
-        if let Some(Err(e)) = self.socket.as_ref().map(ask_sooner) {
+        let socket = self.ws_stream.get_ref().socket();
+        if let Some(Err(e)) = socket.as_deref().map(ask_sooner) {
             debug!(remote = %self.remote_addr, error = %e, "no shorter TCP keepalive");
         }
     }
@@ -209,7 +219,6 @@ pub fn start_listener_on(
                     if let Err(e) = socket2::SockRef::from(&stream).set_keepalive(true) {
                         debug!(remote = %addr, error = %e, "no TCP keepalive");
                     }
-                    let socket = socket2::SockRef::from(&stream).try_clone().ok();
                     let tx = tx.clone();
                     let wisp_guest_tx = wisp_guest_tx.clone();
                     let wisp_connect_tx = wisp_connect_tx.clone();
@@ -285,7 +294,6 @@ pub fn start_listener_on(
                                                     ws_stream,
                                                     remote_addr: addr,
                                                     accepted_at,
-                                                    socket,
                                                 };
                                                 if tx.send(conn).await.is_err() {
                                                     warn!("WebSocket connection channel closed");
@@ -457,9 +465,8 @@ mod tests {
     fn a_registered_host_that_is_gone_is_noticed_after_ten_minutes() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        ask_sooner(&socket2::SockRef::from(&stream).try_clone().unwrap()).unwrap();
-        // Set on the copy, in force for the connection.
         let socket = socket2::SockRef::from(&stream);
+        ask_sooner(&socket).unwrap();
         assert!(socket.keepalive().unwrap());
         let silent = socket.tcp_keepalive_time().unwrap();
         let probes =
