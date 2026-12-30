@@ -233,7 +233,7 @@ describe('Rust wsh-server: per-key capabilities on the gateway and the relay (#1
     const denied = new WshClient();
     await denied.connectReverse(s.url, { username: 'alice', keyPair: s.keys.exec.keyPair, expose: { exec: true }, transport: 'ws' }).catch(() => {});
     s.clients.push(denied);
-    await until(() => s.logs().includes('relay request refused by the key'), 'the relay refusal');
+    await until(() => s.logs().includes('relay request refused: relay not permitted for this key'), 'the relay refusal');
     const peers = await ok.listPeers();
     assert.equal(peers.filter((p) => p.fingerprint === s.keys.exec.fp).length, 0, 'the key without relay is not registered');
   });

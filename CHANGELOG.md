@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Upgrading
+
+- Rust: a relay has to be started with `wsh-server --enable-relay`. Without it, hosts can no longer register, be listed or be reached (#444). Until now the option only decided what the server advertised, so a relay without it worked. The same goes for hosts that register over WebSocket and over WebTransport.
+
+### Changed
+
+- Rust: on a session that 64 clients are attached to, 7 of the 8 further places are for all clients of the owner, also those that only watch; the last one stays free for a client that may type (#441).
+
+### Fixed
+
+- Rust: `wsh-server` without `--enable-relay` refuses relay requests as the Node host does: "relay is not enabled on this server", and an empty list of hosts (#444).
+- Rust: a host that is connected to the relay over WebSocket and is lost without a word leaves the list after about 10 minutes, not after 2 hours (#452). When data was on its way to it, it is TCP that gives up, on Linux after about 15 minutes.
+
 ## 0.74.0 / Rust `rust-v0.40.0` (2026-12-30)
 
 ### Upgrading

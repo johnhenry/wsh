@@ -116,7 +116,7 @@ Off until you turn it on, in its `config.toml`:
 | `[server] require_channel_binding` | Refuse a key login that is not bound to the host key (needs `host_key`) |
 | `[server] seal_session = "offer" \| "require"` | Sealed sessions on WebSocket (needs `host_key`). `require` refuses WebTransport and password logins |
 | `[gateway] enabled`, `allowed_destinations` | The gateway. Enabled with no destinations, it allows none. `"*"` means any public destination, with the same address classifier as the Node host |
-| `--enable-relay` | Relay registration, listing and connecting |
+| `--enable-relay` | Be a relay: hosts can register, be listed and be reached. Refused without it (up to `rust-v0.40.0` they were served all the same) |
 | `[auth] allow_password` | Password logins |
 | `[rpc] fs_root` | The `wsh-fs` RPC protocol |
 | `[[mcp.tools]]` | CLI tools offered as MCP tools |

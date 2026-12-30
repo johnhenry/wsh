@@ -2390,6 +2390,9 @@ impl WshServer {
 
                                     ConnState::Authenticated => {
                                         let ctx_ref = ctx.as_mut().expect("ctx set once Authenticated");
+                                        if matches!(envelope.msg_type, MsgType::ReverseRegister) {
+                                            conn.notice_its_loss_sooner();
+                                        }
                                         match self
                                             .dispatch_message(envelope, ctx_ref)
                                             .await
@@ -2830,6 +2833,19 @@ impl WshServer {
                 allow_fs,
             )
         }
+    }
+
+    /// Why this server is no relay for the holder of this key, with the code of the error; `None` when it is one.
+    fn relay_refusal(&self, fingerprint: &str) -> Option<(u32, &'static str)> {
+        if !self.config.enable_relay {
+            return Some((3, "relay is not enabled on this server"));
+        }
+        let allowed = self
+            .key_permissions(fingerprint)
+            .check(KeyRequest::Relay, 0);
+        allowed
+            .is_err()
+            .then_some((2, "relay not permitted for this key"))
     }
 
     /// What the authorized_keys options of the key `fingerprint` allow (wsh #122). The first line for a key decides, as on the
@@ -3340,42 +3356,42 @@ impl WshServer {
 
         match (&envelope.msg_type, &envelope.payload) {
             // ── Reverse peer messages ───────────────────────────────
-            // wsh #122: a key without `permit-relay` cannot register, list or connect (the answers are the Node host's).
+            // Not without `--enable-relay` (wsh #444), nor for a key without `permit-relay` (wsh #122). The answers are the Node host's.
+            (MsgType::ReverseList, _) if !self.config.enable_relay => Ok(Some(Envelope {
+                msg_type: MsgType::ReversePeers,
+                payload: Payload::ReversePeers(ReversePeersPayload { peers: Vec::new() }),
+            })),
             (MsgType::ReverseRegister | MsgType::ReverseList, _)
-                if self
-                    .key_permissions(&ctx.fingerprint)
-                    .check(KeyRequest::Relay, 0)
-                    .is_err() =>
+                if self.relay_refusal(&ctx.fingerprint).is_some() =>
             {
+                let (code, message) = self.relay_refusal(&ctx.fingerprint).unwrap_or_default();
                 warn!(
                     fingerprint = %&ctx.fingerprint[..8.min(ctx.fingerprint.len())],
-                    "relay request refused by the key's options"
+                    "relay request refused: {message}"
                 );
                 Ok(Some(Envelope {
                     msg_type: MsgType::Error,
                     payload: Payload::Error(ErrorPayload {
                         channel_id: None,
-                        code: 2,
-                        message: "relay not permitted for this key".into(),
+                        code,
+                        message: message.into(),
                     }),
                 }))
             }
             (MsgType::ReverseConnect, Payload::ReverseConnect(p))
-                if self
-                    .key_permissions(&ctx.fingerprint)
-                    .check(KeyRequest::Relay, 0)
-                    .is_err() =>
+                if self.relay_refusal(&ctx.fingerprint).is_some() =>
             {
+                let (_, reason) = self.relay_refusal(&ctx.fingerprint).unwrap_or_default();
                 warn!(
                     fingerprint = %&ctx.fingerprint[..8.min(ctx.fingerprint.len())],
-                    "relay request refused by the key's options"
+                    "relay request refused: {reason}"
                 );
                 Ok(Some(Envelope {
                     msg_type: MsgType::ReverseReject,
                     payload: Payload::ReverseReject(ReverseRejectPayload {
                         target_fingerprint: p.target_fingerprint.clone(),
                         username: String::new(),
-                        reason: "relay not permitted for this key".into(),
+                        reason: reason.into(),
                     }),
                 }))
             }
