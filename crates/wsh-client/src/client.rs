@@ -217,6 +217,12 @@ const EARLY_MAX_CHANNELS: usize = 16;
 const EARLY_MAX_MESSAGES: usize = 1024;
 const EARLY_MAX_BYTES: usize = 4 * 1024 * 1024;
 
+/// As many answers to the host wait to be sent. When there are more, nothing is read, and when that lasts for
+/// [`ANSWERS_LOOKS`] times [`ANSWERS_LOOK`], the connection ends.
+const ANSWERS_WAITING: usize = 256;
+const ANSWERS_LOOK: Duration = Duration::from_secs(10);
+const ANSWERS_LOOKS: u32 = 3;
+
 /// Session messages that arrive between a channel's `OpenOk` and the moment
 /// `open_session` has registered the session for it (#135).
 ///
@@ -707,7 +713,6 @@ impl WshClient {
             let response_tx = response_tx.clone();
             let sessions = sessions.clone();
             let connected = connected.clone();
-            let outgoing_tx_clone = outgoing_tx.clone();
             let accepted_relay_peers = accepted_relay_peers.clone();
             let early = early.clone();
             let gateway = gateway.clone();
@@ -722,7 +727,6 @@ impl WshClient {
                     response_tx,
                     sessions,
                     connected,
-                    outgoing_tx_clone,
                     Some(rc_tx),
                     Some(relay_tx),
                     accepted_relay_peers,
@@ -2675,7 +2679,6 @@ impl WshClient {
         response_tx: Arc<Mutex<HashMap<u8, Vec<Waiter>>>>,
         sessions: Arc<Mutex<HashMap<u32, Arc<WshSession>>>>,
         connected: Arc<Mutex<bool>>,
-        outgoing_tx: mpsc::Sender<Vec<u8>>,
         reverse_connect_tx: Option<mpsc::Sender<Envelope>>,
         relay_message_tx: Option<mpsc::Sender<Envelope>>,
         accepted_relay_peers: Arc<Mutex<HashSet<String>>>,
@@ -2684,10 +2687,16 @@ impl WshClient {
         seal: Arc<SealGate>,
     ) {
         type Handling<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>>;
+        // What answers a message of the host has a queue of its own (wsh #449). In the one for everything else it could wait for a write
+        // that ends only when the loop reads on.
+        let (answer_tx, mut answer_rx) = mpsc::channel::<Vec<u8>>(ANSWERS_WAITING);
         let mut handling: Option<Handling<'_>> = None;
         // A write waits while the host has no room, and the host may have none until its output is read: the loop goes on reading.
         let writer = transport.lock().await.control_writer();
         let mut sending: Option<Handling<'_>> = None;
+        let mut look = time::interval(ANSWERS_LOOK);
+        look.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+        let mut full = 0;
         // A signal on its way while `sending` waits for room.
         let mut signalling: Option<Handling<'_>> = None;
         let start = |frames: Vec<Vec<u8>>, spare: usize| -> Handling<'_> {
@@ -2713,8 +2722,17 @@ impl WshClient {
             }
 
             tokio::select! {
-                // Handle outgoing control messages
-                Some(frame) = outgoing_rx.recv(), if sending.is_none() => {
+                // Handle outgoing control messages, the answers first
+                Some(frame) = async {
+                    tokio::select! {
+                        biased;
+                        Some(answer) = answer_rx.recv() => {
+                            full = 0;
+                            Some(answer)
+                        }
+                        frame = outgoing_rx.recv() => frame,
+                    }
+                }, if sending.is_none() => {
                     // A sealed bridge: what leaves is sealed, in this (the sending) order.
                     let Some(frame) = seal.outgoing(frame) else { continue };
                     sending = Some(start(vec![frame], ROOM_FOR_SIGNALS));
@@ -2769,7 +2787,7 @@ impl WshClient {
                                 data,
                                 &response_tx,
                                 &sessions,
-                                &outgoing_tx,
+                                &answer_tx,
                                 &reverse_connect_tx,
                                 &relay_message_tx,
                                 &accepted_relay_peers,
@@ -2804,6 +2822,17 @@ impl WshClient {
                 sent = async { signalling.as_mut().expect("guarded").await }, if signalling.is_some() => {
                     signalling = None;
                     if !sent {
+                        let mut c = connected.lock().await;
+                        *c = false;
+                        break;
+                    }
+                }
+
+                // A host that goes on asking and takes no answer is given up. Without room for the answers nothing more is read.
+                _ = look.tick(), if handling.is_some() => {
+                    full = if answer_tx.capacity() == 0 { full + 1 } else { 0 };
+                    if full > ANSWERS_LOOKS {
+                        tracing::error!("the host takes no answers: closing the connection");
                         let mut c = connected.lock().await;
                         *c = false;
                         break;
@@ -3048,7 +3077,7 @@ impl WshClient {
                     | MsgType::ListenClose
                     | MsgType::InboundOpen
                     | MsgType::ShareRequest
-            ) && gateway.on_message(&envelope).await
+            ) && gateway.on_message(&envelope, outgoing_tx).await
             {
                 return;
             }
@@ -3412,14 +3441,15 @@ mod tests {
     use std::time::Duration;
 
     use tokio::sync::{mpsc, oneshot, Mutex};
-    use wsh_core::codec::decode_envelope;
+    use tokio::time;
+    use wsh_core::codec::{decode_envelope, frame_encode};
     use wsh_core::messages::{
         ChannelKind, ClosePayload, EncryptedFramePayload, Envelope, ErrorPayload,
-        KeyExchangePayload, MsgType, OpenOkPayload, Payload, PresencePayload, ResizePayload,
-        SessionDataMode, SessionDataPayload, SignalPayload,
+        KeyExchangePayload, MsgType, OpenOkPayload, Payload, PingPongPayload, PresencePayload,
+        ResizePayload, SessionDataMode, SessionDataPayload, ShutdownPayload, SignalPayload,
     };
 
-    use super::{known_host_label, SessionOpts, Waiter, WshClient};
+    use super::{known_host_label, SessionOpts, Waiter, WshClient, ANSWERS_WAITING};
 
     /// Bridged (wsh #350): the gateway follows the HOST's ReverseAccept, and refuses -- sending nothing -- what the bridge
     /// does not carry.
@@ -3995,7 +4025,7 @@ mod tests {
             seal: Default::default(),
             login_key: None,
             transport: Arc::new(Mutex::new(crate::transport::AnyTransport::Test(
-                crate::transport::TestTransport,
+                crate::transport::TestTransport::default(),
             ))),
             session_id: Some("sess-1".into()),
             token: None,
@@ -4102,7 +4132,7 @@ mod tests {
             seal: Default::default(),
             login_key: None,
             transport: Arc::new(Mutex::new(crate::transport::AnyTransport::Test(
-                crate::transport::TestTransport,
+                crate::transport::TestTransport::default(),
             ))),
             session_id: Some(session_id.to_string()),
             token: None,
@@ -5113,6 +5143,124 @@ mod tests {
 
         a_to_b.abort();
         b_to_a.abort();
+    }
+
+    /// A dispatch loop with a host that takes one frame, and with as much to send as the queue holds.
+    struct HeldUp {
+        host: mpsc::Sender<Vec<u8>>,
+        taken: mpsc::Receiver<Vec<u8>>,
+        gateway: Arc<crate::gateway::GatewayHub>,
+        connected: Arc<Mutex<bool>>,
+        running: tokio::task::JoinHandle<()>,
+        _open: (
+            mpsc::Sender<Vec<u8>>,
+            mpsc::Sender<ControlAction>,
+            mpsc::Sender<ControlAction>,
+        ),
+    }
+
+    async fn held_up() -> HeldUp {
+        let (host, says) = mpsc::channel(1024);
+        let (takes, taken) = mpsc::channel(1);
+        let transport = crate::transport::AnyTransport::Test(crate::transport::TestTransport {
+            says: Some(says),
+            takes: Some(takes),
+        });
+        let (outgoing_tx, outgoing_rx) = mpsc::channel(4);
+        let (action_tx, action_rx) = mpsc::channel(1);
+        let (signal_tx, signal_rx) = mpsc::channel(1);
+        let gateway: Arc<crate::gateway::GatewayHub> = Default::default();
+        let connected = Arc::new(Mutex::new(true));
+        let running = tokio::spawn(WshClient::dispatch_loop(
+            Arc::new(Mutex::new(transport)),
+            outgoing_rx,
+            action_rx,
+            signal_rx,
+            Default::default(),
+            Default::default(),
+            connected.clone(),
+            None,
+            None,
+            Default::default(),
+            Default::default(),
+            gateway.clone(),
+            Default::default(),
+        ));
+        // One is taken, one is on its way, four wait.
+        for id in 0..6 {
+            let frame = frame_encode(&ping(MsgType::Ping, id)).unwrap();
+            outgoing_tx.send(frame).await.unwrap();
+        }
+        HeldUp {
+            host,
+            taken,
+            gateway,
+            connected,
+            running,
+            _open: (outgoing_tx, action_tx, signal_tx),
+        }
+    }
+
+    fn ping(msg_type: MsgType, id: u64) -> Envelope {
+        Envelope {
+            msg_type,
+            payload: Payload::PingPong(PingPongPayload { id }),
+        }
+    }
+
+    /// A message of the host, as the transport hands it over.
+    fn said(envelope: &Envelope) -> Vec<u8> {
+        frame_encode(envelope).unwrap()[4..].to_vec()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_host_is_read_while_an_answer_to_it_waits() {
+        let mut h = held_up().await;
+        h.host.send(said(&ping(MsgType::Ping, 77))).await.unwrap();
+        let shutdown = Envelope {
+            msg_type: MsgType::Shutdown,
+            payload: Payload::Shutdown(ShutdownPayload {
+                reason: "read".into(),
+                retry_after: None,
+            }),
+        };
+        h.host.send(said(&shutdown)).await.unwrap();
+        let read = async {
+            while h.gateway.shutdown_reason().is_none() {
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        time::timeout(Duration::from_secs(5), read)
+            .await
+            .expect("what follows the ping is read");
+        // The answer goes before what waited longer, and nothing is lost.
+        let mut order = Vec::new();
+        for _ in 0..7 {
+            let frame = h.taken.recv().await.unwrap();
+            if let Payload::PingPong(p) = decode_envelope(&frame[4..]).unwrap().payload {
+                order.push(p.id);
+            }
+        }
+        assert_eq!(order, [0, 1, 77, 2, 3, 4, 5]);
+        assert!(*h.connected.lock().await);
+        h.running.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_host_that_goes_on_asking_and_takes_no_answers_is_given_up() {
+        let h = held_up().await;
+        for id in 0..ANSWERS_WAITING as u64 {
+            h.host.send(said(&ping(MsgType::Ping, id))).await.unwrap();
+        }
+        // They all find room.
+        time::sleep(Duration::from_secs(300)).await;
+        assert!(*h.connected.lock().await);
+        h.host.send(said(&ping(MsgType::Ping, 1000))).await.unwrap();
+        time::timeout(Duration::from_secs(60), h.running)
+            .await
+            .expect("the loop ends")
+            .unwrap();
+        assert!(!*h.connected.lock().await);
     }
 
     #[test]
