@@ -4,7 +4,7 @@
 
 ### Changed
 
-- Rust: `wsh`, `wsh-client` and `wsh-server` set TCP_NODELAY on the connection under a WebSocket (#504). When both ends have this version, much input took about a third less time over a link with a delay of 10 ms each way. A new `wsh` with a `wsh-server` up to `rust-v0.41.0` is about 6 to 9 % slower with much input over a very fast connection (none with that delay); updating the server ends that.
+- Rust: `wsh`, `wsh-client` and `wsh-server` set TCP_NODELAY on the connection under a WebSocket (#504). When both ends have this version, much input took about a third less time over a link with a delay of 10 ms each way. A new `wsh` with a `wsh-server` up to `rust-v0.41.0` can be up to about 9 % slower with much input over a very fast connection (none with that delay); updating the server ends that.
 
 ### Fixed
 
