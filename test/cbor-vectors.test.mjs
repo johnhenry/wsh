@@ -85,7 +85,7 @@ describe('golden vectors: what the encoders emit, the strict decoder accepts', (
   it('a field added since the released sides were recorded is named, optional, and the released shape is the current message without it', () => {
     const added = doc.vectors.filter((v) => v.added_since_release);
     assert.deepEqual(added.map((v) => `${v.name}/${v.kind}:${v.added_since_release}`), [
-      'Open/full:writer_id', 'Attach/full:writer_id', 'Resume/full:writer_id',
+      'Open/full:writer_id', 'Error/full:channel_id', 'Attach/full:writer_id', 'Resume/full:writer_id',
       'Presence/min:attachments[].input_seq', 'Presence/full:attachments[].input_seq', // a nested type is always sampled in full
       'ListenClose/full:reason',
     ]);
