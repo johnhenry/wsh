@@ -87,6 +87,11 @@ export interface WshExecIo {
   signal: AbortSignal;
   /** Send output; resolves when flow control has accepted it. Wait for it: output that is not waited for collects in memory. */
   write(data: Uint8Array | string): Promise<void>;
+  /**
+   * The same for stderr. It is kept apart where the client asked for that and the connection can (`exec-pipes`: a connection without
+   * data streams); elsewhere it goes among the output, as with `write`.
+   */
+  writeErr(data: Uint8Array | string): Promise<void>;
   /** Client stdin. A callback may return a promise that settles when it has used the bytes: the client is held up while too many wait. */
   onInput(cb: (bytes: Uint8Array) => unknown): void;
   /** Client closed stdin. */

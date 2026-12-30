@@ -142,18 +142,18 @@ export async function waitForRoom(attachments, owner) {
 /**
  * Pass output on, and pause its source while more than `MAX_WAITING_OUTPUT` of it waits.
  * @param {object} o
- * @param {(chunk: Uint8Array) => unknown} o.write - a promise it returns settles when the output has room
+ * @param {(chunk: Uint8Array, isError?: boolean) => unknown} o.write - a promise it returns settles when the output has room
  * @param {(() => void) | null} o.pause - null: the source cannot be paused
  * @param {(() => void) | null} o.resume
  * @param {() => void} [o.onTooMuch] - called once each time more than `MAX_UNPAUSED_OUTPUT` has come to wait
- * @returns {(chunk: Uint8Array) => void}
+ * @returns {(chunk: Uint8Array, isError?: boolean) => void}
  */
 export function pausing({ write, pause, resume, onTooMuch }) {
   let waiting = 0;
   let paused = false;
   let told = false;
-  return (chunk) => {
-    const sent = write(chunk);
+  return (chunk, isError) => {
+    const sent = write(chunk, isError);
     if (!isThenable(sent)) return;
     const n = chunk.byteLength + MESSAGE_COST;
     waiting += n;

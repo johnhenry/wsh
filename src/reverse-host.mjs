@@ -153,7 +153,7 @@ export function createReverseHostWith({
   // The gateway (#289) is served, and stated, only on a relay that lists `relay-gateway`: any other would answer the requests itself.
   const gatewayOn = (c) => !!backends.gateway && c.hasFeature(RELAY_GATEWAY_FEATURE);
   const bridgeFeatures = (c, e2eConfig, manyOperators) => [
-    ...hostFeatures({ mcp: backends.mcp, files: backends.files, e2e: e2eConfig, onShare, rpc: backends.rpc ?? null, gateway: gatewayOn(c) ? backends.gateway.cfg : null }, { dataStreams: false }),
+    ...hostFeatures({ execRunner: backends.execRunner, mcp: backends.mcp, files: backends.files, e2e: e2eConfig, onShare, rpc: backends.rpc ?? null, gateway: gatewayOn(c) ? backends.gateway.cfg : null }, { dataStreams: false }),
     ...(gatewayOn(c) ? [RELAY_GATEWAY_FEATURE] : []),
     ...(manyOperators ? [MULTI_OPERATOR_FEATURE] : []),
   ];

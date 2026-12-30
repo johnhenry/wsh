@@ -25,6 +25,7 @@ const MAX_TURNS_HELD = 60;
  */
 export function spawnRunner({ cwd, env, shell = true } = {}) {
   return (command, io) => new Promise((resolve) => {
+    const writeErr = (data) => (io.writeErr ? io.writeErr(data) : io.write(data));
     let proc;
     try {
       proc = spawn(command, {
@@ -34,19 +35,19 @@ export function spawnRunner({ cwd, env, shell = true } = {}) {
         stdio: ['pipe', 'pipe', 'pipe'],
       });
     } catch (err) {
-      io.write(`wsh: ${err.message}\n`).finally(() => resolve(127));
+      writeErr(`wsh: ${err.message}\n`).finally(() => resolve(127));
       return;
     }
 
     // The command waits when its output is not read, as over ssh.
     let held = false; // not `isPaused()`: a pipe that has ended can say so for good, and node resumes both when the shell exits
     const out = pausing({
-      write: (chunk) => io.write(new Uint8Array(chunk)),
+      write: (chunk, isError) => (isError ? writeErr(new Uint8Array(chunk)) : io.write(new Uint8Array(chunk))),
       pause: () => { held = true; proc.stdout.pause(); proc.stderr.pause(); },
       resume: () => { held = false; proc.stdout.resume(); proc.stderr.resume(); },
     });
-    proc.stdout.on('data', out);
-    proc.stderr.on('data', out);
+    proc.stdout.on('data', (chunk) => out(chunk));
+    proc.stderr.on('data', (chunk) => out(chunk, true));
     proc.stdin.on('error', () => { /* process exited before stdin drained */ });
     // Settles when the command's pipe has taken it, or when nobody will.
     io.onInput((bytes) => new Promise((done) => { try { proc.stdin.write(bytes, () => done()); } catch { done(); /* exited */ } }));
@@ -78,7 +79,7 @@ export function spawnRunner({ cwd, env, shell = true } = {}) {
     }, { once: true });
 
     proc.on('error', (err) => {
-      io.write(`wsh: ${err.message}\n`).finally(() => resolve(127));
+      writeErr(`wsh: ${err.message}\n`).finally(() => resolve(127));
     });
     proc.on('close', (code, signal) => {
       closed = true;
@@ -95,6 +96,7 @@ export function spawnRunner({ cwd, env, shell = true } = {}) {
  * @property {number} rows
  * @property {AbortSignal} signal - Aborts on client Close, disconnect or timeout.
  * @property {(data: Uint8Array | string) => Promise<void>} write - Send output; resolves when flow control accepts it: wait for it, or the output collects in memory.
+ * @property {(data: Uint8Array | string) => Promise<void>} [writeErr] - The same for stderr: apart from the output where the client asked for that and the connection can (`exec-pipes`), else among it, as `write` sends it.
  * @property {(cb: (bytes: Uint8Array) => unknown) => void} onInput - Client stdin. Return a promise that settles when it was taken, and the client is held up meanwhile.
  * @property {(cb: () => void) => void} onInputEnd - Client closed stdin.
  * @property {(cb: (name: string) => void) => void} onSignal - Named signal (`INT`, `TERM`, ...).
