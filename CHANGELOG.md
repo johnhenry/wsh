@@ -6,6 +6,11 @@
 
 - Rust: `wsh`, `wsh-client` and `wsh-server` set TCP_NODELAY on the connection under a WebSocket (#504). When both ends have this version, much input took about a third less time over a link with a delay of 10 ms each way.
 
+### Fixed
+
+- Rust: a signal for `wsh host command` goes before the input that still waits in `wsh` (#484). Over WebSocket one signal now reaches a command that reads no input, so `timeout 5 wsh -t ws host 'sleep 300' < bigfile` ends. Over WebTransport, and on a sealed connection, it can still wait behind input that is already on its way.
+- Rust: with `wsh-client`, `WshSession::signal()` can therefore arrive before data that was written earlier.
+
 ## 0.75.0 / Rust `rust-v0.41.0` (2026-12-30)
 
 ### Upgrading
@@ -34,11 +39,6 @@
 - Rust: `wsh reverse` says "Registered as peer" once the relay has registered the host, and ends with the relay's reason when it refuses. `wsh agent run` reports the refusal and tries again later. New in `wsh-client`: `register_reverse_host()` (#499).
 - Rust: `wsh-server` without `--enable-relay` refuses relay requests as the Node host does: "relay is not enabled on this server", and an empty list of hosts (#444).
 - Rust: a host that is connected to the relay over WebSocket and is lost without a word leaves the list after about 10 minutes, not after 2 hours (#452). When data was on its way to it, it is TCP that gives up, on Linux after about 15 minutes.
-
-### Fixed
-
-- Rust: a signal for `wsh host command` goes before the input that still waits in `wsh` (#484). Over WebSocket one signal now reaches a command that reads no input, so `timeout 5 wsh -t ws host 'sleep 300' < bigfile` ends. Over WebTransport, and on a sealed connection, it can still wait behind input that is already on its way.
-- Rust: with `wsh-client`, `WshSession::signal()` can therefore arrive before data that was written earlier.
 
 ## 0.74.0 / Rust `rust-v0.40.0` (2026-12-30)
 
