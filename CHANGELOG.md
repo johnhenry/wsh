@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- JS and Rust, over WebSocket: a sender could go up to 64 KiB over what the other side allows, when new room arrived just as it was about to send, and the other side then closed the connection (#491). It was seen as `wsh` ending with status 255 and "control channel closed", in a large input for a command that starts to read after a pause.
+
 ## 0.73.2 / Rust `rust-v0.39.1` (2026-12-30)
 
 This release is about `wsh`, the Rust client. In the npm package only the docs change; a range such as `^0.73.0` takes it in.

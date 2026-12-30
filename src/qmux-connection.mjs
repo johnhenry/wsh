@@ -64,7 +64,10 @@ class QMuxStream {
   // Send side
   #sendState = SEND_STATE.READY;
   #sendOffset = 0;
-  #sendWindow; // bytes we're currently allowed to send beyond #sendOffset
+  // #sendOffset with what a writer has taken room for and not sent yet. The window is counted from here: new room can arrive between
+  // the two, and what was taken would be free again.
+  #sendTaken = 0;
+  #sendWindow; // bytes we're currently allowed to send beyond #sendTaken
   #sendWaiters = []; // {resolve} queue, FIFO, woken as window opens
 
   // Receive side
@@ -146,9 +149,8 @@ class QMuxStream {
         offset: this.#sendOffset,
         data: slice,
         fin: false,
-      }), slice.byteLength);
+      }));
       this.#sendOffset += slice.byteLength;
-      this.#sendWindow -= slice.byteLength;
       offset += slice.byteLength;
     }
   }
@@ -171,7 +173,7 @@ class QMuxStream {
       offset: this.#sendOffset,
       data: new Uint8Array(0),
       fin: false,
-    }), 0);
+    }));
   }
 
   /** Half-close the send side: send FIN. No more write() calls after this. */
@@ -184,7 +186,7 @@ class QMuxStream {
       offset: this.#sendOffset,
       data: new Uint8Array(0),
       fin: true,
-    }), 0);
+    }));
     this.#sendState = SEND_STATE.DATA_SENT;
     this.#conn._maybeStreamClosed(this.id);
   }
@@ -202,9 +204,9 @@ class QMuxStream {
     if (reliableSize > 0) {
       this.#conn._sendFrame(encodeResetStreamAt({
         streamId: this.id, errorCode, finalSize, reliableSize: Math.min(reliableSize, finalSize),
-      }), 0);
+      }));
     } else {
-      this.#conn._sendFrame(encodeResetStream({ streamId: this.id, errorCode, finalSize }), 0);
+      this.#conn._sendFrame(encodeResetStream({ streamId: this.id, errorCode, finalSize }));
     }
     this.#sendState = SEND_STATE.RESET_SENT;
     this.#failSendWaiters(new Error(`Stream ${this.id} was reset`));
@@ -213,7 +215,7 @@ class QMuxStream {
 
   /** Tell the peer to stop sending (we're no longer interested in their data). */
   stopSending(errorCode = ERROR_CODE.APPLICATION_ERROR) {
-    this.#conn._sendFrame(encodeStopSending({ streamId: this.id, errorCode }), 0);
+    this.#conn._sendFrame(encodeStopSending({ streamId: this.id, errorCode }));
   }
 
   /**
@@ -240,10 +242,7 @@ class QMuxStream {
   #waitForSendWindow(requested) {
     const available = Math.min(requested, this.#sendWindow, this.#conn._connSendWindow());
     if (available > 0) {
-      // Also reserve against the connection-level window immediately,
-      // synchronously with this stream's own window check, so two
-      // streams can't both observe "room" and together overrun it.
-      this.#conn._reserveConnSendWindow(available);
+      this.#takeRoom(available);
       return Promise.resolve(available);
     }
 
@@ -252,7 +251,7 @@ class QMuxStream {
     // but real QUIC implementations rely on *_BLOCKED to prioritize whose
     // window to raise first, so a full-spec implementation sends them.
     if (this.#sendWindow <= 0) {
-      this.#conn._sendFrame(encodeStreamDataBlocked({ streamId: this.id, streamDataLimit: this.#sendOffset + this.#sendWindow }), 0);
+      this.#conn._sendFrame(encodeStreamDataBlocked({ streamId: this.id, streamDataLimit: this.#sendTaken + this.#sendWindow }));
     }
     if (this.#conn._connSendWindow() <= 0) {
       this.#conn._sendDataBlocked();
@@ -263,12 +262,22 @@ class QMuxStream {
     });
   }
 
+  /**
+   * Take room in this stream's window and the connection's, synchronously with the check that it is there, so that two writers
+   * can't both observe the same room and together overrun it.
+   */
+  #takeRoom(n) {
+    this.#sendWindow -= n;
+    this.#sendTaken += n;
+    this.#conn._reserveConnSendWindow(n);
+  }
+
   /** Called by the connection when peer grants more stream-level window (MAX_STREAM_DATA). */
   _grantSendWindow(newLimit) {
     // newLimit is an absolute offset limit, not a delta; MAX_STREAM_DATA
     // frames MUST NOT be allowed to reduce the window (RFC 9000 §4.1) --
     // a lower/stale value (possible if frames could reorder) is ignored.
-    const newWindow = newLimit - this.#sendOffset;
+    const newWindow = newLimit - this.#sendTaken;
     if (newWindow <= this.#sendWindow) return;
     this.#sendWindow = newWindow;
     this.#wakeSendWaiters();
@@ -289,7 +298,7 @@ class QMuxStream {
       const available = Math.min(waiter.requested, this.#sendWindow, this.#conn._connSendWindow());
       if (available <= 0) break;
       this.#sendWaiters.shift();
-      this.#conn._reserveConnSendWindow(available);
+      this.#takeRoom(available);
       waiter.resolve(available);
     }
   }
@@ -392,7 +401,7 @@ class QMuxStream {
     if (remaining <= this.#recvWindow * (1 - 1 / this.#windowParts)) {
       const newLimit = used + this.#recvWindow;
       this.#recvWindowGranted = newLimit;
-      this.#conn._sendFrame(encodeMaxStreamData({ streamId: this.id, maxStreamData: newLimit }), 0);
+      this.#conn._sendFrame(encodeMaxStreamData({ streamId: this.id, maxStreamData: newLimit }));
     }
   }
 }
@@ -408,9 +417,9 @@ export class QMuxConnection {
   #closed = false;
 
   // Connection-level flow control (send side: bytes *we* may still send)
-  #connSendOffset = 0;
+  #connSendTaken = 0; // bytes that writers have taken room for, on all streams, sent or not
   #connSendWindow;
-  #lastDataBlockedAt = -1; // last connSendOffset a DATA_BLOCKED was announced for, to avoid duplicates
+  #lastDataBlockedAt = -1; // last connSendTaken a DATA_BLOCKED was announced for, to avoid duplicates
 
   // Connection-level flow control (receive side: bytes we allow the peer to send)
   #connRecvBufferedUpTo = 0;
@@ -586,7 +595,7 @@ export class QMuxConnection {
     switch (frame.frameType) {
       case 'QX_TRANSPORT_PARAMETERS': {
         if (frame.params.initial_max_data !== undefined) {
-          this.#connSendWindow = Number(frame.params.initial_max_data) - this.#connSendOffset;
+          this.#connSendWindow = Number(frame.params.initial_max_data) - this.#connSendTaken;
         }
         this.#peerMaxStreamsBidi = frame.params.initial_max_streams_bidi !== undefined
           ? Number(frame.params.initial_max_streams_bidi)
@@ -622,7 +631,7 @@ export class QMuxConnection {
         break;
       }
       case 'MAX_DATA': {
-        const newWindow = Number(frame.maxData) - this.#connSendOffset;
+        const newWindow = Number(frame.maxData) - this.#connSendTaken;
         if (newWindow > this.#connSendWindow) {
           this.#connSendWindow = newWindow;
           this.#wakeAllStreamSendWaiters();
@@ -737,9 +746,8 @@ export class QMuxConnection {
 
   // ── Internal hooks used by QMuxStream ───────────────────────────
 
-  _sendFrame(frameBytes, dataLength) {
+  _sendFrame(frameBytes) {
     this.#send(encodeRecord(frameBytes));
-    this.#connSendOffset += dataLength;
   }
 
   _connSendWindow() {
@@ -748,14 +756,15 @@ export class QMuxConnection {
 
   _reserveConnSendWindow(n) {
     this.#connSendWindow -= n;
+    this.#connSendTaken += n;
   }
 
   _sendDataBlocked() {
     // Avoid spamming an identical DATA_BLOCKED for the same limit on
     // every single blocked write -- only announce when the limit we're
     // blocked on has actually changed since the last announcement.
-    if (this.#lastDataBlockedAt === this.#connSendOffset) return;
-    this.#lastDataBlockedAt = this.#connSendOffset;
-    this.#send(encodeRecord(encodeDataBlocked(this.#connSendOffset + this.#connSendWindow)));
+    if (this.#lastDataBlockedAt === this.#connSendTaken) return;
+    this.#lastDataBlockedAt = this.#connSendTaken;
+    this.#send(encodeRecord(encodeDataBlocked(this.#connSendTaken + this.#connSendWindow)));
   }
 }
