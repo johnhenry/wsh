@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- When more than 256 MiB of output wait on the whole server, both hosts now detach a client of the user for whom the most waits (#440). It was the client that was furthest behind, also when that was the only one of its user, and only briefly slow.
+
 ## 0.74.0 / Rust `rust-v0.40.0` (2026-12-30)
 
 ### Upgrading

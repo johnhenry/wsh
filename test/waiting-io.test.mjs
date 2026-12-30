@@ -322,6 +322,21 @@ describe('who sets the pace', () => {
     assert.ok(waiting(...all) <= all.length * 2 * MAX_WAITING_OUTPUT);
   });
 
+  for (const ends of [false, true]) {
+    it(`a user with one viewer keeps it while more waits for another user${ends ? ', also when the sessions are over' : ''}`, () => {
+      const { reg, create, attach } = setup();
+      const one = create(); const alone = attach(one, 'guest', 'readonly');
+      push(one, 30);
+      const many = create(); const viewers = Array.from({ length: 13 }, () => attach(many, 'other', 'readonly'));
+      if (ends) one.finish(0);
+      push(many, 20);
+      if (ends) many.finish(0);
+      assert.equal(alone.why, null, 'the furthest behind, but of a user with little');
+      assert.ok(viewers.some((a) => a.why !== null) && viewers.some((a) => a.why === null));
+      reg.closeAll();
+    });
+  }
+
   it('sessions that end with a little waiting for each are limited too', () => {
     const { reg, create, attach } = setup(); const all = [];
     for (let n = 0; n < 90; n++) {
