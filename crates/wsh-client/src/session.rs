@@ -221,6 +221,8 @@ enum SessionBackend {
 
 /// How long the end of a session waits for the peer to take the end of its stream.
 const STREAM_CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+/// How long it waits before that for small writes that were still being gathered, if the peer is slow to take what went before.
+const STREAM_FLUSH_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The data stream of a stream-mode session, its two directions apart: a read that waits for output does not hold up
 /// input, and a write that waits for the peer does not hold up output.
@@ -330,9 +332,7 @@ async fn seal_and_write_stream_chunk(
     // Held until the chunk is written: chunks go out whole, and in the order of their counters.
     let mut turn = sending.lock().await;
     if turn.unfinished {
-        return Err(WshError::Channel(
-            "an earlier write of this end-to-end encrypted session failed or was given up, and the host takes nothing after it".into(),
-        ));
+        return Err(stream_frame::earlier_write_failed());
     }
     let (nonce, ciphertext) = e2e_frame::seal_frame(key, session_id, role, turn.next, bytes)?;
     let wire = stream_frame::encode_chunk(&nonce, &ciphertext)?;
@@ -939,10 +939,14 @@ impl WshSession {
                 // bytes that never hit the byte/timer threshold.
                 let coalescer = self.stream_coalescer.lock().await.clone();
                 if let Some(coalescer) = coalescer {
-                    if let Err(err) = coalescer.flush().await {
-                        tracing::error!(
+                    match tokio::time::timeout(STREAM_FLUSH_WAIT, coalescer.flush()).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => tracing::error!(
                             "[wsh:session] failed to flush coalesced stream E2E writes on close: {err}"
-                        );
+                        ),
+                        Err(_) => tracing::error!(
+                            "[wsh:session] the peer did not take the last writes before the close"
+                        ),
                     }
                 }
                 stream.end_writes();

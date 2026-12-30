@@ -617,6 +617,8 @@ export class WshSession {
    * @private
    */
   async #sealInTurn(bytes, send) {
+    // What cannot be sealed is refused before it takes a counter. An ArrayBuffer can be one of another realm.
+    if (!ArrayBuffer.isView(bytes) && Object.prototype.toString.call(bytes) !== '[object ArrayBuffer]') throw new TypeError('write: data must be a string or bytes');
     const sending = this.#e2eSending;
     const goOn = () => {
       if (sending.failed) throw new Error('Cannot write: an earlier write of this end-to-end encrypted session failed, and the host takes nothing after it', { cause: sending.cause });
@@ -715,8 +717,6 @@ export class WshSession {
       // write must never be mistaken for it.
       if (this.#capabilities.includes('stdin-eof') && (typeof data === 'string' ? data.length === 0 : data.byteLength === 0)) return;
       if (this.#e2eKey !== null) {
-        // What cannot be sealed is refused before it takes a counter.
-        if (typeof data !== 'string' && !ArrayBuffer.isView(data) && !(data instanceof ArrayBuffer)) throw new TypeError('write: data must be a string or bytes');
         const bytes = typeof data === 'string' ? textEncoder.encode(data) : data;
         await this.#sealInTurn(bytes, ({ nonce, ciphertext }) => this.#virtualBackend.writeEncrypted({ nonce, ciphertext, sessionId: this.#sessionId }));
         return;

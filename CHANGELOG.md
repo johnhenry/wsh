@@ -6,6 +6,7 @@
 
 - End-to-end encrypted sessions: when a `write()` failed, those after it resolved although the host dropped what they sent (#430). They are refused now, with the first error as the `cause`, until `enableE2E()` is given a new key.
 - Rust: the same in `wsh-client`, also for a `write` that was dropped half way, by a timeout for example. Where the session has no data stream, such a write leaves no trace, and the next ones arrive.
+- `wsh-client`: `close()` of an end-to-end encrypted session ends within some seconds when the host does not take what waits. With small writes behind a large one it could wait for ever.
 
 ## 0.73.1 / Rust `rust-v0.39.0` (2026-12-27)
 

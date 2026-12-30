@@ -4656,6 +4656,57 @@ mod tests {
         drop(theirs);
     }
 
+    /// A session that gathers small writes, on a stream that takes 64 bytes until someone reads.
+    async fn gathering() -> (Arc<WshSession>, tokio::io::DuplexStream, TestClientRig) {
+        let rig = build_test_client("sess-430");
+        let (ours, theirs) = tokio::io::duplex(64);
+        let session = WshSession::new_stream(
+            1,
+            ChannelKind::Exec,
+            DuplexByteStream::boxed(ours, None),
+            rig.client.control_action_tx.clone(),
+            vec![],
+        )
+        .with_session_credentials(Some("sess-430".to_string()), None);
+        session
+            .enable_e2e(
+                [7; 32],
+                crate::e2e_frame::RoleTag::Initiator,
+                CoalesceOverride::Default,
+            )
+            .await
+            .unwrap();
+        (Arc::new(session), theirs, rig)
+    }
+
+    #[tokio::test]
+    async fn close_ends_while_a_batch_is_stuck_with_or_without_small_writes_behind_it() {
+        for behind in [false, true] {
+            let (session, _theirs, _rig) = gathering().await;
+            let writer = session.clone();
+            let stuck = tokio::spawn(async move { writer.write(&[0; 20_000]).await });
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if behind {
+                session.write(b"small").await.unwrap();
+            }
+            tokio::time::timeout(Duration::from_secs(9), session.close())
+                .await
+                .expect("close ends")
+                .unwrap();
+            stuck.await.unwrap().unwrap_err();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_small_write_after_a_batch_that_was_given_up_is_refused() {
+        let (session, _theirs, _rig) = gathering().await;
+        tokio::time::timeout(Duration::from_millis(100), session.write(&[0; 20_000]))
+            .await
+            .unwrap_err();
+        let e = session.write(b"later").await.unwrap_err();
+        assert!(e.to_string().contains("an earlier write"), "{e}");
+    }
+
     #[tokio::test]
     async fn initiate_e2e_classical_round_trip_matches_between_both_sides() {
         let mut rig_a = build_test_client("sess-e2e-classical");

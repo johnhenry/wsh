@@ -1,5 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { runInNewContext } from 'node:vm';
 import { WshTransport } from '../src/transport.mjs';
 import { MSG, keyExchange } from '../src/messages.gen.mjs';
 import { generateMlKemKeyPair, mlKemEncapsulate, mlKemDecapsulate } from '../src/mlkem.mjs';
@@ -1563,6 +1564,19 @@ describe('WshSession E2E guards, at the level that chooses the arguments', () =>
     await assert.rejects(a.write(42), TypeError);
     await a.write('fine');
     assert.equal(new DataView(wire[0].nonce.buffer, wire[0].nonce.byteOffset, 8).getBigUint64(0, false), 0n);
+    await a.write(runInNewContext('new ArrayBuffer(3)')); // of another realm, such as an iframe
+    assert.equal(wire.length, 2);
+  });
+
+  it('the same on a data stream', async () => {
+    const { WshSession } = await import('../src/session.mjs');
+    const session = new WshSession({ sendControl: async () => {} }, 1, {}, 'exec', { dataMode: 'stream', sessionId: 'sess-stream' });
+    const sent = [];
+    session._bind(new ReadableStream(), new WritableStream({ write(chunk) { sent.push(chunk); } }));
+    session.enableE2E(await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']), { role: 'initiator', coalesce: false });
+    await assert.rejects(session.write(42), TypeError);
+    await session.write('fine');
+    assert.equal(sent.length, 1);
   });
 
   it('never seals two frames under the same nonce (#39)', async () => {
