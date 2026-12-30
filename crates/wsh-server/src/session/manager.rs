@@ -1177,8 +1177,13 @@ fn most_attached(
     writer_id: Option<&str>,
 ) -> Option<usize> {
     session.attachments.retain(|a| !a.tx.is_closed());
-    let owner = att.mode == "control" && att.identity == session.identity();
-    let most = MAX_ATTACHMENTS + if owner { MORE_FOR_THE_OWNER } else { 0 };
+    // The last of the owner's places is for a client that may type.
+    let more = match (att.identity == session.identity(), att.mode.as_str()) {
+        (true, "control") => MORE_FOR_THE_OWNER,
+        (true, _) => MORE_FOR_THE_OWNER - 1,
+        (false, _) => 0,
+    };
+    let most = MAX_ATTACHMENTS + more;
     let is_its = |w: &&InputWriter| Some(w.id.as_str()) == writer_id && w.identity == att.identity;
     let comes_back = att.mode == "control"
         && session.writers.iter().find(is_its).is_some_and(|w| {
@@ -2572,15 +2577,18 @@ mod tests {
         for channel in 2..=64 {
             all.push(join(channel, "readonly", "bob", None).await.unwrap());
         }
-        for (mode, user) in [("readonly", "alice"), ("control", "bob")] {
-            let refused = join(99, mode, user, Some("new")).await;
+        for mode in ["readonly", "control"] {
+            let refused = join(99, mode, "bob", Some("new")).await;
             assert!(matches!(refused, Err(AttachError::Full(why)) if why.contains("(64)")));
         }
         // A writer that comes back takes its own place.
         all[0] = join(100, "control", "bob", Some("w")).await.unwrap();
-        for channel in 201..=208 {
-            all.push(join(channel, "control", "alice", None).await.unwrap());
+        for channel in 201..=207 {
+            all.push(join(channel, "readonly", "alice", None).await.unwrap());
         }
+        // The last place of the owner is for typing.
+        assert!(join(208, "readonly", "alice", None).await.is_err());
+        all.push(join(208, "control", "alice", None).await.unwrap());
         assert!(join(209, "control", "alice", None).await.is_err());
         // One that has gone makes room, whether or not that was noticed.
         all.truncate(63);

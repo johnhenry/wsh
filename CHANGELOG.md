@@ -19,6 +19,21 @@
 ### Changed
 
 - When more than 256 MiB of output wait on the whole server, both hosts now detach a client of the user for whom the most waits (#440). It was the client that was furthest behind, also when that was the only one of its user, and only briefly slow.
+- **Rust, if you run a relay:** start it with `wsh-server --enable-relay` (#444). Until now a server without the option relayed too; the option only decided what it advertised. Without it now:
+  - hosts cannot register: `wsh reverse` logs "relay is not enabled on this server", but still prints "Registered as peer" before that, and goes on waiting (#499);
+  - lists of hosts are empty, and connecting to a host is refused with the same reason;
+  - `wsh-server` logs "relay request refused", and the first time also "this server is not a relay: ... start it with --enable-relay".
+
+  This applies over WebSocket and WebTransport. The option exists in older versions too, so it can be added before the upgrade.
+
+### Changed
+
+- Rust: on a session that 64 clients are attached to, 7 of the 8 further places are for all clients of the owner, also those that only watch; the last one stays free for a client that may type (#441).
+
+### Fixed
+
+- Rust: `wsh-server` without `--enable-relay` refuses relay requests as the Node host does: "relay is not enabled on this server", and an empty list of hosts (#444).
+- Rust: a host that is connected to the relay over WebSocket and is lost without a word leaves the list after about 10 minutes, not after 2 hours (#452). When data was on its way to it, it is TCP that gives up, on Linux after about 15 minutes.
 
 ## 0.74.0 / Rust `rust-v0.40.0` (2026-12-30)
 
