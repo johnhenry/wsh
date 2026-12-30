@@ -22,7 +22,7 @@ use crate::gateway::GatewayHub;
 use crate::known_hosts::{HostStatus, KnownHosts};
 use crate::seal_gate::SealGate;
 use crate::session::{ControlAction, SessionInfo, SessionOpts, WshSession};
-use crate::transport::{self, AnyTransport, ControlWriter};
+use crate::transport::{self, AnyTransport};
 
 /// Configuration for connecting to a wsh server.
 #[derive(Debug, Clone)]
@@ -2741,15 +2741,6 @@ impl WshClient {
         let mut sending: Option<Handling<'_>> = None;
         // A signal on its way while `sending` waits for room.
         let mut signalling: Option<Handling<'_>> = None;
-        let start_input = |writer: ControlWriter, channel_id: u32, data: Vec<u8>| -> Handling<'_> {
-            Box::pin(async move {
-                let sent = writer.write_input(channel_id, data, ROOM_FOR_SIGNALS).await;
-                if let Err(e) = &sent {
-                    tracing::error!("failed to send input: {}", e);
-                }
-                sent.is_ok()
-            })
-        };
         let start = |frames: Vec<Vec<u8>>, spare: usize| -> Handling<'_> {
             let (writer, transport) = (writer.clone(), transport.clone());
             Box::pin(async move {
@@ -2801,14 +2792,6 @@ impl WshClient {
 
                 // Handle control actions from sessions (input, resize, close)
                 Some(action) = action_rx.recv(), if sending.is_none() => {
-                    // Frames of a sealed connection are made whole, one after the other.
-                    let action = match (action, &writer) {
-                        (ControlAction::Data { channel_id, data }, Some(writer)) if seal.scope().is_none() => {
-                            sending = Some(start_input(writer.clone(), channel_id, data));
-                            continue;
-                        }
-                        (action, _) => action,
-                    };
                     let mut frames = Vec::new();
                     // Signals sent before a `Close` must not come after it.
                     if matches!(action, ControlAction::Close { .. }) {

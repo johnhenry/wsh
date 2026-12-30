@@ -11,9 +11,7 @@ pub mod webtransport;
 pub use websocket::WebSocketSession;
 pub use webtransport::{CertPolicy, WebTransportSession};
 
-use wsh_core::codec::frame_encode;
 use wsh_core::error::{WshError, WshResult};
-use wsh_core::messages::{Envelope, MsgType, Payload, SessionDataPayload};
 use wsh_core::transport::{IdentifiedStream, TransportSession};
 
 /// Transport kind, inferred from the connection URL.
@@ -84,36 +82,6 @@ impl ControlWriter {
                 .await
                 .map_err(WshError::from),
             Self::WebTransport(send) => webtransport::write_control(send, frame).await,
-        }
-    }
-
-    /// Write input for a session. Over WebSocket it is cut where the host's room ends, less `spare` bytes: what the host gives is used
-    /// at once, and between two messages a signal can go (wsh #484).
-    pub(crate) async fn write_input(
-        &self,
-        channel_id: u32,
-        mut data: Vec<u8>,
-        spare: usize,
-    ) -> WshResult<()> {
-        /// More than a `SessionData` message needs beside its data.
-        const AROUND: usize = 128;
-        loop {
-            let mut rest = Vec::new();
-            if let Self::WebSocket(qmux, stream) = self {
-                let least = data.len().min(1024) + AROUND;
-                if let Some(room) = qmux.room_for_message(*stream, least, spare).await? {
-                    rest = data.split_off(data.len().min(room - AROUND));
-                }
-            }
-            let message = Envelope {
-                msg_type: MsgType::SessionData,
-                payload: Payload::SessionData(SessionDataPayload { channel_id, data }),
-            };
-            self.write(&frame_encode(&message)?, spare).await?;
-            if rest.is_empty() {
-                return Ok(());
-            }
-            data = rest;
         }
     }
 }
