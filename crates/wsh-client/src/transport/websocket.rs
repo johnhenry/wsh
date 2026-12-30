@@ -504,10 +504,9 @@ async fn open_qmux_stream(
 /// the input that the host has no room for.
 const ASK_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 /// Pings without an answer after which the host is gone: after 30 to 40 s, as over WebTransport.
-const MAX_UNANSWERED: usize = 3;
-/// The host has one ping more to answer for each of these that were sent to it since it was last heard: the ping comes behind them, and the
-/// link can be slow.
-const BYTES_PER_PING: usize = 64 * 1024;
+const MAX_UNANSWERED: u64 = 3;
+/// The host has the time of one ping more for each of these that are under way to it: the ping comes behind them, and the link can be slow.
+const BYTES_PER_PING: u64 = 64 * 1024;
 
 impl WebSocketSession {
     /// A handle that opens data streams without the transport lock.
@@ -613,17 +612,25 @@ impl WebSocketSession {
         // Pings and pongs. They are of no use late, so what does not fit is left out.
         let (keepalive_tx, mut keepalive_rx) = mpsc::channel::<Message>(4);
         // Written apart from reading: a host that takes nothing must not keep us from noticing that it is gone.
-        let unheard = std::sync::atomic::AtomicUsize::new(0);
+        // What was sent, and how much of it has reached the host: a ping has the first number, and so has its answer.
+        let sent = std::sync::atomic::AtomicU64::new(0);
+        let mut arrived = 0;
         let writing = async {
             loop {
                 let message = tokio::select! {
-                    Some(message) = keepalive_rx.recv() => message,
+                    Some(message) = keepalive_rx.recv() => match message {
+                        Message::Ping(_) => {
+                            let before = sent.load(Ordering::Relaxed);
+                            Message::Ping(before.to_be_bytes().to_vec().into())
+                        }
+                        other => other,
+                    },
                     bytes = outbound_rx.recv() => match bytes {
                         Some(bytes) => Message::Binary(bytes.into()),
                         None => break,
                     },
                 };
-                unheard.fetch_add(message.len(), Ordering::Relaxed);
+                sent.fetch_add(message.len() as u64, Ordering::Relaxed);
                 if ws_sink.send(message).await.is_err() {
                     break;
                 }
@@ -641,10 +648,11 @@ impl WebSocketSession {
                     biased;
                     msg = ws_read.next() => msg,
                     _ = ask.tick() => {
-                        if unanswered >= MAX_UNANSWERED + unheard.load(Ordering::Relaxed) / BYTES_PER_PING {
+                        let under_way = sent.load(Ordering::Relaxed).saturating_sub(arrived);
+                        if unanswered >= MAX_UNANSWERED + under_way / BYTES_PER_PING {
                             tracing::error!(
                                 "the host has not answered for {} s: giving the connection up",
-                                ask_every.as_secs() * unanswered as u64
+                                ask_every.as_secs() * unanswered
                             );
                             break;
                         }
@@ -654,7 +662,6 @@ impl WebSocketSession {
                     }
                 };
                 unanswered = 0;
-                unheard.store(0, Ordering::Relaxed);
                 match msg {
                     Some(Ok(Message::Binary(data))) => {
                         if data.len() > MAX_WS_FRAME_SIZE {
@@ -669,6 +676,11 @@ impl WebSocketSession {
                     }
                     Some(Ok(Message::Ping(payload))) => {
                         let _ = keepalive_tx.try_send(Message::Pong(payload));
+                    }
+                    Some(Ok(Message::Pong(payload))) => {
+                        if let Ok(before) = payload.as_ref().try_into() {
+                            arrived = arrived.max(u64::from_be_bytes(before));
+                        }
                     }
                     Some(Ok(_)) => continue,
                     Some(Err(e)) => {
