@@ -13,6 +13,9 @@
 
 - End-to-end encrypted sessions in JS (#482): a write that was under way when an earlier one failed is refused as well. It resolved, although the host took nothing after the failed one. Every write after a failed one now says so in the same words, with the first error as its `cause`, also where small writes are gathered.
 - An operator that sends more over the JavaScript relay than its host takes in is told that, not that input waits for a program (#442).
+### Fixed
+
+- Rust: when a guest behind a WISP tunnel and its reader both sent much, `wsh-server` could stop carrying either, and after 30 s cut the reader off with "output is missing", although it was reading (#455). The two directions no longer wait for each other. A guest is also told when its reader is gone while output is on its way.
 
 ## 0.74.0 / Rust `rust-v0.40.0` (2026-12-30)
 

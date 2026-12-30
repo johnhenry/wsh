@@ -41,7 +41,7 @@ const MAX_RELAY_FORWARD_BYTES: usize = 8 * 1024 * 1024;
 const WISP_GUEST_PING: std::time::Duration =
     std::time::Duration::from_millis(if cfg!(test) { 200 } else { 30_000 });
 
-use futures_util::SinkExt;
+use futures_util::{SinkExt, StreamExt};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -2669,46 +2669,48 @@ impl WshServer {
         let (stream_id, mut reverse_rx) = session.open_reverse(local_port).await;
         info!(remote = %remote_addr, %fingerprint, stream_id, local_port, "WISP reverse-connect bridge established");
 
-        loop {
-            tokio::select! {
-                incoming = websocket::ws_recv_raw(&mut ws_stream) => {
-                    match incoming {
-                        Ok(Some(bytes)) => {
-                            if !session.send_reverse_data(stream_id, &bytes).await {
-                                break;
-                            }
-                        }
-                        Ok(None) => {
-                            session.close_reverse(stream_id, 0).await;
-                            break;
-                        }
-                        Err(e) => {
-                            warn!(%fingerprint, stream_id, error = %e, "WISP reverse-connect read error");
-                            session.close_reverse(stream_id, 5 /* CLOSE_REASON_ERROR */).await;
-                            break;
+        // Each direction goes on by itself. When one waited for the other, and the guest's tunnel for both, nothing moved (wsh #455).
+        let (mut to_reader, mut from_reader) = ws_stream.split();
+        // Ends with the reason for the guest, when it does not know yet.
+        let input = async {
+            loop {
+                match websocket::ws_next_raw(&mut from_reader).await {
+                    Ok(Some(bytes)) => {
+                        if !session.send_reverse_data(stream_id, &bytes).await {
+                            return None;
                         }
                     }
-                }
-                event = reverse_rx.recv() => {
-                    match event {
-                        Some(wisp::ReverseEvent::Data(bytes)) => {
-                            if let Err(e) = websocket::ws_send_raw(&mut ws_stream, &bytes).await {
-                                warn!(%fingerprint, stream_id, error = %e, "failed to forward reverse data to external client");
-                                break;
-                            }
-                        }
-                        Some(wisp::ReverseEvent::Closed) | None => {
-                            // What is missing must not look like the normal end of a transfer.
-                            let reason = session.was_cut(stream_id).then(|| CloseFrame {
-                                code: CloseCode::Policy,
-                                reason: "output is missing: too little was read for 30 s".into(),
-                            });
-                            let _ = ws_stream.close(reason).await;
-                            break;
-                        }
+                    Ok(None) => return Some(0),
+                    Err(e) => {
+                        warn!(%fingerprint, stream_id, error = %e, "WISP reverse-connect read error");
+                        return Some(5 /* CLOSE_REASON_ERROR */);
                     }
                 }
             }
+        };
+        let output = async {
+            while let Some(wisp::ReverseEvent::Data(bytes)) = reverse_rx.recv().await {
+                if let Err(e) = to_reader.send(Message::Binary(bytes.into())).await {
+                    warn!(%fingerprint, stream_id, error = %e, "failed to forward reverse data to external client");
+                    return Some(5 /* CLOSE_REASON_ERROR */);
+                }
+            }
+            // What is missing must not look like the normal end of a transfer.
+            let reason = session.was_cut(stream_id).then(|| CloseFrame {
+                code: CloseCode::Policy,
+                reason: "output is missing: too little was read for 30 s".into(),
+            });
+            let _ = to_reader.send(Message::Close(reason)).await;
+            None
+        };
+        let untold = tokio::select! {
+            untold = input => untold,
+            untold = output => untold,
+        };
+        // First: the guest's tunnel must not wait for a reader that is gone.
+        drop(reverse_rx);
+        if let Some(reason) = untold {
+            session.close_reverse(stream_id, reason).await;
         }
 
         session.was_cut(stream_id); // nobody asks any more
@@ -6102,6 +6104,89 @@ mod wisp_reverse_connect_e2e_tests {
         hearing.abort();
         let told = *told.lock().unwrap();
         (got, close, told)
+    }
+
+    /// Two readers send to a guest, which sends much to the first. That one reads nothing for a moment, so that everything is full when it
+    /// goes on: neither direction may wait for the other then (wsh #455).
+    #[tokio::test]
+    async fn a_wisp_bridge_carries_much_data_both_ways() {
+        use crate::relay::wisp::{decode_frame, encode_frame, WISP_DATA, WISP_REVERSE_OPEN};
+        const FRAMES: usize = 6000;
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (server, addr) = relay().await;
+        let dial = |path: &str| {
+            let url = format!("wss://127.0.0.1:{}{path}", addr.port());
+            connect_async_tls_with_config(url, None, false, Some(insecure_test_connector()))
+        };
+        let (mut guest, _) = dial("/wisp/both").await.unwrap();
+        while server.wisp_registry().get("both").await.is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let (reader, _) = dial("/wisp-connect/both?port=80").await.unwrap();
+        let stream_id = loop {
+            if let WsMessage::Binary(b) = guest.next().await.unwrap().unwrap() {
+                let frame = decode_frame(&b).unwrap();
+                assert_eq!(frame.frame_type, WISP_REVERSE_OPEN);
+                break frame.stream_id;
+            }
+        };
+        let (mut second, _) = dial("/wisp-connect/both?port=80").await.unwrap();
+        let (mut to_guest, mut from_guest) = reader.split();
+        let (mut to_reader, mut from_readers) = guest.split();
+        let guest_sends = async {
+            let data = encode_frame(WISP_DATA, stream_id, &[1; 8192]);
+            for _ in 0..FRAMES {
+                let message = WsMessage::Binary(data.clone().into());
+                to_reader.send(message).await.unwrap();
+            }
+        };
+        let reader_sends = async {
+            for _ in 0..FRAMES {
+                let message = WsMessage::Binary(vec![2; 64].into());
+                to_guest.send(message).await.unwrap();
+            }
+        };
+        let second_sends = async {
+            for _ in 0..FRAMES {
+                let message = WsMessage::Binary(vec![3; 64].into());
+                second.send(message).await.unwrap();
+            }
+        };
+        let reader_reads = async {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            let mut got = 0;
+            while got < FRAMES {
+                match from_guest.next().await {
+                    Some(Ok(WsMessage::Binary(_))) => got += 1,
+                    Some(Ok(WsMessage::Ping(_) | WsMessage::Pong(_))) => {}
+                    other => panic!("the reader was cut off after {got}: {other:?}"),
+                }
+            }
+        };
+        let guest_reads = async {
+            let mut got = 0;
+            while got < 2 * FRAMES {
+                match from_readers.next().await {
+                    Some(Ok(WsMessage::Binary(b))) => {
+                        got += usize::from(decode_frame(&b).unwrap().frame_type == WISP_DATA);
+                    }
+                    Some(Ok(WsMessage::Ping(_) | WsMessage::Pong(_))) => {}
+                    other => panic!("the guest was cut off after {got}: {other:?}"),
+                }
+            }
+        };
+        let all = async {
+            tokio::join!(
+                guest_sends,
+                reader_sends,
+                second_sends,
+                reader_reads,
+                guest_reads
+            )
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(120), all)
+            .await
+            .expect("the two wait for each other");
     }
 
     #[tokio::test]
