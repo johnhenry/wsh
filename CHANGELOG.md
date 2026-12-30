@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- End-to-end encrypted sessions in JS (#482): a write that was under way when an earlier one failed is refused as well. It resolved, although the host took nothing after the failed one. Every write after a failed one now says so in the same words, with the first error as its `cause`, also where small writes are gathered.
+- An operator that sends more over the JavaScript relay than its host takes in is told that, not that input waits for a program (#442).
+
 ## 0.74.0 / Rust `rust-v0.40.0` (2026-12-30)
 
 ### Upgrading
@@ -231,8 +238,8 @@ This release is about the Rust side. In the npm package only the docs and the te
   public, and one wider than `64:ff9b:1::/48` (local-use NAT64) opens no address in that. This holds for those Rust rules and for `allow` (and an `allowPrivate` list) of the Node gateway and `@johnhenry/wsh/address-guard`. **To reach such
   an address, name a block inside that prefix.** `spec/address-rules.vectors.json` has the cases, for both.
 - An IPv4-mapped address with a prefix below /96, such as `::ffff:10.0.0.0/8`, is refused as a rule, with a message that names what was probably meant (`10.0.0.0/8` or
-  `::ffff:10.0.0.0/104`). In Node it matched nothing; in Rust it was the IPv6 block around that notation (`::/8`), so `::1` was in it. **An `allow`, `deny`, `allowPrivate`
-  or `http-fetch` operator list with one now throws at start, `--relay-gateway-allow` and `--dynamic-allow` refuse it, and `wsh-server` logs and ignores it. Correct the
+  `::ffff:10.0.0.0/104`). In Node it matched nothing; in Rust it was the IPv6 block around that notation (`::/8`), so `::1` was in it. **`gateway.allowPrivate` of `createWshServer`, `allow` and `deny` of `checkAddress`
+  and `allow` of `createHttpFetchOperator` throw with one in it, `--relay-gateway-allow` and `--dynamic-allow` refuse it, and `wsh-server` logs and ignores it. Correct the
   rule.** `parseCidr` gives null for it.
 - Wisp core (`createWispServer`, `createWispRelay`, `wsh-wisp`): more of what one client can make a relay hold has a limit. Clients that follow the protocol and read
   what they are sent are served as before. Plan about 9 MiB for a connection whose destinations do not read (twice that where the carrier can pause).
