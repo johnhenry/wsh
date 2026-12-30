@@ -1126,8 +1126,12 @@ impl GatewayHub {
     }
 
     /// Is this message one of ours? `false` leaves it for the rest of the client (a reverse
-    /// host's own gateway traffic, for instance).
-    pub(crate) async fn on_message(self: &Arc<Self>, envelope: &Envelope) -> bool {
+    /// host's own gateway traffic, for instance). A refusal goes to `answers`.
+    pub(crate) async fn on_message(
+        self: &Arc<Self>,
+        envelope: &Envelope,
+        answers: &mpsc::Sender<Vec<u8>>,
+    ) -> bool {
         match &envelope.payload {
             Payload::GatewayOk(ok) => {
                 let entry = self
@@ -1292,14 +1296,16 @@ impl GatewayHub {
                 match tx {
                     Some(tx) => {
                         if tx.send(o.clone()).is_err() {
-                            self.send(Envelope {
+                            let refusal = frame_encode(&Envelope {
                                 msg_type: MsgType::InboundReject,
                                 payload: Payload::InboundReject(InboundRejectPayload {
                                     channel_id: o.channel_id,
                                     reason: Some("listener closed".into()),
                                 }),
-                            })
-                            .await;
+                            });
+                            if let Ok(frame) = refusal {
+                                let _ = answers.send(frame).await;
+                            }
                         }
                         true
                     }
