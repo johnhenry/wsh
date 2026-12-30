@@ -6104,6 +6104,73 @@ mod wisp_reverse_connect_e2e_tests {
         (got, close, told)
     }
 
+    /// Guest and reader send and read much at the same time, in many small frames: neither direction waits for the other (wsh #455).
+    #[tokio::test]
+    async fn a_wisp_bridge_carries_much_data_both_ways() {
+        use crate::relay::wisp::{decode_frame, encode_frame, WISP_DATA, WISP_REVERSE_OPEN};
+        const FRAMES: usize = 30_000;
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (server, addr) = relay().await;
+        let dial = |path: &str| {
+            let url = format!("wss://127.0.0.1:{}{path}", addr.port());
+            connect_async_tls_with_config(url, None, false, Some(insecure_test_connector()))
+        };
+        let (mut guest, _) = dial("/wisp/both").await.unwrap();
+        while server.wisp_registry().get("both").await.is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let (reader, _) = dial("/wisp-connect/both?port=80").await.unwrap();
+        let stream_id = loop {
+            if let WsMessage::Binary(b) = guest.next().await.unwrap().unwrap() {
+                let frame = decode_frame(&b).unwrap();
+                assert_eq!(frame.frame_type, WISP_REVERSE_OPEN);
+                break frame.stream_id;
+            }
+        };
+        let (mut to_guest, mut from_guest) = reader.split();
+        let (mut to_reader, mut from_reader) = guest.split();
+        let guest_sends = async {
+            let data = encode_frame(WISP_DATA, stream_id, &[1; 64]);
+            for _ in 0..FRAMES {
+                let message = WsMessage::Binary(data.clone().into());
+                to_reader.send(message).await.unwrap();
+            }
+        };
+        let reader_sends = async {
+            for _ in 0..FRAMES {
+                let message = WsMessage::Binary(vec![2; 64].into());
+                to_guest.send(message).await.unwrap();
+            }
+        };
+        async fn count<S, E>(from: &mut S) -> usize
+        where
+            S: futures_util::Stream<Item = Result<WsMessage, E>> + Unpin,
+        {
+            let mut got = 0;
+            while got < FRAMES {
+                match from.next().await {
+                    Some(Ok(WsMessage::Binary(_))) => got += 1,
+                    Some(Ok(WsMessage::Ping(_) | WsMessage::Pong(_))) => {}
+                    _ => break,
+                }
+            }
+            got
+        }
+        let all = async {
+            tokio::join!(
+                guest_sends,
+                reader_sends,
+                count(&mut from_guest),
+                count(&mut from_reader)
+            )
+        };
+        let (_, _, by_reader, by_guest) =
+            tokio::time::timeout(std::time::Duration::from_secs(120), all)
+                .await
+                .expect("the two wait for each other");
+        assert_eq!((by_reader, by_guest), (FRAMES, FRAMES));
+    }
+
     #[tokio::test]
     async fn a_wisp_reader_that_pauses_for_a_while_gets_everything() {
         let (got, close, told) = wisp_with_a_pause(std::time::Duration::from_secs(8)).await;
