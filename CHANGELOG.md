@@ -5,7 +5,7 @@
 ### Upgrading
 
 - **Rust, if you run a relay:** start it with `wsh-server --enable-relay` (#444). Until now a server without the option relayed too; the option only decided what it advertised. Without it now:
-  - hosts cannot register: `wsh reverse` logs "relay is not enabled on this server", but still prints "Registered as peer" before that, and goes on waiting (#499);
+  - hosts cannot register: `wsh reverse` ends with "relay is not enabled on this server", and `wsh agent run` logs it and tries again. A `wsh` up to `rust-v0.40.0` logs it too, but still says "Registered as peer" and goes on waiting;
   - lists of hosts are empty, and connecting to a host is refused with the same reason;
   - `wsh-server` logs "relay request refused", and the first time also "this server is not a relay: ... start it with --enable-relay".
 
@@ -17,6 +17,7 @@
 
 ### Fixed
 
+- Rust: `wsh reverse` says "Registered as peer" once the relay has registered the host, and ends with the relay's reason when it refuses. `wsh agent run` reports the refusal and tries again later. New in `wsh-client`: `register_reverse_host()` (#499).
 - Rust: `wsh-server` without `--enable-relay` refuses relay requests as the Node host does: "relay is not enabled on this server", and an empty list of hosts (#444).
 - Rust: a host that is connected to the relay over WebSocket and is lost without a word leaves the list after about 10 minutes, not after 2 hours (#452). When data was on its way to it, it is TCP that gives up, on Linux after about 15 minutes.
 
