@@ -84,6 +84,8 @@ struct StreamState {
     send_room: i64,
     /// A message is being written as room comes: nothing else may come between its parts.
     in_part: bool,
+    /// The limit that the peer was last told a whole message waits at.
+    blocked_at: Option<u64>,
 
     recv_state: RecvState,
     /// Bytes delivered to the application (StreamData events).
@@ -109,6 +111,7 @@ impl StreamState {
             send_window: send_window as i64,
             send_room: send_window as i64,
             in_part: false,
+            blocked_at: None,
             recv_state: RecvState::Recv,
             recv_offset: 0,
             recv_buffered_up_to: 0,
@@ -263,7 +266,8 @@ impl Default for QMuxConnectionConfig {
 /// Whether a message can go out, see [`QMuxConnection::write_message`].
 enum Room {
     Taken,
-    Wait,
+    /// With what to tell the peer, once for each limit.
+    Wait(Vec<Vec<u8>>),
     InPart,
 }
 
@@ -465,7 +469,14 @@ impl QMuxConnection {
                     }
                     return Ok(());
                 }
-                Room::Wait => notified.await,
+                Room::Wait(blocked) => {
+                    // As `write_stream` does. It is more than a courtesy: with it goes the acknowledgement of the room the peer gave
+                    // last. Linux delays that by 40 ms when nothing is sent, and the peer's TCP holds its next grant back until then.
+                    for frame in blocked {
+                        (self.send)(&encode_record(&frame)?);
+                    }
+                    notified.await;
+                }
                 Room::InPart => {
                     let written = self.write_stream(stream_id, message).await;
                     if let Some(stream) = self.inner.lock().unwrap().streams.get_mut(&stream_id) {
@@ -500,7 +511,7 @@ impl QMuxConnection {
             ));
         }
         if stream.in_part {
-            return Ok(Room::Wait);
+            return Ok(Room::Wait(Vec::new()));
         }
         let needed = (bytes + spare) as i64;
         // A peer may give more only when half of its window is used: waiting for more than half could be for ever.
@@ -509,7 +520,18 @@ impl QMuxConnection {
             return Ok(Room::InPart);
         }
         if needed > stream.send_window.min(conn_window) {
-            return Ok(Room::Wait);
+            let mut blocked = Vec::new();
+            let limit = (stream.send_taken as i64 + stream.send_window).max(0) as u64;
+            if needed > stream.send_window && stream.blocked_at != Some(limit) {
+                stream.blocked_at = Some(limit);
+                blocked.push(encode_stream_data_blocked(stream_id, limit)?);
+            }
+            let taken = inner.conn_send_taken as i64;
+            if needed > conn_window && inner.last_data_blocked_at != taken {
+                inner.last_data_blocked_at = taken;
+                blocked.push(encode_data_blocked((taken + conn_window).max(0) as u64)?);
+            }
+            return Ok(Room::Wait(blocked));
         }
         stream.send_state = SendState::Send;
         stream.send_window -= bytes as i64;
@@ -1644,6 +1666,8 @@ mod tests {
         assert!(!writing.is_finished());
         let before = sent.lock().unwrap().len();
         assert!(before < 1_010_000, "nothing of the one that waits is out");
+        let blocked = encode_stream_data_blocked(id, DEFAULT_INITIAL_MAX_STREAM_DATA).unwrap();
+        assert!(sent.lock().unwrap().ends_with(&blocked), "the peer is told");
         let small = q.write_message(id, b"now", 0);
         tokio::time::timeout(std::time::Duration::from_secs(5), small)
             .await
