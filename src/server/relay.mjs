@@ -406,6 +406,9 @@ export class RelayHub {
     return this.#operatorPeer.has(handle) || (this.#peerOperators.get(handle)?.size ?? 0) > 0;
   }
 
+  /** Is `handle` an operator on a bridge? */
+  operates(handle) { return this.#operatorPeer.has(handle); }
+
   /** Fingerprints of the operators bridged to the peer with this fingerprint. */
   operatorsOf(peerFingerprint) {
     const peer = this.#peers.get(peerFingerprint)?.handle;

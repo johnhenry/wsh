@@ -84,8 +84,6 @@ struct StreamState {
     send_room: i64,
     /// A message is being written as room comes: nothing else may come between its parts.
     in_part: bool,
-    /// The limit that the peer was last told a whole message waits at.
-    blocked_at: Option<u64>,
 
     recv_state: RecvState,
     /// Bytes delivered to the application (StreamData events).
@@ -111,7 +109,6 @@ impl StreamState {
             send_window: send_window as i64,
             send_room: send_window as i64,
             in_part: false,
-            blocked_at: None,
             recv_state: RecvState::Recv,
             recv_offset: 0,
             recv_buffered_up_to: 0,
@@ -266,7 +263,7 @@ impl Default for QMuxConnectionConfig {
 /// Whether a message can go out, see [`QMuxConnection::write_message`].
 enum Room {
     Taken,
-    /// With what to tell the peer, once for each limit.
+    /// With what to tell the peer.
     Wait(Vec<Vec<u8>>),
     InPart,
 }
@@ -470,8 +467,6 @@ impl QMuxConnection {
                     return Ok(());
                 }
                 Room::Wait(blocked) => {
-                    // As `write_stream` does. It is more than a courtesy: with it goes the acknowledgement of the room the peer gave
-                    // last. Linux delays that by 40 ms when nothing is sent, and the peer's TCP holds its next grant back until then.
                     for frame in blocked {
                         (self.send)(&encode_record(&frame)?);
                     }
@@ -520,10 +515,12 @@ impl QMuxConnection {
             return Ok(Room::InPart);
         }
         if needed > stream.send_window.min(conn_window) {
+            // Said each time that the wait goes on, as `write_stream` does it: with it goes the acknowledgement of what the peer gave
+            // last. A `wsh-server` up to `rust-v0.41.0` gives room for the connection and for the stream in two small frames, and
+            // its TCP holds the second back until the first is acknowledged, which Linux delays by 40 ms when nothing is sent.
             let mut blocked = Vec::new();
-            let limit = (stream.send_taken as i64 + stream.send_window).max(0) as u64;
-            if needed > stream.send_window && stream.blocked_at != Some(limit) {
-                stream.blocked_at = Some(limit);
+            if needed > stream.send_window {
+                let limit = (stream.send_taken as i64 + stream.send_window).max(0) as u64;
                 blocked.push(encode_stream_data_blocked(stream_id, limit)?);
             }
             let taken = inner.conn_send_taken as i64;
@@ -1668,6 +1665,13 @@ mod tests {
         assert!(before < 1_010_000, "nothing of the one that waits is out");
         let blocked = encode_stream_data_blocked(id, DEFAULT_INITIAL_MAX_STREAM_DATA).unwrap();
         assert!(sent.lock().unwrap().ends_with(&blocked), "the peer is told");
+        // Room for the connection alone does not help, and the peer is told again: it may hold the rest back until it hears from here.
+        let length = sent.lock().unwrap().len();
+        let more = encode_max_data(2 * DEFAULT_INITIAL_MAX_DATA).unwrap();
+        q.receive_bytes(&encode_record(&more).unwrap());
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(sent.lock().unwrap().len() > length);
+        assert!(sent.lock().unwrap().ends_with(&blocked), "and again");
         let small = q.write_message(id, b"now", 0);
         tokio::time::timeout(std::time::Duration::from_secs(5), small)
             .await
