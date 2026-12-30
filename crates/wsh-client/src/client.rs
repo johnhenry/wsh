@@ -3391,7 +3391,8 @@ mod tests {
     use wsh_core::messages::{
         ChannelKind, ClosePayload, EncryptedFramePayload, Envelope, ErrorPayload,
         KeyExchangePayload, MsgType, OpenOkPayload, Payload, PresencePayload, ResizePayload,
-        SessionDataMode, SessionDataPayload, SignalPayload,
+        ReversePeersPayload, ReverseRegisterPayload, SessionDataMode, SessionDataPayload,
+        SignalPayload,
     };
 
     use super::{known_host_label, SessionOpts, Waiter, WshClient};
