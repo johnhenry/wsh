@@ -678,7 +678,7 @@ impl WebSocketSession {
                         let _ = keepalive_tx.try_send(Message::Pong(payload));
                     }
                     Some(Ok(Message::Pong(payload))) => {
-                        if let Ok(before) = payload.as_ref().try_into() {
+                        if let Ok(before) = <[u8; 8]>::try_from(&payload[..]) {
                             arrived = arrived.max(u64::from_be_bytes(before));
                         }
                     }
