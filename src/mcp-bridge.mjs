@@ -85,7 +85,7 @@ export class WshMcpBridge {
     await this.#client.sendControl(mcpDiscover());
 
     const response = await this._waitForMessage(
-      (msg) => msg.type === MSG.MCP_TOOLS || msg.type === MSG.ERROR,
+      (msg) => msg.type === MSG.MCP_TOOLS || (msg.type === MSG.ERROR && msg.channel_id === undefined),
       timeout
     );
 
@@ -173,8 +173,8 @@ export class WshMcpBridge {
     const waiting = this._waitForMessage(
       (msg) => {
         // ERROR carries no call_id and cannot be attributed to one call;
-        // it is taken by whichever call is waiting.
-        if (msg.type === MSG.ERROR) return true;
+        // it is taken by whichever call is waiting, unless it is about a channel (#439).
+        if (msg.type === MSG.ERROR) return msg.channel_id === undefined;
         if (msg.type !== MSG.MCP_RESULT) return false;
         if (callId === undefined) return true;
         return msg.call_id === undefined || msg.call_id === callId;

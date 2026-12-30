@@ -187,6 +187,13 @@ struct Waiter {
     tx: oneshot::Sender<Envelope>,
     #[allow(clippy::type_complexity)]
     matcher: Option<Box<dyn Fn(&Envelope) -> bool + Send + Sync>>,
+    /// The request that waits. It can wait for two types, its answer and its refusal; whichever comes ends both.
+    request: u64,
+}
+
+fn next_request() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// SERVER_HELLO feature advertising that McpResult echoes McpCall's call_id.
@@ -286,6 +293,19 @@ fn take_matching_waiter(waiters: &mut Vec<Waiter>, envelope: &Envelope) -> Optio
         .iter()
         .position(|w| w.matcher.as_ref().is_none_or(|m| m(envelope)))?;
     Some(waiters.remove(idx))
+}
+
+/// Take the request that `envelope` answers. It then waits for nothing else: its other waiter must not take the answer to a later one.
+fn take_request(
+    responses: &mut HashMap<u8, Vec<Waiter>>,
+    envelope: &Envelope,
+) -> Option<oneshot::Sender<Envelope>> {
+    let waiter = take_matching_waiter(responses.get_mut(&envelope.msg_type.into())?, envelope)?;
+    responses.retain(|_, waiters| {
+        waiters.retain(|other| other.request != waiter.request);
+        !waiters.is_empty()
+    });
+    Some(waiter.tx)
 }
 
 /// Whether to seal a direct or pipe-relayed session end to end (wsh #155).
@@ -2101,6 +2121,8 @@ impl WshClient {
                     wsh_core::gateway_credit::GATEWAY_LISTEN_END_FEATURE.to_string(),
                     // A host's Shutdown is reported as the host ending the session, with its reason (wsh #349).
                     wsh_core::SHUTDOWN_REASON_FEATURE.to_string(),
+                    // An error about a channel names it (wsh #439).
+                    wsh_core::ERROR_CHANNEL_FEATURE.to_string(),
                 ]
                 .into_iter()
                 // The reason `released` on a GatewayClose (wsh #286); `lossless_close: false` does not say so.
@@ -2437,6 +2459,7 @@ impl WshClient {
         matcher: Option<Box<dyn Fn(&Envelope) -> bool + Send + Sync>>,
     ) -> WshResult<Envelope> {
         let (tx, rx) = oneshot::channel();
+        let request = next_request();
 
         // Register the response listener
         {
@@ -2444,7 +2467,11 @@ impl WshClient {
             responses
                 .entry(expected_type.into())
                 .or_insert_with(Vec::new)
-                .push(Waiter { tx, matcher });
+                .push(Waiter {
+                    tx,
+                    matcher,
+                    request,
+                });
         }
 
         // Also register for the fail variant
@@ -2467,6 +2494,7 @@ impl WshClient {
                 .push(Waiter {
                     tx: fail_tx,
                     matcher: None,
+                    request,
                 });
             Some(fail_rx)
         } else {
@@ -2513,7 +2541,11 @@ impl WshClient {
         responses
             .entry(expected_type.into())
             .or_insert_with(Vec::new)
-            .push(Waiter { tx, matcher: None });
+            .push(Waiter {
+                tx,
+                matcher: None,
+                request: next_request(),
+            });
         rx
     }
 
@@ -3046,9 +3078,18 @@ impl WshClient {
 
                 // Server error
                 MsgType::Error => {
-                    if let Payload::Error(err) = &envelope.payload {
-                        tracing::error!("server error [{}]: {}", err.code, err.message);
+                    let Payload::Error(err) = &envelope.payload else {
+                        return;
+                    };
+                    // One that names a channel is about that, and answers nobody (wsh #439).
+                    if err.channel_id.is_none() {
+                        let waiting = take_request(&mut *response_tx.lock().await, &envelope);
+                        if let Some(waiting) = waiting {
+                            let _ = waiting.send(envelope);
+                            return;
+                        }
                     }
+                    tracing::error!("server error [{}]: {}", err.code, err.message);
                 }
 
                 // Shutdown notice
@@ -3077,37 +3118,32 @@ impl WshClient {
                 // Route to waiting response handlers
                 _ => {
                     let mut responses = response_tx.lock().await;
-                    if let Some(waiters) = responses.get_mut(&msg_type_u8) {
-                        if let Some(waiter) = take_matching_waiter(waiters, &envelope) {
-                            // An `OpenOk` hands a channel to whoever is opening it. Note
-                            // the channel BEFORE they are woken, so a frame that follows
-                            // in the same burst is held for them instead of being lost.
-                            let opened = match &envelope.payload {
-                                Payload::OpenOk(ok) => {
-                                    let mut channels = vec![ok.channel_id];
-                                    channels.extend(ok.stderr_channel_id);
-                                    channels
-                                }
-                                _ => Vec::new(),
-                            };
-                            if !opened.is_empty() {
-                                let mut early = early.lock().await;
-                                for channel_id in &opened {
-                                    early.reserve(*channel_id);
-                                }
+                    if let Some(waiting) = take_request(&mut responses, &envelope) {
+                        // An `OpenOk` hands a channel to whoever is opening it. Note
+                        // the channel BEFORE they are woken, so a frame that follows
+                        // in the same burst is held for them instead of being lost.
+                        let opened = match &envelope.payload {
+                            Payload::OpenOk(ok) => {
+                                let mut channels = vec![ok.channel_id];
+                                channels.extend(ok.stderr_channel_id);
+                                channels
                             }
-                            if waiter.tx.send(envelope).is_err() && !opened.is_empty() {
-                                // Nobody is waiting any more (the open timed out).
-                                let mut early = early.lock().await;
-                                for channel_id in &opened {
-                                    early.release(*channel_id);
-                                }
+                            _ => Vec::new(),
+                        };
+                        if !opened.is_empty() {
+                            let mut early = early.lock().await;
+                            for channel_id in &opened {
+                                early.reserve(*channel_id);
                             }
-                            if waiters.is_empty() {
-                                responses.remove(&msg_type_u8);
-                            }
-                            return;
                         }
+                        if waiting.send(envelope).is_err() && !opened.is_empty() {
+                            // Nobody is waiting any more (the open timed out).
+                            let mut early = early.lock().await;
+                            for channel_id in &opened {
+                                early.release(*channel_id);
+                            }
+                        }
+                        return;
                     }
 
                     drop(responses);
@@ -3300,8 +3336,9 @@ mod tests {
     use tokio::sync::{mpsc, oneshot, Mutex};
     use wsh_core::codec::decode_envelope;
     use wsh_core::messages::{
-        ChannelKind, ClosePayload, EncryptedFramePayload, Envelope, KeyExchangePayload, MsgType,
-        OpenOkPayload, Payload, ResizePayload, SessionDataMode, SessionDataPayload, SignalPayload,
+        ChannelKind, ClosePayload, EncryptedFramePayload, Envelope, ErrorPayload,
+        KeyExchangePayload, MsgType, OpenOkPayload, Payload, PresencePayload, ResizePayload,
+        SessionDataMode, SessionDataPayload, SignalPayload,
     };
 
     use super::{known_host_label, SessionOpts, Waiter, WshClient};
@@ -3415,7 +3452,14 @@ mod tests {
         matcher: Option<Box<dyn Fn(&Envelope) -> bool + Send + Sync>>,
     ) -> (super::Waiter, oneshot::Receiver<Envelope>) {
         let (tx, rx) = oneshot::channel();
-        (super::Waiter { tx, matcher }, rx)
+        (
+            super::Waiter {
+                tx,
+                matcher,
+                request: super::next_request(),
+            },
+            rx,
+        )
     }
 
     fn matches_call_id(id: &'static str) -> Box<dyn Fn(&Envelope) -> bool + Send + Sync> {
@@ -4575,6 +4619,67 @@ mod tests {
         session_b.write(reply).await.unwrap();
         let n = session_a.read(&mut buf).await.unwrap();
         assert_eq!(&buf[..n], reply);
+    }
+
+    /// What the host sends to `rig`.
+    async fn arrives(rig: &TestClientRig, msg_type: MsgType, payload: Payload) {
+        WshClient::handle_incoming(
+            Envelope { msg_type, payload },
+            &rig.response_tx,
+            &rig.sessions,
+            &rig.outgoing_tx,
+            &None,
+            &None,
+            &rig.accepted_relay_peers,
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+        )
+        .await;
+    }
+
+    fn error(message: &str, channel_id: Option<u32>) -> Payload {
+        Payload::Error(ErrorPayload {
+            code: 6,
+            message: message.into(),
+            channel_id,
+        })
+    }
+
+    #[tokio::test]
+    async fn an_error_about_a_channel_does_not_answer_an_attach_and_any_other_does() {
+        let mut rig = build_test_client("sess-439");
+        let presence = || {
+            Payload::Presence(PresencePayload {
+                attachments: Vec::new(),
+            })
+        };
+        let host = async {
+            rig.outgoing_rx.recv().await.unwrap();
+            let gone = error("detached from another session", Some(9));
+            arrives(&rig, MsgType::Error, gone).await;
+            arrives(&rig, MsgType::Presence, presence()).await;
+            rig.outgoing_rx.recv().await.unwrap();
+            arrives(&rig, MsgType::Error, error("no such session", None)).await;
+            rig.outgoing_rx.recv().await.unwrap();
+            arrives(&rig, MsgType::Presence, presence()).await;
+        };
+        let client = &rig.client;
+        let attach = async {
+            client.attach_session("a", true, None).await.unwrap();
+            // The refusal reaches the request it answers, not the one before, which has its answer.
+            let refused = tokio::time::timeout(
+                Duration::from_secs(5),
+                client.attach_session("b", true, None),
+            )
+            .await
+            .expect("at once")
+            .unwrap_err();
+            assert!(refused.to_string().contains("no such session"), "{refused}");
+            client.attach_session("c", true, None).await.unwrap();
+        };
+        tokio::join!(host, attach);
+        assert!(rig.response_tx.lock().await.is_empty(), "nobody waits");
     }
 
     #[tokio::test]

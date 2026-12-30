@@ -273,8 +273,9 @@ impl AttachmentOutput {
         envelope
     }
 
-    /// Pass everything on to a connection, until either is over.
-    pub async fn forward(mut self, to: mpsc::Sender<Envelope>) {
+    /// Pass everything on to a connection, until either is over. `error_channel`: the attachment's channel, for a client that takes it
+    /// in an `Error`.
+    pub async fn forward(mut self, to: mpsc::Sender<Envelope>, error_channel: Option<u32>) {
         let mut cut = self.cut.subscribe();
         while let Some(envelope) = self.recv().await {
             let is_cut = async {
@@ -311,7 +312,11 @@ impl AttachmentOutput {
                 let is_close = |e: &Envelope| matches!(e.payload, Payload::Close(_));
                 let at = kept.iter().position(is_close).unwrap_or(kept.len());
                 let code = NOT_KEPT_UP;
-                let payload = Payload::Error(ErrorPayload { code, message });
+                let payload = Payload::Error(ErrorPayload {
+                    code,
+                    message,
+                    channel_id: error_channel,
+                });
                 let msg_type = MsgType::Error;
                 kept.insert(at, Envelope { msg_type, payload });
             }

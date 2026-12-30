@@ -49,6 +49,9 @@ pub const RELAY_GATEWAY_FEATURE: &str = "relay-gateway";
 /// (wsh #349). A host whose embedder ends a session with a reason sends that `Shutdown` only to a client that stated it.
 pub const SHUTDOWN_REASON_FEATURE: &str = "shutdown-reason";
 
+/// `Hello.features` of a client that takes `Error.channel_id` (wsh #439): such an error is about that channel, and answers no request.
+pub const ERROR_CHANNEL_FEATURE: &str = "error-channel";
+
 // Re-export commonly used items at crate root.
 pub use codec::{
     cbor_decode, cbor_decode_with, cbor_encode, decode_envelope, decode_envelope_with,

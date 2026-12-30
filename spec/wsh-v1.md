@@ -376,6 +376,7 @@ Category: **transport**
 |-------|------|----------|---------|
 | `code` | `u32` | yes | — |
 | `message` | `string` | yes | — |
+| `channel_id` | `u32` | no | — |
 
 ### Ping (`0x21`)
 

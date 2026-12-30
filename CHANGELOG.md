@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- A client that attached to a session while another one of the same connection was cut off, for not keeping up with its output, took that error as the refusal of the attach (#439). `Error` now has an optional `channel_id`, which `wsh-server` and the npm host send to a client that states `error-channel`, as the JS client and `wsh-client` do.
+  Both report such an error and go on waiting for their answer. With an older host, or through a relay, it is as before.
+- Rust: `wsh-client` could take the refusal of a request as the answer to an earlier one that had long been answered: `attach_session()` and `list_sessions()` then waited 30 s and failed with a timeout instead of the host's message (#439).
+
 ## 0.73.1 / Rust `rust-v0.39.0` (2026-12-27)
 
 This release is about the Rust side. In the npm package only the docs and the text of the spec change; a range such as `^0.73.0` takes it in.
