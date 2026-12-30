@@ -1166,7 +1166,12 @@ impl WshServer {
                 }
                 // Only now can the client learn the channel id (the Presence is
                 // still queued, undelivered), so everything is routable by then.
-                Self::spawn_attachment_forwarder(att_rx, ctx, channel_id);
+                let error_channel = ctx.hears_channel.then_some(channel_id);
+                Self::spawn_attachment_forwarder(
+                    att_rx,
+                    ctx.peer_tx.clone(),
+                    error_channel,
+                );
                 info!(
                     session_id,
                     channel_id,
@@ -1438,9 +1443,12 @@ impl WshServer {
     /// Forward one attachment's ordered queue to its connection's sender.
     /// Ends (closing the queue, so the attachment is pruned on the next
     /// push) when the connection goes away.
-    fn spawn_attachment_forwarder(rx: AttachmentOutput, ctx: &ConnectionContext, channel_id: u32) {
-        let error_channel = ctx.hears_channel.then_some(channel_id);
-        tokio::spawn(rx.forward(ctx.peer_tx.clone(), error_channel));
+    fn spawn_attachment_forwarder(
+        rx: AttachmentOutput,
+        peer_tx: mpsc::Sender<Envelope>,
+        error_channel: Option<u32>,
+    ) {
+        tokio::spawn(rx.forward(peer_tx, error_channel));
     }
 
     /// Stream a file to the client as a sequence of FileChunk control
@@ -3986,7 +3994,12 @@ impl WshServer {
                                         }),
                                     }));
                                 }
-                                Self::spawn_attachment_forwarder(att_rx, ctx, channel_id);
+                                let error_channel = ctx.hears_channel.then_some(channel_id);
+                                Self::spawn_attachment_forwarder(
+                                    att_rx,
+                                    ctx.peer_tx.clone(),
+                                    error_channel,
+                                );
                                 if pipes {
                                     self.spawn_pipe_output_pump(session_id.clone());
                                 } else {
