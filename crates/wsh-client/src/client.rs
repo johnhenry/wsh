@@ -4649,19 +4649,20 @@ mod tests {
     #[tokio::test]
     async fn an_error_about_a_channel_does_not_answer_an_attach_and_any_other_does() {
         let mut rig = build_test_client("sess-439");
+        let mut sent = std::mem::replace(&mut rig.outgoing_rx, mpsc::channel(1).1);
         let presence = || {
             Payload::Presence(PresencePayload {
                 attachments: Vec::new(),
             })
         };
         let host = async {
-            rig.outgoing_rx.recv().await.unwrap();
+            sent.recv().await.unwrap();
             let gone = error("detached from another session", Some(9));
             arrives(&rig, MsgType::Error, gone).await;
             arrives(&rig, MsgType::Presence, presence()).await;
-            rig.outgoing_rx.recv().await.unwrap();
+            sent.recv().await.unwrap();
             arrives(&rig, MsgType::Error, error("no such session", None)).await;
-            rig.outgoing_rx.recv().await.unwrap();
+            sent.recv().await.unwrap();
             arrives(&rig, MsgType::Presence, presence()).await;
         };
         let client = &rig.client;
