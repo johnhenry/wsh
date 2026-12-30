@@ -36,7 +36,9 @@ impl Host {
 
     /// What the host does on the wire.
     async fn deliver(&self, payload: Payload, msg_type: MsgType) -> bool {
-        self.hub.on_message(&Envelope { msg_type, payload }).await
+        self.hub
+            .on_message(&Envelope { msg_type, payload }, &self.hub.out)
+            .await
     }
 
     async fn ok(&self, id: u32) {

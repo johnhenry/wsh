@@ -59,8 +59,14 @@ pub enum AnyTransport {
     Test(TestTransport),
 }
 
+/// A host for the tests: it says what comes through the first channel, and takes a frame when the second one has room.
+/// Without channels it does neither.
 #[cfg(test)]
-pub struct TestTransport;
+#[derive(Default)]
+pub struct TestTransport {
+    pub(crate) says: Option<tokio::sync::mpsc::Receiver<Vec<u8>>>,
+    pub(crate) takes: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
+}
 
 /// The sending side of the control stream, see [`AnyTransport::control_writer`].
 #[derive(Clone)]
@@ -70,6 +76,8 @@ pub(crate) enum ControlWriter {
         u64,
     ),
     WebTransport(webtransport::ControlSend),
+    #[cfg(test)]
+    Test(tokio::sync::mpsc::Sender<Vec<u8>>),
 }
 
 impl ControlWriter {
@@ -82,6 +90,11 @@ impl ControlWriter {
                 .await
                 .map_err(WshError::from),
             Self::WebTransport(send) => webtransport::write_control(send, frame).await,
+            #[cfg(test)]
+            Self::Test(takes) => takes
+                .send(frame.to_vec())
+                .await
+                .map_err(|e| WshError::Transport(e.to_string())),
         }
     }
 }
@@ -97,7 +110,7 @@ impl AnyTransport {
             }
             Self::WebTransport(s) => Some(ControlWriter::WebTransport(s.control_writer())),
             #[cfg(test)]
-            Self::Test(_) => None,
+            Self::Test(t) => t.takes.clone().map(ControlWriter::Test),
         }
     }
 
@@ -117,9 +130,11 @@ impl AnyTransport {
             Self::WebSocket(s) => s.recv_control().await,
             Self::WebTransport(s) => s.recv_control().await,
             #[cfg(test)]
-            Self::Test(_) => Err(WshError::Transport(
-                "test transport does not support control receives".into(),
-            )),
+            Self::Test(t) => match &mut t.says {
+                Some(says) => says.recv().await,
+                None => None,
+            }
+            .ok_or_else(|| WshError::Transport("the test host says nothing more".into())),
         }
     }
 

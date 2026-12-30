@@ -10,6 +10,7 @@
 
 - Rust: a signal for `wsh host command` goes before the input that still waits in `wsh` (#484). Over WebSocket one signal now reaches a command that reads no input, so `timeout 5 wsh -t ws host 'sleep 300' < bigfile` ends. Over WebTransport, and on a sealed connection, it can still wait behind input that is already on its way.
 - Rust: with `wsh-client`, `WshSession::signal()` can therefore arrive before data that was written earlier.
+- Rust: `wsh-client` could stop for good when much input waited, the host took none until its own output was read, and the host then asked for something, such as a `Ping` (#449). Answers to the host have a queue of their own now, and go first. If the host leaves 256 answers waiting and asks for more, the connection ends after 30 to 40 s.
 
 ## 0.75.0 / Rust `rust-v0.41.0` (2026-12-30)
 
