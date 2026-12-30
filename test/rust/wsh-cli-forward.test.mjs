@@ -511,7 +511,7 @@ async function startRustServer(h, gatewayToml) {
     proc.once('exit', (c) => reject(new Error(`wsh-server exited early (${c}): ${seen}`)));
     setTimeout(() => reject(new Error(`wsh-server not ready: ${seen}`)), 10_000);
   });
-  return { port, certFile: path.join(serverHome, '.wsh', 'cert.pem') };
+  return { proc, port, certFile: path.join(serverHome, '.wsh', 'cert.pem') };
 }
 
 describe('wsh -L / -R against the Rust wsh-server (Rust on both ends)', { skip: !existsSync(SERVER_BIN) && `no wsh-server at ${SERVER_BIN}` }, () => {
@@ -535,6 +535,28 @@ describe('wsh -L / -R against the Rust wsh-server (Rust on both ends)', { skip: 
     await fwd.stop();
     assert.equal(existsSync(local), false);
   });
+
+  // A server on its way out dropped the connection right after its goodbye, which was lost now and then (#478).
+  for (const transport of ['ws', 'wt']) {
+    it(`${transport}: a server that stops says goodbye to everyone: -N ends with 3, and the server does not wait long`, async () => {
+      for (let round = 0; round < 5; round++) {
+        const h = makeHome();
+        const { proc, port, certFile } = await startRustServer(h, '[gateway]\nenabled = true\n');
+        const all = [];
+        for (let i = 0; i < 4; i++) all.push(await wshBackground(['-t', transport, '-p', String(port), '-N', '-L', '0:127.0.0.1:9', 'localhost'], { home: h.home, env: { SSL_CERT_FILE: certFile } }));
+        const stopped = new Promise((r) => proc.once('exit', (code, signal) => r({ code, signal, at: Date.now() })));
+        const from = Date.now();
+        proc.kill('SIGTERM');
+        const { code, at } = await stopped;
+        assert.equal(code, 0);
+        assert.ok(at - from < 2000, `${at - from} ms`);
+        for (const wsh of all) {
+          assert.equal((await wsh.exited).code, 3, wsh.stderr());
+          assert.match(wsh.stderr(), /the host ended the session: server shutdown/);
+        }
+      }
+    });
+  }
 
   it('a socket the server does not list is refused with its reason; the server\'s own gateway-unix advertisement is what the client checks', async () => {
     const h = makeHome();

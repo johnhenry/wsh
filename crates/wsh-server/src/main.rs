@@ -131,7 +131,7 @@ fn hash_password_from_stdin() -> i32 {
 
 /// How long the programs have to end after their hangup before the server ends without them.
 const PROGRAMS_END: Duration = Duration::from_secs(2);
-/// How long the last output and exit codes have to get to the clients, and after that the `Shutdown`.
+/// How long the last output and exit codes have to get to the clients before the `Shutdown`.
 const LAST_MESSAGES: Duration = Duration::from_millis(100);
 /// How long the tasks have to end after that. A thread that reads a terminal is left behind: something can keep the terminal open for as long as
 /// it likes (#457).
@@ -247,9 +247,7 @@ async fn serve() {
             info!("some programs did not end after their hangup");
         }
         tokio::time::sleep(LAST_MESSAGES).await;
-        if say_goodbye() {
-            tokio::time::sleep(LAST_MESSAGES).await;
-        }
+        say_goodbye.await;
     };
     tokio::select! {
         _ = ending => {}
