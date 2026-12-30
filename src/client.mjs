@@ -8,7 +8,7 @@
  * reverse mode (client registers as a peer for incoming connections).
  */
 
-import { MCP_CALL_ID_FEATURE, MCP_CANCEL_FEATURE, STREAM_ANNOUNCE_FEATURE, EXEC_PIPES_FEATURE, TARGETS_FEATURE, SESSION_SEAL_FEATURE, SESSION_SEAL_REQUIRED_FEATURE, RELAY_GATEWAY_FEATURE, SHUTDOWN_REASON_FEATURE, INPUT_RESUME_FEATURE } from './features.mjs';
+import { ERROR_CHANNEL_FEATURE, MCP_CALL_ID_FEATURE, MCP_CANCEL_FEATURE, STREAM_ANNOUNCE_FEATURE, EXEC_PIPES_FEATURE, TARGETS_FEATURE, SESSION_SEAL_FEATURE, SESSION_SEAL_REQUIRED_FEATURE, RELAY_GATEWAY_FEATURE, SHUTDOWN_REASON_FEATURE, INPUT_RESUME_FEATURE } from './features.mjs';
 import { InputLog, DEFAULT_INPUT_LOG_BYTES } from './input-log.mjs';
 import { WebTransportTransport, normalizeWebTransportOptions, normalizeCloseInfo } from './transport.mjs';
 import { clientChannelBinding, offeredKinds, TLS_EXPORTER_LABEL, TLS_EXPORTER_LENGTH } from './channel-binding.mjs';
@@ -83,7 +83,7 @@ const DEFAULT_OPEN_TIMEOUT   = 10_000;  // ms
 const FS_RPC_OPS = new Set(['stat', 'list', 'read', 'write', 'mkdir', 'remove', 'rename']);
 
 // The feature strings live in features.mjs (a host names them without importing this file); re-exported here.
-export { MCP_CALL_ID_FEATURE, MCP_CANCEL_FEATURE, STREAM_ANNOUNCE_FEATURE, EXEC_PIPES_FEATURE, TARGETS_FEATURE, RELAY_GATEWAY_FEATURE, SHUTDOWN_REASON_FEATURE, INPUT_RESUME_FEATURE };
+export { ERROR_CHANNEL_FEATURE, MCP_CALL_ID_FEATURE, MCP_CANCEL_FEATURE, STREAM_ANNOUNCE_FEATURE, EXEC_PIPES_FEATURE, TARGETS_FEATURE, RELAY_GATEWAY_FEATURE, SHUTDOWN_REASON_FEATURE, INPUT_RESUME_FEATURE };
 
 /**
  * The input kept for a session, found by the token object its owner holds (`WshSession.resumeToken`), so that `resumeSession()` on any
@@ -776,7 +776,7 @@ export class WshClient {
       const authMethod = cred ? AUTH_METHOD.PUBKEY : AUTH_METHOD.PASSWORD;
       const hostKeyNonce = newHostKeyNonce();
       await transport.sendControl(
-        hello({ username, authMethod, features: [HOST_KEY_NONCE_PREFIX + hostKeyNonce, GATEWAY_CREDIT_FEATURE, GATEWAY_LISTEN_END_FEATURE, SHUTDOWN_REASON_FEATURE, ...(this.#gatewayLosslessClose ? [GATEWAY_LOSSLESS_FEATURE] : []), ...(transport.supportsDatagrams ? [GATEWAY_DATAGRAM_FEATURE] : [])] })
+        hello({ username, authMethod, features: [HOST_KEY_NONCE_PREFIX + hostKeyNonce, GATEWAY_CREDIT_FEATURE, GATEWAY_LISTEN_END_FEATURE, SHUTDOWN_REASON_FEATURE, ERROR_CHANNEL_FEATURE, ...(this.#gatewayLosslessClose ? [GATEWAY_LOSSLESS_FEATURE] : []), ...(transport.supportsDatagrams ? [GATEWAY_DATAGRAM_FEATURE] : [])] })
       );
       const hostCtx = { ...hostKeyOpts, url, username, nonce: hostKeyNonce };
 
@@ -3325,7 +3325,7 @@ export class WshClient {
     try {
       const authMethod = cred ? AUTH_METHOD.PUBKEY : AUTH_METHOD.PASSWORD;
       const hostKeyNonce = newHostKeyNonce();
-      await this.#transport.sendControl(hello({ username, authMethod, features: [HOST_KEY_NONCE_PREFIX + hostKeyNonce, GATEWAY_CREDIT_FEATURE, GATEWAY_LISTEN_END_FEATURE, SHUTDOWN_REASON_FEATURE, ...(this.#gatewayLosslessClose ? [GATEWAY_LOSSLESS_FEATURE] : []), ...(this.#transport.supportsDatagrams ? [GATEWAY_DATAGRAM_FEATURE] : [])] }));
+      await this.#transport.sendControl(hello({ username, authMethod, features: [HOST_KEY_NONCE_PREFIX + hostKeyNonce, GATEWAY_CREDIT_FEATURE, GATEWAY_LISTEN_END_FEATURE, SHUTDOWN_REASON_FEATURE, ERROR_CHANNEL_FEATURE, ...(this.#gatewayLosslessClose ? [GATEWAY_LOSSLESS_FEATURE] : []), ...(this.#transport.supportsDatagrams ? [GATEWAY_DATAGRAM_FEATURE] : [])] }));
       const hostCtx = { ...hostKeyOpts, url, username, nonce: hostKeyNonce };
 
       const firstResponse = await this.#waitForMessage(
@@ -3594,6 +3594,9 @@ export class WshClient {
       }
     }
 
+    // An error that names a channel is about that, and answers no request (#439).
+    if (type === MSG.ERROR && msg.channel_id !== undefined) { this.#serverError(msg); return; }
+
     // First, check if any waiters are listening for this message type.
     // A waiter carrying a `match` predicate only takes messages it claims,
     // so the queue is scanned rather than shifted blindly.
@@ -3693,8 +3696,7 @@ export class WshClient {
         break;
 
       case MSG.ERROR:
-        console.error('[wsh:client] Server error:', msg.code, msg.message);
-        this.#emitError(new Error(`Server error ${msg.code}: ${msg.message}`));
+        this.#serverError(msg);
         break;
 
       case MSG.SHUTDOWN:
@@ -3845,6 +3847,11 @@ export class WshClient {
   }
 
   // ── Internal: message waiter system ─────────────────────────────────
+
+  #serverError(msg) {
+    console.error('[wsh:client] Server error:', msg.code, msg.message);
+    this.#emitError(new Error(`Server error ${msg.code}: ${msg.message}`));
+  }
 
   /**
    * Wait for the next control message matching one of the given types.

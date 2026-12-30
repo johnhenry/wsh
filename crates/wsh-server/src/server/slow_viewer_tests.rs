@@ -151,7 +151,7 @@ async fn attach(
         input_count: None,
     };
     server.add_attachment(id, attachment, None).await.unwrap();
-    WshServer::spawn_attachment_forwarder(rx, to);
+    WshServer::spawn_attachment_forwarder(rx, to, None);
 }
 
 /// What else happens while the slow one falls behind.

@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.74.0 / Rust `rust-v0.40.0` (2026-12-30)
+
+### Upgrading
+
+- npm: a range such as `^0.73.0` does not accept 0.74.0. Change it to `^0.74.0`.
+- Rust: `ErrorPayload` in `wsh-core` has a new field, `channel_id`. Code that builds one needs `channel_id: None`.
+
+### Added
+
+- A host without data streams (a reverse host over a relay, a page host, `accept(socket, { dataStreams: false })`) offers `exec-pipes`, as `wsh-server` does (#446): `exec({ stdin })`, `closeStdin()` and `printf 12345 | wsh host 'wc -c'` work with it, and stderr is apart from
+  stdout. A command that read its input to the end never ended there. An `exec` runner has `io.writeErr()` for stderr; what it writes with `io.write()` stays in stdout.
+- Rust: `wsh` says so when the input has ended, the host cannot tell the command, and the command goes on for 5 s (#446).
+
+### Fixed
+
+- End-to-end encrypted sessions: when a `write()` failed, those after it resolved although the host dropped what they sent (#430). They are refused now, with the first error as the `cause`, until `enableE2E()` is given a new key.
+- Rust: the same in `wsh-client`, also for a `write` that was dropped half way, by a timeout for example. Where the session has no data stream, such a write of up to 64 KiB leaves no trace, a larger one can have arrived in part, and the next ones arrive.
+- A single `write()` of more than 64 KiB on an end-to-end encrypted session with a data stream resolved, but the other side took neither it nor anything after it (#476). It goes out in pieces now, in JS and in `wsh-client`, and older versions on the other side take them.
+- On sessions without a data stream, encrypted or not, a single write of more than 1 MiB could end the connection to `wsh-server`, and one of more than 16 MiB any connection. The same for output that a command runner of the npm host gives in one piece, and for a file that is downloaded from a Rust reverse host. These go out in messages of up to 64 KiB, and so do the frames of all streams over WebSocket.
+- `wsh-client`: `close()` of an end-to-end encrypted session ends within some seconds when the host does not take what waits. With small writes behind a large one it could wait for ever.
+- The JS client: one that attached to a session while another one of the same connection was cut off, for not keeping up with its output, took that error as the refusal of the attach (#439). `Error` now has an optional `channel_id`, which `wsh-server` and the npm host send to a client that states `error-channel`, as the JS client and `wsh-client` do.
+  Both report such an error and go on waiting for their answer. With an older host, or through a relay, the JS client still takes it as the refusal.
+- Rust: when the host refuses `attach_session()` or `list_sessions()` with an `Error`, `wsh-client` fails at once with the host's message (#439). It only logged the error, and failed with a timeout after 30 s. With a host that does not send `channel_id` yet, an error about another channel that comes while such a request waits now fails the request.
+- Rust: a session that the host refused to open after it had opened another one on the same connection fails at once with the host's reason, and so does a refused detach after one that worked. The refusal went to the earlier request, and `wsh-client` waited 30 s.
+- Rust: `wsh-server` that was stopped closed its connections right after the `Shutdown`, which did not always arrive: `wsh -N` then ended with 1 and "the connection to the host was lost", not with 3 (#478). It waits until each client has it now, for up to 1 s.
+- Rust: `wsh` and `wsh-client` notice over WebSocket that the host has gone silent, for example when the network drops the connection without a word (#471). They ask every 10 s and give the connection up after 30 to 40 s without an answer, as over WebTransport. With much input under way it takes longer, up to about 11 minutes. They waited for ever. Through a relay, only a silent relay is noticed, not a silent host behind it. A host that is slow to read the input is not affected.
+- Rust: a large input for `wsh -t ws host command` could end early with status 255 and "control channel closed" (#491). In a test with 300 MB on a local connection, 59 of 150 failed on Linux and 7 of 150 on macOS. `wsh` sent more than `wsh-server` allows when new room arrived just as it was about to send. The JS client could count its room too high in a similar way.
+
 ## 0.73.2 / Rust `rust-v0.39.1` (2026-12-30)
 
 This release is about `wsh`, the Rust client. In the npm package only the docs change; a range such as `^0.73.0` takes it in.

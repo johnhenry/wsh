@@ -2154,7 +2154,7 @@ mod tests {
         att.username = user.into();
         mgr.join(id, att, None, None).await.unwrap();
         let (to, mut connection) = tokio::sync::mpsc::channel(4);
-        tokio::spawn(rx.forward(to));
+        tokio::spawn(rx.forward(to, Some(channel)));
         let got = Arc::new(Mutex::new((0, Vec::new())));
         let all = got.clone();
         tokio::spawn(async move {
@@ -2227,7 +2227,7 @@ mod tests {
                     panic!("{:?}", viewer.1)
                 };
                 assert!(matches!(&why.payload, Payload::Error(e)
-                    if e.message.contains("did not keep up") && e.message.contains(&id)));
+                    if e.channel_id == Some(2) && e.message.contains("did not keep up") && e.message.contains(&id)));
                 assert_eq!(close.msg_type, MsgType::Close);
             }
         }
@@ -2398,7 +2398,7 @@ mod tests {
         let (att, rx) = attachment(2, "readonly");
         mgr.join(&id, att, None, None).await.unwrap();
         let (to, mut connection) = tokio::sync::mpsc::channel(1);
-        let forwarding = tokio::spawn(rx.forward(to));
+        let forwarding = tokio::spawn(rx.forward(to, None));
         pump(&mgr, &id, 20 * MIB).await;
         mgr.detach_channel(&id, Some(7), 2).await.unwrap();
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;

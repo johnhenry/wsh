@@ -58,6 +58,9 @@ export const RELAY_GATEWAY_FEATURE = 'relay-gateway';
  */
 export const SHUTDOWN_REASON_FEATURE = 'shutdown-reason';
 
+/** Client feature (#439): this client takes `Error.channel_id`. Such an error is about that channel, and answers no request. Stated in `Hello.features`. */
+export const ERROR_CHANNEL_FEATURE = 'error-channel';
+
 /**
  * Host feature (#155): this host seals the whole session end to end when asked (a signed `KeyExchange` for the
  * connection's session id, then every message but the keepalive as an `EncryptedFrame` on channel 0).

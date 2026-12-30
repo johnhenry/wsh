@@ -71,7 +71,8 @@ describe('output waits for the client, over WebSocket', () => {
     let got = 0; let last = 0; let longest = 0;
     s.onData = (d) => { const now = Date.now(); if (last) longest = Math.max(longest, now - last); last = now; got += d.length; };
     const { session: view } = await b.c.attachSession(s.sessionId, { readOnly: true });
-    const errors = []; let ended = false; let code;
+    const errors = []; let ended = false; let code; let about;
+    b.c.addControlListener((m) => { if (m.type === MSG.ERROR) about = m.channel_id; });
     b.c.onError = (e) => errors.push(e.message);
     view.onExit = (c) => { code = c; };
     view.onClose = () => { ended = true; };
@@ -82,6 +83,7 @@ describe('output waits for the client, over WebSocket', () => {
     b.go();
     await until('the viewer hears that it was cut off', () => ended);
     assert.match(errors.join(), /detached from session .*: 32 MiB of its output waited for this client, which did not keep up/);
+    assert.equal(about, view.channelId, 'the error names the channel (#439)');
     assert.equal(code, undefined, 'an exit status would look as if it had everything');
     const { session: again } = await b.c.attachSession(s.sessionId, { readOnly: true });
     let more = 0;

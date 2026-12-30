@@ -30,6 +30,8 @@ use crate::upload::Upload;
 const FLOODED_HOST: &str = "the host does not keep up with what this connection sends it";
 /// How long an operator that is ended has to read the reason.
 const REASON_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long the clients have to take the `Shutdown` when the server stops. Long enough for a lost packet to be sent again.
+const GOODBYE: std::time::Duration = std::time::Duration::from_secs(1);
 /// More than the two output pipes of a command can hold when it ends (at most 1 MiB each on Linux without privileges).
 const MAX_PIPE_BYTES: usize = 2 * 1024 * 1024;
 /// The most a peer may wrap in one `RelayForward` it writes itself (the JS relay's bound).
@@ -160,11 +162,20 @@ struct ConnectionContext {
     /// It takes a `Shutdown` for the host ending the connection. JS clients before 0.65.0 take it for a disconnect of their own, and a reverse host
     /// then does not dial again.
     hears_shutdown: bool,
+    /// It takes `Error.channel_id`.
+    hears_channel: bool,
+}
+
+fn states(hello: &HelloPayload, feature: &str) -> bool {
+    hello.features.iter().any(|stated| stated == feature)
 }
 
 fn hears_shutdown(hello: &HelloPayload) -> bool {
-    let feature = wsh_core::SHUTDOWN_REASON_FEATURE;
-    hello.features.iter().any(|stated| stated == feature)
+    states(hello, wsh_core::SHUTDOWN_REASON_FEATURE)
+}
+
+fn hears_channel(hello: &HelloPayload) -> bool {
+    states(hello, wsh_core::ERROR_CHANNEL_FEATURE)
 }
 
 /// A share link entry for session sharing.
@@ -189,7 +200,11 @@ fn error_reply(code: u32, message: &str) -> WshResult<Option<Envelope>> {
     let message = message.to_string();
     Ok(Some(Envelope {
         msg_type: MsgType::Error,
-        payload: Payload::Error(ErrorPayload { code, message }),
+        payload: Payload::Error(ErrorPayload {
+            code,
+            message,
+            channel_id: None,
+        }),
     }))
 }
 
@@ -517,10 +532,20 @@ impl WshServer {
         })
     }
 
-    /// Closes the connection of every client, after a `Shutdown` where the client states that it knows what that means; whether there was one.
-    pub fn goodbye(&self) -> impl Fn() -> bool {
+    /// Closes the connection of every client, after a `Shutdown` where the client states that it knows what that means. Done once they have it,
+    /// or after [`GOODBYE`].
+    pub fn goodbye(&self) -> impl std::future::Future<Output = ()> {
         let shutdown_tx = self.shutdown_tx.clone();
-        move || shutdown_tx.send(()).is_ok()
+        async move {
+            let _ = shutdown_tx.send(());
+            // Each connection has its receiver until it is over.
+            let _ = tokio::time::timeout(GOODBYE, async {
+                while shutdown_tx.receiver_count() > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await;
+        }
     }
 
     /// How long a connection may take, from the moment it is accepted, to complete its login
@@ -1034,6 +1059,7 @@ impl WshServer {
                     channel_sessions: HashMap::new(),
                     file_uploads: HashMap::new(),
                     hears_shutdown: hears_shutdown(&hello),
+                    hears_channel: hears_channel(&hello),
                 };
 
                 // The client's datagrams (UDP flows on `gateway-datagram`) go to its gateway session
@@ -1107,7 +1133,11 @@ impl WshServer {
         let error = |code: u32, message: String| {
             Ok(Some(Envelope {
                 msg_type: MsgType::Error,
-                payload: Payload::Error(ErrorPayload { code, message }),
+                payload: Payload::Error(ErrorPayload {
+                    code,
+                    message,
+                    channel_id: None,
+                }),
             }))
         };
         let channel_id = self.next_channel_id.fetch_add(1, Ordering::Relaxed);
@@ -1148,7 +1178,8 @@ impl WshServer {
                 }
                 // Only now can the client learn the channel id (the Presence is
                 // still queued, undelivered), so everything is routable by then.
-                Self::spawn_attachment_forwarder(att_rx, ctx.peer_tx.clone());
+                let error_channel = ctx.hears_channel.then_some(channel_id);
+                Self::spawn_attachment_forwarder(att_rx, ctx.peer_tx.clone(), error_channel);
                 info!(
                     session_id,
                     channel_id,
@@ -1420,8 +1451,12 @@ impl WshServer {
     /// Forward one attachment's ordered queue to its connection's sender.
     /// Ends (closing the queue, so the attachment is pruned on the next
     /// push) when the connection goes away.
-    fn spawn_attachment_forwarder(rx: AttachmentOutput, peer_tx: mpsc::Sender<Envelope>) {
-        tokio::spawn(rx.forward(peer_tx));
+    fn spawn_attachment_forwarder(
+        rx: AttachmentOutput,
+        peer_tx: mpsc::Sender<Envelope>,
+        error_channel: Option<u32>,
+    ) {
+        tokio::spawn(rx.forward(peer_tx, error_channel));
     }
 
     /// Stream a file to the client as a sequence of FileChunk control
@@ -1837,6 +1872,7 @@ impl WshServer {
         // handshakes included (wsh #248); once the connection is `Authenticated` there is nothing left to wait for.
         let login_deadline = self.login_timeout().map(|t| conn.accepted_at + t);
 
+        let mut said_goodbye = false;
         let loop_result: WshResult<()> = 'session: loop {
             let login_due = login_deadline.filter(|_| !matches!(state, ConnState::Authenticated));
             tokio::select! {
@@ -1852,6 +1888,7 @@ impl WshServer {
                         };
                         if let Ok(frame) = frame_encode(&shutdown_msg) {
                             best_effort_final(write_control(&qmux, &seal, CONTROL_STREAM_ID, frame)).await;
+                            said_goodbye = true;
                         }
                     }
                     break 'session Ok(());
@@ -1895,6 +1932,7 @@ impl WshServer {
                     let refusal = Envelope {
                         msg_type: MsgType::Error,
                         payload: Payload::Error(ErrorPayload {
+                                        channel_id: None,
                             code: 1,
                             message: "the sealed session was not established in time (seal-timeout)".into(),
                         }),
@@ -2016,6 +2054,7 @@ impl WshServer {
                                         let refusal = Envelope {
                                             msg_type: MsgType::Error,
                                             payload: Payload::Error(ErrorPayload {
+                                                            channel_id: None,
                                                 code: 1,
                                                 message: "this server requires a sealed session (e2e-session-required)".into(),
                                             }),
@@ -2299,7 +2338,8 @@ impl WshServer {
                                                     input: input.clone(),
                                                     channel_sessions: HashMap::new(),
                                                     file_uploads: HashMap::new(),
-                                                    hears_shutdown: hears_shutdown(&hello),
+                                                                hears_shutdown: hears_shutdown(&hello),
+                                                                hears_channel: hears_channel(&hello),
                                                 });
                                                 rpc_sessions.set_user(&result.username);
                                                 // A sealed session (#155): from here the key exchange for this connection's
@@ -2445,6 +2485,15 @@ impl WshServer {
             self.peer_registry
                 .unregister(&ctx.fingerprint, ctx.conn_id.unwrap_or(0))
                 .await;
+        }
+
+        // Closed in order: dropping a socket with unread input can take back the `Shutdown` (#478).
+        if said_goodbye {
+            let _ = tokio::time::timeout(GOODBYE, async {
+                let _ = conn.ws_stream.close(None).await;
+                while let Ok(Some(_)) = websocket::ws_recv_raw(&mut conn.ws_stream).await {}
+            })
+            .await;
         }
 
         // The reason goes after all that was written, and this client is one that reads slowly: it gets some time.
@@ -2697,7 +2746,12 @@ impl WshServer {
                     };
                     if ctx.hears_shutdown {
                         if let Ok(frame) = frame_encode(&shutdown_msg) {
-                            let _ = send.write_all(&frame).await;
+                            // Until the client has it: dropping the connection discards what was not sent yet (#478).
+                            let _ = tokio::time::timeout(GOODBYE, async {
+                                let _ = send.write_all(&frame).await;
+                                let _ = send.finish().await;
+                            })
+                            .await;
                         }
                     }
                     break;
@@ -3275,6 +3329,7 @@ impl WshServer {
                     Envelope {
                         msg_type: MsgType::Error,
                         payload: Payload::Error(ErrorPayload {
+                            channel_id: None,
                             code: 2,
                             message: reason,
                         }),
@@ -3299,6 +3354,7 @@ impl WshServer {
                 Ok(Some(Envelope {
                     msg_type: MsgType::Error,
                     payload: Payload::Error(ErrorPayload {
+                        channel_id: None,
                         code: 2,
                         message: "relay not permitted for this key".into(),
                     }),
@@ -3568,6 +3624,7 @@ impl WshServer {
                                 return Ok(Some(Envelope {
                                     msg_type: MsgType::Error,
                                     payload: Payload::Error(ErrorPayload {
+                                        channel_id: None,
                                         code: 1,
                                         message: "target peer unreachable".into(),
                                     }),
@@ -3594,6 +3651,7 @@ impl WshServer {
                             Ok(Some(Envelope {
                                 msg_type: MsgType::Error,
                                 payload: Payload::Error(ErrorPayload {
+                                    channel_id: None,
                                     code: 1,
                                     message: "target peer transport not found".into(),
                                 }),
@@ -3603,6 +3661,7 @@ impl WshServer {
                     Err(e) => Ok(Some(Envelope {
                         msg_type: MsgType::Error,
                         payload: Payload::Error(ErrorPayload {
+                            channel_id: None,
                             code: 1,
                             message: e.to_string(),
                         }),
@@ -3619,6 +3678,7 @@ impl WshServer {
                         return Ok(Some(Envelope {
                             msg_type: MsgType::Error,
                             payload: Payload::Error(ErrorPayload {
+                                channel_id: None,
                                 code: 3,
                                 message: "rate limited: too many attach attempts".into(),
                             }),
@@ -3709,6 +3769,7 @@ impl WshServer {
                     return Ok(Some(Envelope {
                         msg_type: MsgType::Error,
                         payload: Payload::Error(ErrorPayload {
+                            channel_id: None,
                             code: 2,
                             message: format!("invalid token: {e}"),
                         }),
@@ -3957,7 +4018,12 @@ impl WshServer {
                                         }),
                                     }));
                                 }
-                                Self::spawn_attachment_forwarder(att_rx, ctx.peer_tx.clone());
+                                let error_channel = ctx.hears_channel.then_some(channel_id);
+                                Self::spawn_attachment_forwarder(
+                                    att_rx,
+                                    ctx.peer_tx.clone(),
+                                    error_channel,
+                                );
                                 if pipes {
                                     self.spawn_pipe_output_pump(session_id.clone());
                                 } else {
@@ -4191,6 +4257,7 @@ impl WshServer {
                     Err(e) => Ok(Some(Envelope {
                         msg_type: MsgType::Error,
                         payload: Payload::Error(ErrorPayload {
+                            channel_id: None,
                             code: 3,
                             message: e.to_string(),
                         }),
@@ -4351,6 +4418,7 @@ impl WshServer {
                         return Ok(Some(Envelope {
                             msg_type: MsgType::Error,
                             payload: Payload::Error(ErrorPayload {
+                                channel_id: None,
                                 code: 2,
                                 message: "invalid session_id".into(),
                             }),
@@ -4375,6 +4443,7 @@ impl WshServer {
                         Err(e) => Ok(Some(Envelope {
                             msg_type: MsgType::Error,
                             payload: Payload::Error(ErrorPayload {
+                                channel_id: None,
                                 code: 1,
                                 message: format!("failed to read recording: {e}"),
                             }),
@@ -4383,6 +4452,7 @@ impl WshServer {
                     _ => Ok(Some(Envelope {
                         msg_type: MsgType::Error,
                         payload: Payload::Error(ErrorPayload {
+                            channel_id: None,
                             code: 4,
                             message: format!("no recording found for session {}", p.session_id),
                         }),
@@ -4405,6 +4475,7 @@ impl WshServer {
                         return Ok(Some(Envelope {
                             msg_type: MsgType::Error,
                             payload: Payload::Error(ErrorPayload {
+                                channel_id: None,
                                 code: 2,
                                 message: "invalid session_id".into(),
                             }),
@@ -4460,6 +4531,7 @@ impl WshServer {
                 Ok(Some(Envelope {
                     msg_type: MsgType::Error,
                     payload: Payload::Error(ErrorPayload {
+                        channel_id: None,
                         code: 5,
                         message: format!("session {} not yet implemented", p.action),
                     }),
@@ -4488,7 +4560,11 @@ impl WshServer {
                         };
                         Ok(Some(Envelope {
                             msg_type: MsgType::Error,
-                            payload: Payload::Error(ErrorPayload { code, message }),
+                            payload: Payload::Error(ErrorPayload {
+                                code,
+                                message,
+                                channel_id: None,
+                            }),
                         }))
                     }
                 }
@@ -4616,6 +4692,7 @@ impl WshServer {
                         return Ok(Some(Envelope {
                             msg_type: MsgType::Error,
                             payload: Payload::Error(ErrorPayload {
+                                channel_id: None,
                                 code: 2,
                                 message: "not authorized to revoke this share".into(),
                             }),
@@ -4636,6 +4713,7 @@ impl WshServer {
                     Ok(Some(Envelope {
                         msg_type: MsgType::Error,
                         payload: Payload::Error(ErrorPayload {
+                            channel_id: None,
                             code: 4,
                             message: "share not found".into(),
                         }),
@@ -4696,6 +4774,7 @@ impl WshServer {
                 Ok(Some(Envelope {
                     msg_type: MsgType::Error,
                     payload: Payload::Error(ErrorPayload {
+                        channel_id: None,
                         code: 5,
                         message: "session linking not yet implemented".into(),
                     }),
@@ -4889,6 +4968,7 @@ impl WshServer {
                 Ok(Some(Envelope {
                     msg_type: MsgType::Error,
                     payload: Payload::Error(ErrorPayload {
+                        channel_id: None,
                         code: 4,
                         message: "NodeRedirect is a server-to-client message".into(),
                     }),
@@ -4949,6 +5029,7 @@ impl WshServer {
             (MsgType::ListTargets, Payload::ListTargets(_)) => Ok(Some(Envelope {
                 msg_type: MsgType::Error,
                 payload: Payload::Error(ErrorPayload {
+                    channel_id: None,
                     code: 3,
                     message: "this host has no targets".into(),
                 }),
@@ -5038,6 +5119,7 @@ impl WshServer {
                 Ok(Some(Envelope {
                     msg_type: MsgType::Error,
                     payload: Payload::Error(ErrorPayload {
+                        channel_id: None,
                         code: 4,
                         message: "FileResult is a server-to-client message".into(),
                     }),
@@ -5092,11 +5174,16 @@ impl WshServer {
                     // From a task: the loop that empties this queue is the one that is here.
                     let peer_tx = ctx.peer_tx.clone();
                     let code = if ok { 0 } else { 1 };
+                    let error_channel = ctx.hears_channel.then_some(channel_id);
                     tokio::spawn(async move {
                         if let Some(message) = left_behind {
                             let error = Envelope {
                                 msg_type: MsgType::Error,
-                                payload: Payload::Error(ErrorPayload { code: 1, message }),
+                                payload: Payload::Error(ErrorPayload {
+                                    code: 1,
+                                    message,
+                                    channel_id: error_channel,
+                                }),
                             };
                             let _ = peer_tx.send(error).await;
                         }
@@ -5186,6 +5273,7 @@ impl WshServer {
                 Ok(Some(Envelope {
                     msg_type: MsgType::Error,
                     payload: Payload::Error(ErrorPayload {
+                        channel_id: None,
                         code: 4,
                         message: "PolicyResult is a server-to-client message".into(),
                     }),
@@ -5204,6 +5292,7 @@ impl WshServer {
                     return Ok(Some(Envelope {
                         msg_type: MsgType::Error,
                         payload: Payload::Error(ErrorPayload {
+                            channel_id: None,
                             code: 2,
                             message: "only the server administrator can update policies".into(),
                         }),
@@ -5266,6 +5355,7 @@ impl WshServer {
                 Ok(Some(Envelope {
                     msg_type: MsgType::Error,
                     payload: Payload::Error(ErrorPayload {
+                        channel_id: None,
                         code: 4,
                         message: "AuthorizedKeyResult is a server-to-client message".into(),
                     }),

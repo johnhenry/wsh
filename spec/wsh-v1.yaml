@@ -435,6 +435,15 @@ messages:
         message:
           type: string
           required: true
+        channel_id:
+          type: u32
+          required: false
+          description: >
+            The channel the error is about, when it is about one (a client
+            detached for not keeping up, a failed upload): then it answers no
+            request. Sent only to a client that lists `error-channel` in
+            Hello.features; an older one rejects the unknown field. Absent:
+            the answer to a request, or about the connection.
 
     Ping:
       code: 0x21

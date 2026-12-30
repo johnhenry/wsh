@@ -1,7 +1,9 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { QMuxConnection, DEFAULTS } from '../src/qmux-connection.mjs';
-import { ERROR_CODE, QMuxProtocolError, encodeVarint } from '../src/qmux.mjs';
+import {
+  ERROR_CODE, QMuxProtocolError, encodeVarint, encodeRecord, encodeMaxData, encodeMaxStreamData,
+} from '../src/qmux.mjs';
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
@@ -41,6 +43,29 @@ function nextTick(n = 1) {
     setTimeout(step, 0);
   });
 }
+
+describe('QMuxConnection: room that arrives in several frames at once', () => {
+  it('does not count what a waiting writer has just taken as free again', async () => {
+    let sent = 0;
+    const client = new QMuxConnection({
+      isClient: true,
+      initialMaxData: 1000,
+      initialMaxStreamData: 1000,
+      send: (bytes) => { if (bytes.byteLength > 50) sent += bytes.byteLength; }, // only the frames with data
+    });
+    const stream = await client.openStream();
+    stream.write(new Uint8Array(20000)).catch(() => {}); // more than the peer ever allows
+    await nextTick(2);
+    const frames = [
+      encodeMaxData(5000),
+      encodeMaxStreamData({ streamId: stream.id, maxStreamData: 1000000 }), // the writer goes on ...
+      encodeMaxData(5001), // ... and this is handled before it has sent anything
+    ].map((f) => encodeRecord(f));
+    client.receiveBytes(new Uint8Array(Buffer.concat(frames)));
+    await nextTick(5);
+    assert.ok(sent > 4900 && sent < 5100, `sent ${sent} bytes where the connection allows 5001`);
+  });
+});
 
 describe('QMuxConnection: basic stream round trip', () => {
   it('client-opened stream delivers data and FIN to the server in order', async () => {

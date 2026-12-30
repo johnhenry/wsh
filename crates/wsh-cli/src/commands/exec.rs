@@ -13,7 +13,8 @@
 //! - stdin that is a pipe or a file on a host that opens a data stream for the command (a
 //!   listening npm host): the end of stdin is the end of our side of that stream.
 //! - stdin that is a pipe or a file on a host with neither: the bytes are forwarded, but
-//!   such a host has no way to be told that stdin ended.
+//!   such a host has no way to be told that stdin ended, and `wsh` says so when the
+//!   command goes on (older npm hosts, on a connection without data streams).
 //! - stdin that is a terminal and no `--tty`: nothing is forwarded (the command runs as
 //!   it always did, on the host's terminal); use `--tty` or `wsh connect` to type to it.
 
@@ -48,6 +49,9 @@ const LEAVE_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 /// How long a signal waits for what we say about it to be written.
 #[cfg(unix)]
 const TELL_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// How long a command has to end after its input, on a host that cannot be told of that, before we say so.
+const INPUT_END_NOTE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// How the output ended, when all of it that can be written is.
 struct Copied {
@@ -289,7 +293,12 @@ fn forward_stdin(session: Arc<WshSession>) {
         }
         match session.close_stdin().await {
             Ok(true) => debug!("stdin closed on the remote command"),
-            Ok(false) => debug!("host cannot be told stdin ended"),
+            Ok(false) => {
+                debug!("host cannot be told stdin ended");
+                if !session.wait_closed(INPUT_END_NOTE).await {
+                    say!("wsh: the input has ended, but this host cannot tell the command so: one that reads to the end of its input goes on waiting");
+                }
+            }
             Err(e) => debug!("closing remote stdin failed: {e}"),
         }
     });

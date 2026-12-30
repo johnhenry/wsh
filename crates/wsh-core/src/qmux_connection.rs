@@ -36,6 +36,10 @@ use crate::qmux::{
     TransportParameters,
 };
 
+/// Most data in one STREAM frame, and so in one WebSocket message. Peers take messages of up to 1 MiB: a frame that filled a stream's
+/// window of the same size was over that with its header (wsh #476).
+const MAX_STREAM_FRAME_DATA: usize = 64 * 1024;
+
 pub const DEFAULT_INITIAL_MAX_DATA: u64 = 8 * 1024 * 1024;
 pub const DEFAULT_INITIAL_MAX_STREAM_DATA: u64 = 1024 * 1024;
 pub const DEFAULT_INITIAL_MAX_STREAMS_BIDI: u64 = 100;
@@ -69,7 +73,10 @@ pub enum RecvState {
 struct StreamState {
     send_state: SendState,
     send_offset: u64,
-    /// Bytes we're currently allowed to send beyond `send_offset`. Can
+    /// The same with what a writer has taken room for and not sent yet. The window is counted from here: new room can arrive between
+    /// the two, and what was taken would be free again.
+    send_taken: u64,
+    /// Bytes we're currently allowed to send beyond `send_taken`. Can
     /// be <= 0 while blocked (never below 0 by more than a single
     /// in-flight chunk, since we only ever reserve what's available).
     send_window: i64,
@@ -94,6 +101,7 @@ impl StreamState {
         Self {
             send_state: SendState::Ready,
             send_offset: 0,
+            send_taken: 0,
             send_window: send_window as i64,
             recv_state: RecvState::Recv,
             recv_offset: 0,
@@ -181,9 +189,10 @@ struct Inner {
     closed: bool,
 
     // Connection-level flow control (send side: bytes *we* may still send)
-    conn_send_offset: u64,
+    /// Bytes that writers have taken room for, on all streams, sent or not (see `StreamState::send_taken`).
+    conn_send_taken: u64,
     conn_send_window: i64,
-    /// Last conn_send_offset a DATA_BLOCKED was announced for, to avoid duplicates.
+    /// Last conn_send_taken a DATA_BLOCKED was announced for, to avoid duplicates.
     last_data_blocked_at: i64,
 
     // Connection-level flow control (receive side: bytes we allow the peer to send)
@@ -268,7 +277,7 @@ impl QMuxConnection {
             streams: HashMap::new(),
             next_local_stream_id,
             closed: false,
-            conn_send_offset: 0,
+            conn_send_taken: 0,
             conn_send_window: config.initial_max_data as i64,
             last_data_blocked_at: -1,
             conn_recv_buffered_up_to: 0,
@@ -409,10 +418,10 @@ impl QMuxConnection {
         let mut offset = 0usize;
         while offset < data.len() {
             let chunk_len = self
-                .wait_for_send_window(stream_id, data.len() - offset)
+                .wait_for_send_window(stream_id, (data.len() - offset).min(MAX_STREAM_FRAME_DATA))
                 .await?;
             let slice = &data[offset..offset + chunk_len];
-            self.send_stream_chunk(stream_id, slice, false)?;
+            self.send_taken(stream_id, slice)?;
             offset += chunk_len;
         }
         Ok(())
@@ -430,7 +439,7 @@ impl QMuxConnection {
             let outcome = {
                 let mut inner = self.inner.lock().unwrap();
                 let conn_send_window = inner.conn_send_window;
-                let conn_send_offset = inner.conn_send_offset;
+                let conn_send_taken = inner.conn_send_taken;
 
                 // Scope the stream borrow tightly: `inner.streams.get_mut`
                 // locks the whole `inner` guard (it goes through a
@@ -456,9 +465,10 @@ impl QMuxConnection {
                         .max(0) as usize;
                     if available > 0 {
                         stream.send_window -= available as i64;
+                        stream.send_taken += available as u64;
                         (available, None)
                     } else if stream.send_window <= 0 {
-                        let limit = (stream.send_offset as i64 + stream.send_window).max(0) as u64;
+                        let limit = (stream.send_taken as i64 + stream.send_window).max(0) as u64;
                         (0, Some(encode_stream_data_blocked(stream_id, limit)?))
                     } else {
                         (0, None)
@@ -467,17 +477,17 @@ impl QMuxConnection {
 
                 if available > 0 {
                     inner.conn_send_window -= available as i64;
+                    inner.conn_send_taken += available as u64;
                     (Some(available), Vec::new())
                 } else {
                     let mut blocked_frames = Vec::new();
                     if let Some(f) = stream_blocked_frame {
                         blocked_frames.push(f);
                     }
-                    if conn_send_window <= 0
-                        && inner.last_data_blocked_at != conn_send_offset as i64
+                    if conn_send_window <= 0 && inner.last_data_blocked_at != conn_send_taken as i64
                     {
-                        inner.last_data_blocked_at = conn_send_offset as i64;
-                        let limit = (conn_send_offset as i64 + conn_send_window).max(0) as u64;
+                        inner.last_data_blocked_at = conn_send_taken as i64;
+                        let limit = (conn_send_taken as i64 + conn_send_window).max(0) as u64;
                         blocked_frames.push(encode_data_blocked(limit)?);
                     }
                     (None, blocked_frames)
@@ -499,6 +509,18 @@ impl QMuxConnection {
         }
     }
 
+    /// Send bytes that room was taken for. When the stream has ended meanwhile, the other streams get the room back.
+    fn send_taken(&self, stream_id: u64, data: &[u8]) -> Result<(), QMuxError> {
+        self.send_stream_chunk(stream_id, data, false)
+            .inspect_err(|_| {
+                let mut inner = self.inner.lock().unwrap();
+                inner.conn_send_taken -= data.len() as u64;
+                inner.conn_send_window += data.len() as i64;
+                drop(inner);
+                self.send_notify.notify_waiters();
+            })
+    }
+
     fn send_stream_chunk(&self, stream_id: u64, data: &[u8], fin: bool) -> Result<(), QMuxError> {
         let (frame, record);
         {
@@ -512,7 +534,6 @@ impl QMuxConnection {
             let send_offset = stream.send_offset;
             stream.send_offset += data.len() as u64;
             frame = encode_stream(stream_id, send_offset, data, fin)?;
-            inner.conn_send_offset += data.len() as u64;
         }
         record = encode_record(&frame)?;
         (self.send)(&record);
@@ -746,7 +767,7 @@ impl QMuxConnection {
             Frame::QxTransportParameters { params } => {
                 let mut inner = self.inner.lock().unwrap();
                 if let Some(v) = params.initial_max_data {
-                    inner.conn_send_window = v as i64 - inner.conn_send_offset as i64;
+                    inner.conn_send_window = v as i64 - inner.conn_send_taken as i64;
                 }
                 inner.peer_max_streams_bidi = Some(
                     params
@@ -793,7 +814,7 @@ impl QMuxConnection {
             }
             Frame::MaxData { max_data } => {
                 let mut inner = self.inner.lock().unwrap();
-                let new_window = max_data as i64 - inner.conn_send_offset as i64;
+                let new_window = max_data as i64 - inner.conn_send_taken as i64;
                 if new_window > inner.conn_send_window {
                     inner.conn_send_window = new_window;
                     drop(inner);
@@ -806,7 +827,7 @@ impl QMuxConnection {
             } => {
                 let mut inner = self.inner.lock().unwrap();
                 if let Some(s) = inner.streams.get_mut(&stream_id) {
-                    let new_window = max_stream_data as i64 - s.send_offset as i64;
+                    let new_window = max_stream_data as i64 - s.send_taken as i64;
                     if new_window > s.send_window {
                         s.send_window = new_window;
                         drop(inner);
@@ -1500,6 +1521,66 @@ mod tests {
         }
         write_task.await.unwrap().unwrap();
         assert_eq!(total, 20);
+    }
+
+    #[tokio::test]
+    async fn a_write_that_fills_the_window_goes_out_in_frames_of_64_kib() {
+        let mut pair = make_pair();
+        handshake(&pair).await;
+        let stream_id = pair.client.open_stream().await.unwrap();
+        let payload: Vec<u8> = (0..3_000_000_u32).map(|i| i as u8).collect();
+        let (client, sent) = (pair.client.clone(), payload.clone());
+        let write = tokio::spawn(async move { client.write_stream(stream_id, &sent).await });
+        let mut got = Vec::new();
+        while got.len() < payload.len() {
+            if let QMuxEvent::StreamData { data, .. } = pair.server_events.recv().await.unwrap() {
+                assert!(data.len() <= MAX_STREAM_FRAME_DATA, "{}", data.len());
+                got.extend(data);
+            }
+        }
+        write.await.unwrap().unwrap();
+        assert!(got == payload);
+    }
+
+    #[tokio::test]
+    async fn room_that_arrives_while_a_part_is_being_sent_does_not_count_that_part_twice() {
+        let (events, _keep) = mpsc::unbounded_channel();
+        let q = QMuxConnection::new(QMuxConnectionConfig::default(), |_| {}, events);
+        let id = q.open_stream().await.unwrap();
+        let part = vec![0u8; 64 * 1024];
+        q.write_stream(id, &part).await.unwrap();
+        // A writer has taken room for the next part, and has not sent it yet.
+        let taken = q.wait_for_send_window(id, part.len()).await.unwrap();
+        assert_eq!(taken, part.len());
+        for frame in [
+            encode_max_stream_data(id, 2 * DEFAULT_INITIAL_MAX_STREAM_DATA).unwrap(),
+            encode_max_data(2 * DEFAULT_INITIAL_MAX_DATA).unwrap(),
+        ] {
+            q.receive_bytes(&encode_record(&frame).unwrap());
+        }
+        q.send_stream_chunk(id, &part, false).unwrap();
+        let inner = q.inner.lock().unwrap();
+        let sent = 2 * part.len() as i64;
+        assert_eq!(
+            inner.streams[&id].send_window,
+            2 * DEFAULT_INITIAL_MAX_STREAM_DATA as i64 - sent
+        );
+        assert_eq!(
+            inner.conn_send_window,
+            2 * DEFAULT_INITIAL_MAX_DATA as i64 - sent
+        );
+    }
+
+    #[tokio::test]
+    async fn room_taken_on_a_stream_that_ended_meanwhile_goes_back_to_the_others() {
+        let (events, _keep) = mpsc::unbounded_channel();
+        let q = QMuxConnection::new(QMuxConnectionConfig::default(), |_| {}, events);
+        let id = q.open_stream().await.unwrap();
+        let before = q.inner.lock().unwrap().conn_send_window;
+        let taken = q.wait_for_send_window(id, 1000).await.unwrap();
+        q.inner.lock().unwrap().streams.remove(&id);
+        assert!(q.send_taken(id, &vec![0u8; taken]).is_err());
+        assert_eq!(q.inner.lock().unwrap().conn_send_window, before);
     }
 
     #[tokio::test]

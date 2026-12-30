@@ -11,7 +11,7 @@ import {
 import { WshVirtualSessionBackend, normalizeSessionData } from './virtual-session.mjs';
 import { sealFrame, openFrame, ROLE_TAGS } from './e2e-frame.mjs';
 import {
-  ChunkAccumulator, encodeChunk, resolveCoalesceOptions, WriteCoalescer, StreamAuthenticationError,
+  ChunkAccumulator, encodeChunk, inPieces, resolveCoalesceOptions, WriteCoalescer, StreamAuthenticationError,
 } from './stream-frame.mjs';
 
 // ── Session states ────────────────────────────────────────────────────
@@ -150,6 +150,9 @@ export class WshSession {
 
   /** @type {number} Next outgoing frame counter for this side. */
   #e2eSendCounter = 0;
+
+  /** Whether a sealed frame did not leave, and why: the peer takes nothing after it (#430). A new object for each key. */
+  #e2eSending = { failed: false, cause: undefined };
 
   /** @type {number} Next expected incoming frame counter from the peer. */
   #e2eRecvCounter = 0;
@@ -573,6 +576,7 @@ export class WshSession {
     this.#e2eSendRoleTag = ROLE_TAGS[role];
     this.#e2eRecvRoleTag = role === 'initiator' ? ROLE_TAGS.responder : ROLE_TAGS.initiator;
     this.#e2eSendCounter = 0;
+    this.#e2eSending = { failed: false, cause: undefined };
     this.#e2eRecvCounter = 0;
 
     if (this.#dataMode === 'stream') {
@@ -603,19 +607,36 @@ export class WshSession {
     if (this.#stdinWriter === null) {
       throw new Error('Session not yet bound — stdin writer unavailable');
     }
-    await this.#sealInTurn(bytes, ({ nonce, ciphertext }) => this.#stdinWriter.write(encodeChunk(nonce, ciphertext)));
+    await this.#sealPieces(bytes, ({ nonce, ciphertext }) => this.#stdinWriter.write(encodeChunk(nonce, ciphertext)));
+  }
+
+  /** `#sealInTurn()` for each piece of `bytes` that a receiver takes (#476). All take their turn at once: no other write gets between them. */
+  async #sealPieces(bytes, send) {
+    await Promise.all(inPieces(bytes).map((piece) => this.#sealInTurn(piece, send)));
   }
 
   /**
    * Seal `bytes` and send them, in the order of the calls: a small frame is sealed before a large one that was started first, and the
-   * receiver takes a frame that is out of turn for a replay (#425). Only the start of `send` is waited for by the next one.
+   * receiver takes a frame that is out of turn for a replay (#425). Only the start of `send` is waited for by the next one. Once a frame has
+   * not left, those after it are refused: the receiver would drop them (#430).
    * @private
    */
   async #sealInTurn(bytes, send) {
+    const sending = this.#e2eSending;
+    const goOn = () => {
+      if (sending.failed) throw new Error('Cannot write: an earlier write of this end-to-end encrypted session failed, and the host takes nothing after it', { cause: sending.cause });
+    };
+    const fail = (err) => { if (!sending.failed) { sending.failed = true; sending.cause = err; } };
+    goOn();
     const counter = this.#e2eSendCounter++;
     const sealed = sealFrame(this.#e2eKey, this.#sessionId, this.#e2eSendRoleTag, counter, bytes);
-    const turn = Promise.all([sealed, this.#sealing]).then(([frame]) => ({ sent: send(frame) }));
-    this.#sealing = turn.catch(() => {});
+    const turn = Promise.all([sealed, this.#sealing]).then(([frame]) => {
+      goOn();
+      const sent = Promise.resolve(send(frame));
+      sent.catch(fail);
+      return { sent };
+    });
+    this.#sealing = turn.catch(fail);
     await (await turn).sent;
   }
 
@@ -700,10 +721,10 @@ export class WshSession {
       if (this.#capabilities.includes('stdin-eof') && (typeof data === 'string' ? data.length === 0 : data.byteLength === 0)) return;
       if (this.#e2eKey !== null) {
         const bytes = typeof data === 'string' ? textEncoder.encode(data) : data;
-        await this.#sealInTurn(bytes, ({ nonce, ciphertext }) => this.#virtualBackend.writeEncrypted({ nonce, ciphertext, sessionId: this.#sessionId }));
+        await this.#sealPieces(bytes, ({ nonce, ciphertext }) => this.#virtualBackend.writeEncrypted({ nonce, ciphertext, sessionId: this.#sessionId }));
         return;
       }
-      await this.#virtualBackend.write(data);
+      await Promise.all(inPieces(normalizeSessionData(data)).map((piece) => this.#virtualBackend.write(piece)));
       return;
     }
     if (this.#stdinWriter === null) {
