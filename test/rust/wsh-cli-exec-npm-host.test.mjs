@@ -211,7 +211,7 @@ describe('stdin of a command on an npm host without data streams (#446)', () => 
     proc.stdin?.on('error', () => {});
     proc.stdin?.end(input);
     const timer = setTimeout(() => proc.kill('SIGKILL'), 60_000);
-    proc.once('close', (code) => { clearTimeout(timer); resolve({ code, stdout: Buffer.concat(out), stderr: Buffer.concat(err).toString() }); });
+    proc.once('close', (code) => { clearTimeout(timer); resolve({ code, stdout: Buffer.concat(out), stderr: Buffer.concat(err).toString().replace(/^Warning: Permanently added .*\n/m, '') }); });
   });
 
   for (const [what, options] of [['', {}], [', a hosted session', { sessions: true }]]) {
