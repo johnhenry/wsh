@@ -13,8 +13,9 @@ import { createWshServer } from '../src/server/index.mjs';
 import { createConnectionFactory } from '../src/server/connection.mjs';
 import { spawnRunner } from '../src/server/exec.mjs';
 import { SessionRegistry } from '../src/session-registry.mjs';
-import { attach as attachMsg, close as closeMsg, open as openMsg, ping, sessionData, signal as signalMsg, MSG } from '../src/messages.gen.mjs';
+import { attach as attachMsg, close as closeMsg, open as openMsg, ping, reverseConnect, sessionData, signal as signalMsg, MSG } from '../src/messages.gen.mjs';
 import { ptyInput, ptyOutput } from '../src/server/pty-io.mjs';
+import { FLOODED_PEER } from '../src/server/relay.mjs';
 import { INPUT_WINDOW, MAX_UNPAUSED_OUTPUT, MAX_LAGGING, MAX_LAGGING_TOTAL, MAX_WAITING_INPUT, MAX_WAITING_OUTPUT, OutputQueue, TOO_MUCH_INPUT, paceSetter } from '../src/server/flow.mjs';
 
 const MIB = 1024 * 1024;
@@ -560,6 +561,16 @@ describe('input waits for the program', () => {
     conn.receiveMessage(openMsg({ kind: 'exec', command: 'x' }));
     await until('the bridge still serves', () => sent.at(-1).type === MSG.OPEN_OK);
     conn.close();
+  });
+
+  it('an operator on a relay hears of the host, not of a program (#442)', async () => {
+    // A relay whose host takes nothing: all that comes for it waits.
+    const relay = { operates: () => true, connect() {}, touch() {}, drop() {}, forward(from, m) { from.count(m.data.byteLength); return true; } };
+    const { conn, closed } = await messages({ relay });
+    conn.receiveMessage(reverseConnect({ targetFingerprint: 'host', username: 't' }));
+    await sleep(5);
+    for (let i = 0; i < 40 && !closed.length; i++) { conn.receiveMessage(sessionData({ channelId: 1, data: new Uint8Array(MIB) })); await sleep(1); }
+    assert.deepEqual(closed, [FLOODED_PEER]);
   });
 
   it('what waits for a closed session does not take the room of the others', async () => {
