@@ -11,6 +11,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 use wsh_client::WshSession;
 
+use crate::commands::exec::counted;
 use crate::terminal as term;
 
 /// How long the input thread waits for a key before it looks at the stop flag again.
@@ -96,10 +97,9 @@ pub async fn run_session_with(session: Arc<WshSession>, label: Option<&str>) -> 
                 if n == 0 {
                     break;
                 }
-                stdout
-                    .write_all(&read_buf[..n])
+                counted(|| stdout.write_all(&read_buf[..n]))
                     .context("failed to write PTY output to stdout")?;
-                stdout.flush().context("failed to flush stdout")?;
+                counted(|| stdout.flush()).context("failed to flush stdout")?;
             }
             Some(bytes) = rx_input.recv() => {
                 session

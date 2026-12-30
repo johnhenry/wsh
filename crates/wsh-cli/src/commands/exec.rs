@@ -50,8 +50,16 @@ const SIGNAL_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 #[cfg(unix)]
 const LEAVE_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// Counts the output: one step before a piece is written, one after.
+/// Counts the output: one step before a piece is written, one after. So it is odd while we wait for our own reader.
 static OUTPUT_STEPS: AtomicU64 = AtomicU64::new(0);
+
+/// Write output of the session. A session has one task that does this.
+pub(crate) fn counted<T>(write: impl FnOnce() -> T) -> T {
+    OUTPUT_STEPS.fetch_add(1, Ordering::Relaxed);
+    let written = write();
+    OUTPUT_STEPS.fetch_add(1, Ordering::Relaxed);
+    written
+}
 
 /// How the output ended, when all of it that can be written is.
 struct Copied {
@@ -242,13 +250,8 @@ async fn copy_output(session: &Arc<WshSession>) -> Result<Copied> {
                 Ok(n) => n,
                 Err(e) => return Ok(Some(e.to_string())),
             };
-            // Odd while we wait for our own reader.
-            OUTPUT_STEPS.fetch_add(1, Ordering::Relaxed);
-            stdout
-                .write_all(&buf[..n])
-                .context("failed writing exec output")?;
-            stdout.flush().context("failed flushing stdout")?;
-            OUTPUT_STEPS.fetch_add(1, Ordering::Relaxed);
+            counted(|| stdout.write_all(&buf[..n])).context("failed writing exec output")?;
+            counted(|| stdout.flush()).context("failed flushing stdout")?;
         }
     };
     // Drained alongside stdout: stderr that nobody reads would fill its queue and
@@ -264,10 +267,7 @@ async fn copy_output(session: &Arc<WshSession>) -> Result<Copied> {
                 Err(e) => return Ok::<_, anyhow::Error>((Some(e.to_string()), lost)),
             };
             if lost.is_none() {
-                lost = stderr
-                    .write_all(&buf[..n])
-                    .and_then(|()| stderr.flush())
-                    .err();
+                lost = counted(|| stderr.write_all(&buf[..n]).and_then(|()| stderr.flush())).err();
             }
         }
     };
