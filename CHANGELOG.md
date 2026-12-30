@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Upgrading
+
+- npm host: a command of the default `exec` runner has a process group and session of its own (not on Windows). Ctrl-C in the terminal of the host therefore no longer goes to the commands that run. To end them with the host, call `server.close()` on SIGINT, which sends SIGTERM to the shell of each.
+
+### Fixed
+
+- npm host: a signal for a command also reaches the programs that its shell started, as with `wsh-server` (#486). Where the shell started a program as a child, only the shell ended, and the program went on without knowing.
+
 ## 0.74.0 / Rust `rust-v0.40.0` (2026-12-30)
 
 ### Upgrading
