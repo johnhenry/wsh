@@ -511,11 +511,11 @@ async fn open_qmux_stream(
 const ASK_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 /// Pings without an answer after which the host is gone: after 30 to 40 s, as over WebTransport.
 const MAX_UNANSWERED: u64 = 3;
-/// While much is sent, there is a ping between it after each of these: on a slow link its answers show that the host is there (wsh #485).
+/// While much is sent, there is a ping between it, with no more than this before it (a single message can be larger): on a slow link its answers show
+/// that the host is there (wsh #485).
 const BYTES_PER_PING: u64 = 64 * 1024;
-/// The host has the time of one ping more for each `BYTES_PER_PING` before the next ping that it can answer, which are not more than these:
-/// what was sent since the last ping, and the message that comes after it.
-const MAX_PARTS_BEFORE_PING: u64 = 2;
+/// The host has the time of one ping more for each of these that it must take before the next ping that it can answer.
+const BYTES_PER_TICK: u64 = BYTES_PER_PING / 2;
 
 impl WebSocketSession {
     /// A handle that opens data streams without the transport lock.
@@ -624,30 +624,41 @@ impl WebSocketSession {
         // What was sent, and how much of it has reached the host: a ping has the first number, and so has its answer.
         let sent = std::sync::atomic::AtomicU64::new(0);
         let mut arrived = 0;
+        // The numbers of the pings that have no answer yet.
+        let asked = std::sync::Mutex::new(std::collections::VecDeque::new());
+        let ping = || {
+            let before = sent.load(Ordering::Relaxed);
+            if let Ok(mut asked) = asked.lock() {
+                asked.push_back(before);
+            }
+            let ping = Message::Ping(before.to_be_bytes().to_vec().into());
+            sent.fetch_add(ping.len() as u64, Ordering::Relaxed);
+            ping
+        };
         let writing = async {
+            // What was sent up to the last ping, with it.
             let mut asked_at = 0;
             loop {
                 let message = tokio::select! {
-                    Some(message) = keepalive_rx.recv() => match message {
-                        Message::Ping(_) => {
-                            let before = sent.load(Ordering::Relaxed);
-                            Message::Ping(before.to_be_bytes().to_vec().into())
-                        }
-                        other => other,
-                    },
+                    Some(message) = keepalive_rx.recv() => message,
                     bytes = outbound_rx.recv() => match bytes {
                         Some(bytes) => Message::Binary(bytes.into()),
                         None => break,
                     },
                 };
-                let before = sent.load(Ordering::Relaxed);
                 if message.is_ping() {
-                    asked_at = before;
-                } else if message.is_binary() && before - asked_at >= BYTES_PER_PING {
+                    let ping = ping();
+                    asked_at = sent.load(Ordering::Relaxed);
+                    if ws_sink.send(ping).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                let since = sent.load(Ordering::Relaxed) - asked_at;
+                if since > 0 && since + message.len() as u64 > BYTES_PER_PING {
                     // It goes out with the message.
-                    asked_at = before;
-                    let ping = Message::Ping(before.to_be_bytes().to_vec().into());
-                    sent.fetch_add(ping.len() as u64, Ordering::Relaxed);
+                    let ping = ping();
+                    asked_at = sent.load(Ordering::Relaxed);
                     if ws_sink.feed(ping).await.is_err() {
                         break;
                     }
@@ -670,9 +681,9 @@ impl WebSocketSession {
                     biased;
                     msg = ws_read.next() => msg,
                     _ = ask.tick() => {
-                        let under_way = sent.load(Ordering::Relaxed).saturating_sub(arrived);
-                        let parts = (under_way / BYTES_PER_PING).min(MAX_PARTS_BEFORE_PING);
-                        if unanswered >= MAX_UNANSWERED + parts {
+                        let next = asked.lock().ok().and_then(|asked| asked.front().copied());
+                        let next = next.unwrap_or_else(|| sent.load(Ordering::Relaxed));
+                        if unanswered >= MAX_UNANSWERED + next.saturating_sub(arrived) / BYTES_PER_TICK {
                             tracing::error!(
                                 "the host has not answered for {} s: giving the connection up",
                                 ask_every.as_secs() * unanswered
@@ -703,6 +714,16 @@ impl WebSocketSession {
                     Some(Ok(Message::Pong(payload))) => {
                         if let Ok(before) = <[u8; 8]>::try_from(&payload[..]) {
                             arrived = arrived.max(u64::from_be_bytes(before));
+                            if let Ok(mut asked) = asked.lock() {
+                                while asked.front().is_some_and(|at| *at <= arrived) {
+                                    asked.pop_front();
+                                }
+                            }
+                            // A host up to rust-v0.41.0 holds back what it says next, as more room for our input, until it
+                            // knows that its answer has arrived. Linux tells it only after 40 ms if we send nothing.
+                            if sent.load(Ordering::Relaxed) > arrived + payload.len() as u64 {
+                                let _ = keepalive_tx.try_send(Message::Pong(Vec::new().into()));
+                            }
                         }
                     }
                     Some(Ok(_)) => continue,
