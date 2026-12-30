@@ -288,9 +288,14 @@ async fn open_websocket(url: &str) -> WshResult<WebSocketStream<MaybeTlsStream<T
 /// A TCP connection to the first of `addresses` that takes one, see [`super::addresses`].
 async fn open_socket(addresses: &[std::net::SocketAddr]) -> Result<TcpStream, String> {
     // A refused connection says nothing about the other addresses, so none of these errors ends the wait for them.
-    super::addresses::race(addresses, TcpStream::connect, |_| false)
+    let socket = super::addresses::race(addresses, TcpStream::connect, |_| false)
         .await
-        .map_err(|e| format!("IO error: {e}"))
+        .map_err(|e| format!("IO error: {e}"))?;
+    // A small frame does not wait until the host has acknowledged what was sent before (wsh #504).
+    if let Err(e) = socket.set_nodelay(true) {
+        tracing::debug!("no TCP_NODELAY: {e}");
+    }
+    Ok(socket)
 }
 
 /// How the certificate of a `wss://` server is checked: `None` is the usual check against the system trust store. With
@@ -333,6 +338,7 @@ mod address_tests {
             for order in [[v6, v4], [v4, v6]] {
                 let socket = open_socket(&order).await.unwrap();
                 assert_eq!(socket.peer_addr().unwrap(), server.local_addr().unwrap());
+                assert!(socket.nodelay().unwrap());
             }
             drop(server);
             let e = open_socket(&[v6, v4]).await.unwrap_err();
