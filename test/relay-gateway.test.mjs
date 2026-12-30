@@ -397,6 +397,7 @@ describe('a relay carries the gateway of a reverse host that turned it on (#289)
         await hub.connect(op, { type: MSG.REVERSE_CONNECT, target_fingerprint: peer.fingerprint, username: name });
         hub.answer(peer, { type: MSG.REVERSE_ACCEPT, target_fingerprint: name, features: ['relay-multi-operator'] });
         assert.ok(hub.bridged(op));
+        assert.deepEqual([hub.operates(op), hub.operates(peer)], [true, false]);
         ops.push(op);
       }
       got.length = 0; still = true;

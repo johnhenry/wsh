@@ -288,20 +288,15 @@ pub async fn run_reverse(
         .await
         .expect("relay message receiver already taken");
 
-    // Send ReverseRegister message (fire-and-forget, no reply expected)
-    let register = Envelope {
-        msg_type: MsgType::ReverseRegister,
-        payload: Payload::ReverseRegister(reverse_options.reverse_register_payload(
+    client
+        .register_reverse_host(reverse_options.reverse_register_payload(
             username,
             public_bytes,
             &signing_key,
-        )),
-    };
-    client
-        .send_fire_and_forget(register)
+        ))
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))
-        .context("failed to send ReverseRegister")?;
+        .context("the relay did not register this host")?;
 
     println!("Registered as peer {short_fp} on {relay_host}:{port}");
     println!("Waiting for connections... (Ctrl+C to stop)");

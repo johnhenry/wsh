@@ -415,8 +415,9 @@ export class SessionRegistry {
   }
 
   /**
-   * While too much waits for all on the host, cut off whoever is furthest behind. The last to go are those who set the pace of a session
-   * that is over: what they have not read yet is no more than they were allowed, unless the turn came to them while they were behind.
+   * While too much waits for all on the host, cut off a client of the user for whom the most waits: the one furthest behind. The last to
+   * go are those who set the pace of a session that is over: what they have not read yet is no more than they were allowed, unless the turn
+   * came to them while they were behind.
    */
   _keepToTheTotal() {
     this.#sinceCounted = 0;
@@ -424,9 +425,21 @@ export class SessionRegistry {
     for (const s of this.#sessions.values()) for (const [n, a] of s.behind()) if (n > 0) all.push([n, a, s, false]);
     let total = all.reduce((sum, [n]) => sum + n, 0);
     if (total <= MAX_LAGGING_TOTAL) return;
-    all.sort((x, y) => y[3] - x[3] || x[0] - y[0]);
+    all.sort((x, y) => x[0] - y[0]);
+    const last = all.filter(([, , , isLast]) => isLast);
+    const users = new Map();
+    for (const one of all) {
+      if (one[3]) continue;
+      const user = users.get(one[1].principal) ?? { sum: 0, clients: [] };
+      user.sum += one[0];
+      user.clients.push(one);
+      users.set(one[1].principal, user);
+    }
     while (total > MAX_LAGGING_TOTAL) {
-      const [n, a, s] = all.pop();
+      let most = null;
+      for (const user of users.values()) if (user.clients.length && !(most?.sum >= user.sum)) most = user;
+      const [n, a, s] = (most?.clients ?? last).pop();
+      if (most) most.sum -= n;
       total -= n;
       s.cutOff(a);
     }

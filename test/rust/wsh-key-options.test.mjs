@@ -79,7 +79,35 @@ describe('Rust wsh-server: permit-relay gates the relay (#122)', () => {
       await assert.rejects(blocked.listPeers(300), /./, 'a key without permit-relay gets no list');
       const rejected = await blocked.reverseConnect(peers[0].fingerprint, 1000).then((r) => r, (e) => e);
       assert.match(String(rejected instanceof Error ? rejected.message : rejected.reason), /relay not permitted/);
-      assert.ok(server.logs.join('').includes('relay request refused by the key'), 'the refusal is logged');
+      assert.ok(server.logs.join('').includes('relay request refused: relay not permitted'), 'the refusal is logged');
+    } finally {
+      for (const c of clients) await c.disconnect().catch(() => {});
+      server.stop();
+    }
+  });
+});
+
+describe('Rust wsh-server without --enable-relay (#444)', () => {
+  it('no host can register, be listed or be reached, and each request is answered', async () => {
+    const [peer, operator] = await Promise.all([generateKeyPair(true), generateKeyPair(true)]);
+    const server = await startServer([await exportPublicKeySSH(peer.publicKey), await exportPublicKeySSH(operator.publicKey)]);
+    const clients = [];
+    try {
+      const host = new WshClient();
+      clients.push(host);
+      const errors = [];
+      host.onError = (e) => errors.push(String(e?.message ?? e));
+      await host.connectReverse(server.url, { username: 'peer', keyPair: peer, expose: { exec: true }, transport: 'ws' }).catch((e) => errors.push(e.message));
+      for (let i = 0; i < 100 && !errors.length; i++) await new Promise((r) => setTimeout(r, 50));
+      assert.match(errors.join(), /relay is not enabled on this server/);
+
+      const op = new WshClient();
+      clients.push(op);
+      await op.connect(server.url, { username: 'operator', keyPair: operator, transport: 'ws' });
+      assert.deepEqual(await op.listPeers(), []);
+      const rejected = await op.reverseConnect(await fingerprint(await exportPublicKeyRaw(peer.publicKey)), 5000);
+      assert.equal(rejected.reason, 'relay is not enabled on this server');
+      assert.equal(server.logs.join('').split('start it with --enable-relay').length, 2, 'the log says once what to do');
     } finally {
       for (const c of clients) await c.disconnect().catch(() => {});
       server.stop();

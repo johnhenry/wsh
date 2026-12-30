@@ -68,7 +68,8 @@ cases below.
 Nobody waits for the others: read-only clients, and further ones that may type. One that is more than 32 MiB behind is detached. It gets a server error that says
 why (`client.onError`), and its session closes without an exit status. It can attach again and begins with the output that the session retains.
 
-When more than 256 MiB of output wait on the whole server, for such clients and for clients of sessions that are over, the one that is furthest behind is detached.
+When more than 256 MiB of output wait on the whole server, for such clients and for clients of sessions that are over, a client of the user for whom
+the most waits is detached: the one that is furthest behind. (A user is here whoever logs in with the same key, or by password with the same name.)
 A client that may type counts there too if it was far behind when it began to set the pace. One that set the pace when its session ended is detached only after all
 others. That is what waits in the server itself. What a connection has already taken over comes on top: about 10 MiB, as measured with one that does not read.
 With only read-only clients attached, or nobody, the command runs on.
