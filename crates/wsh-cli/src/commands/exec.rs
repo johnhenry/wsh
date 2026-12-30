@@ -45,6 +45,10 @@ const HANG_UP_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 #[cfg(unix)]
 const LEAVE_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 
+/// How long a signal waits for what we say about it to be written.
+#[cfg(unix)]
+const TELL_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// How the output ended, when all of it that can be written is.
 struct Copied {
     /// Why the connection cut the output short, if it did.
@@ -312,10 +316,13 @@ fn forward_signals(session: Arc<WshSession>) {
             while stream.recv().await.is_some() {
                 seen += 1;
                 if seen > 1 {
-                    say!("\nwsh: {name} again: disconnecting");
+                    tell(format!("\nwsh: {name} again: disconnecting")).await;
                     leave(&session, 128 + number).await;
                 }
-                say!("wsh: {name} sent to the remote command (again to disconnect)");
+                tell(format!(
+                    "wsh: {name} sent to the remote command (again to disconnect)"
+                ))
+                .await;
                 // Not waited for here: it has its turn behind the input, and the next signal must be heard.
                 let session = session.clone();
                 tokio::spawn(async move {
@@ -331,10 +338,20 @@ fn forward_signals(session: Arc<WshSession>) {
 #[cfg(not(unix))]
 fn forward_signals(_session: Arc<WshSession>) {}
 
+/// Say `text` on stderr, and wait only a moment if whoever reads it does not.
+#[cfg(unix)]
+async fn tell(text: String) {
+    let said = tokio::spawn(async move { say!("{text}") });
+    let _ = tokio::time::timeout(TELL_WAIT, said).await;
+}
+
 /// End the session, if the host still takes that, and then `wsh`, whatever is still waiting.
 #[cfg(unix)]
-async fn leave(session: &WshSession, status: i32) -> ! {
-    let _ = tokio::time::timeout(LEAVE_WAIT, session.close()).await;
+async fn leave(session: &Arc<WshSession>, status: i32) -> ! {
+    let session = session.clone();
+    // A task of its own: it may have something to log, and stderr may be full.
+    let closed = tokio::spawn(async move { session.close().await });
+    let _ = tokio::time::timeout(LEAVE_WAIT, closed).await;
     // `exit` runs no destructors, and `--tty` has changed the terminal.
     let _ = term::exit_raw_mode();
     crate::commands::forward::cleanup();

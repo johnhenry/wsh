@@ -139,6 +139,31 @@ describe('signals end the Rust wsh (#471)', { skip: process.platform === 'win32'
     });
 
     // The input takes its time here, and the signal has to wait for most of it.
+    it(`${transport}: the second signal ends it at once when nobody reads its stderr`, async () => {
+      await running(transport, 'little', 'trap "" TERM; echo ready; sleep 1; head -c 8000000 /dev/zero >&2; exec cat', async ({ client }) => {
+        client.stderr.pause();
+        const gone = new Promise((r) => client.once('exit', r)); // `close` waits for the rest of stderr
+        await sleep(3_000);
+        client.kill('SIGTERM');
+        await sleep(500);
+        client.kill('SIGTERM');
+        assert.equal(await Promise.race([gone, sleep(2_000, 'still there')]), 143);
+      });
+    });
+
+    it(`${transport}: nothing is lost when stderr waits 40 s for its reader, with a signal and without (#479)`, async () => {
+      await Promise.all([true, false].map((signal) => running(transport, 'little', 'trap "" TERM; echo ready; sleep 1; head -c 8000000 /dev/zero >&2', async ({ client, within, seen }) => {
+        client.stderr.pause();
+        await sleep(3_000);
+        if (signal) client.kill('SIGTERM');
+        await sleep(40_000);
+        client.stderr.resume();
+        const how = await within(20_000);
+        assert.equal(seen.stderr.split('\0').length - 1, 8_000_000, `signal: ${signal}`);
+        assert.equal(how, 0, `signal: ${signal}, ${seen.stderr.replaceAll('\0', '')}`);
+      })));
+    });
+
     it(`${transport}: one signal never ends it: a command that reads nothing for a while goes on when it does`, async () => {
       await running(transport, 'much', 'trap "" TERM; echo ready; sleep 20; exec wc -c', async ({ client, within, seen }) => {
         client.kill('SIGTERM');

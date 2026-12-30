@@ -10,6 +10,7 @@
 
 - Rust: signals end `wsh host command` also while input waits for the host (#471). When a command did not read its input, as in `wsh host 'sleep 300' < bigfile`, neither Ctrl-C nor SIGTERM had any effect, not even the second time. The second one ends `wsh` at once now. The first one still waits its turn behind the input.
 - Rust: after the second signal, `wsh --tty` puts the settings of the terminal back.
+- Rust: when nobody reads the stderr of `wsh host command` for a while and a signal arrives, the second signal still ends `wsh`, and over WebTransport the connection and the rest of the output are not lost any more (#479).
 
 ## 0.73.1 / Rust `rust-v0.39.0` (2026-12-27)
 
