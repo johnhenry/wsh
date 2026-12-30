@@ -181,6 +181,10 @@ pub fn start_listener_on(
                     if let Err(e) = socket2::SockRef::from(&stream).set_keepalive(true) {
                         debug!(remote = %addr, error = %e, "no TCP keepalive");
                     }
+                    // A small frame, such as new room for the client, does not wait for an acknowledgement (wsh #504).
+                    if let Err(e) = stream.set_nodelay(true) {
+                        debug!(remote = %addr, error = %e, "no TCP_NODELAY");
+                    }
                     let tx = tx.clone();
                     let wisp_guest_tx = wisp_guest_tx.clone();
                     let wisp_connect_tx = wisp_connect_tx.clone();
