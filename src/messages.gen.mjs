@@ -324,12 +324,10 @@ export function sessionData({ channelId, data } = {}) {
   };
 }
 
-export function error({ code, message } = {}) {
-  return {
-    type: MSG.ERROR,
-    code,
-    message,
-  };
+export function error({ code, message, channelId } = {}) {
+  const msg = { type: MSG.ERROR, code, message };
+  if (channelId !== undefined) msg.channel_id = channelId;
+  return msg;
 }
 
 export function ping({ id } = {}) {

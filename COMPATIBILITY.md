@@ -260,6 +260,20 @@ called: an embedder of the page host whose operator watches `onClose` would have
 | released JS client / released `wsh` | Not sent: the connection just closes, as before (`onClose` with the socket's close; the CLI reports a lost connection, exit 1). |
 | a host older than this one | Never sends it for an embedder's close: nothing changes. |
 
+**#439: one feature string and one optional field.** `Error` (0x20) did not say what it is about, so a client that was attaching to one
+session took the error about another channel (`detached from session ...`, for not keeping up with the output) as the refusal. A host now
+adds `channel_id` when the error is about a channel, but only for a client that listed `error-channel` in `Hello.features` (rule 3): a
+released Rust client decodes with `deny_unknown_fields` and would drop the whole message. An `Error` without the field is the answer to a
+request, or about the connection, as before.
+
+| Peer | What happens |
+| --- | --- |
+| this JS client / this `wsh-client` | An error that names a channel is reported (`onError`; the log) and answers no request. |
+| released JS client / released Rust client | The error comes without the field, as before. |
+| this JS client against an older host | No field: an error goes to a request that waits, as before. |
+| this `wsh-client` against an older host | No field: an error goes to an attach or a list of the sessions that waits. That is new. Released versions log every error, so a refusal is a timeout after 30 s for them; now it is known at once, but an error about another channel can fail an attach that would have succeeded. |
+| over a reverse-host relay bridge | The host does not see the operator's `Hello`, so it leaves the field out. |
+
 `close()` without a reason sends nothing, as before. A Node server's own `Shutdown` (going down) is unchanged and still sent to every peer.
 
 Tested: `test/reverse-listener-gaps.test.mjs` (JS host and client, the feature on and off), Rust unit tests in `wsh-client`

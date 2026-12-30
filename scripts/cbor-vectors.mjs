@@ -67,7 +67,7 @@ const nextInt = (min = 0) => { const v = INTS[ints++ % INTS.length]; return v < 
  * Integer fields added after the released sides were recorded (#384). They get a fixed sample: drawing from the shared sequence would change
  * the sample of every later message, and the released sides, which are never re-recorded, could not be compared any more.
  */
-const ADDED_INTS = { 'AttachmentInfo.input_seq': 2 ** 32 };
+const ADDED_INTS = { 'AttachmentInfo.input_seq': 2 ** 32, 'Error.channel_id': 256 };
 
 function sample(spec, type, depth = 0) {
   const arr = type.match(/^(.*)\[\]$/);

@@ -767,6 +767,8 @@ pub struct SessionDataPayload {
 pub struct ErrorPayload {
     pub code: u32,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

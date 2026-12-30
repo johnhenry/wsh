@@ -15,6 +15,10 @@
 - A single `write()` of more than 64 KiB on an end-to-end encrypted session with a data stream resolved, but the other side took neither it nor anything after it (#476). It goes out in pieces now, in JS and in `wsh-client`, and older versions on the other side take them.
 - On sessions without a data stream, encrypted or not, a single write of more than 1 MiB could end the connection to `wsh-server`, and one of more than 16 MiB any connection. The same for output that a command runner of the npm host gives in one piece, and for a file that is downloaded from a Rust reverse host. These go out in messages of up to 64 KiB, and so do the frames of all streams over WebSocket.
 - `wsh-client`: `close()` of an end-to-end encrypted session ends within some seconds when the host does not take what waits. With small writes behind a large one it could wait for ever.
+- The JS client: one that attached to a session while another one of the same connection was cut off, for not keeping up with its output, took that error as the refusal of the attach (#439). `Error` now has an optional `channel_id`, which `wsh-server` and the npm host send to a client that states `error-channel`, as the JS client and `wsh-client` do.
+  Both report such an error and go on waiting for their answer. With an older host, or through a relay, the JS client still takes it as the refusal.
+- Rust: when the host refuses `attach_session()` or `list_sessions()` with an `Error`, `wsh-client` fails at once with the host's message (#439). It only logged the error, and failed with a timeout after 30 s. With a host that does not send `channel_id` yet, an error about another channel that comes while such a request waits now fails the request.
+- Rust: a session that the host refused to open after it had opened another one on the same connection fails at once with the host's reason, and so does a refused detach after one that worked. The refusal went to the earlier request, and `wsh-client` waited 30 s.
 
 ## 0.73.2 / Rust `rust-v0.39.1` (2026-12-30)
 

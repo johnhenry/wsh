@@ -305,6 +305,8 @@ export const TARGETS_FEATURE: 'targets';
 export const RELAY_GATEWAY_FEATURE: 'relay-gateway';
 /** #349: a client that treats a host's `Shutdown` as the host ending the session on purpose (stated in `Hello.features`). */
 export const SHUTDOWN_REASON_FEATURE: 'shutdown-reason';
+/** #439: a client that takes `Error.channel_id`: such an error is about that channel and answers no request (stated in `Hello.features`). */
+export const ERROR_CHANNEL_FEATURE: 'error-channel';
 /** ServerHello feature (#384): the host counts each writer's input on a resumable session, so input lost with a connection is sent again after a resume. */
 export const INPUT_RESUME_FEATURE: 'input-resume';
 
@@ -564,6 +566,8 @@ export function sessionData(opts?: {
 export function error(opts?: {
   code?: number | string;
   message?: string;
+  /** The channel the error is about (#439): only to a client that states `error-channel`. */
+  channelId?: number;
 }): WshMessage;
 
 export function ping(opts?: {

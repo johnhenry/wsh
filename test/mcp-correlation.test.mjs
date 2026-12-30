@@ -64,6 +64,7 @@ class McpServerTransport extends WshTransport {
       reply({ type: MSG.AUTH_OK });
     } else if (msg.type === MSG.MCP_CALL) {
       const delay = DELAYS[msg.tool] ?? 0;
+      if (msg.tool === 'slow_tool') reply({ type: MSG.ERROR, code: 6, message: 'another channel was detached', channel_id: 9 });
       reply(
         mcpResult({
           // The payload names its own tool so a swap is visible at all; the

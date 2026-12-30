@@ -293,6 +293,23 @@ describe('WshClient session management', { skip: !hasEd25519 && 'Ed25519 not ava
     );
   });
 
+  it('an ERROR about a channel is reported, and answers no attach under way (#439)', async () => {
+    const transport = new SessionManagementMockTransport('sess-attach-other-channel');
+    transport.queueReply(MSG.ATTACH, null);
+    const client = await connectedClient(transport);
+    assert.ok(transport.sentMessages.find((m) => m.type === MSG.HELLO).features.includes('error-channel'));
+    const errors = [];
+    client.onError = (e) => errors.push(e.message);
+
+    const attached = client.attachSession('target-1');
+    do await new Promise((r) => setTimeout(r, 1)); while (!transport.sentMessages.some((m) => m.type === MSG.ATTACH));
+    transport._emitControl({ type: MSG.ERROR, code: 6, message: 'detached from session other', channel_id: 9 });
+    transport._emitControl({ type: MSG.PRESENCE, attachments: [{ session_id: 'target-1', mode: 'control', username: 'alice' }] });
+
+    assert.equal((await attached).type, MSG.PRESENCE);
+    assert.deepEqual(errors, ['Server error 6: detached from session other']);
+  });
+
   it('resumeSession() sends the required token and resolves on PRESENCE', async () => {
     const transport = new SessionManagementMockTransport('sess-resume-ok');
     const token = new Uint8Array(40).fill(4);
