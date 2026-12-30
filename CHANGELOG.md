@@ -12,6 +12,7 @@
 - Rust: a signal for `wsh host command` goes before the input that still waits in `wsh` (#484). Over WebSocket one signal now reaches a command that reads no input, so `timeout 5 wsh -t ws host 'sleep 300' < bigfile` ends. Over WebTransport, and on a sealed connection, it can still wait behind input that is already on its way.
 - Rust: with `wsh-client`, `WshSession::signal()` can therefore arrive before data that was written earlier.
 - Rust: `wsh-client` could stop for good when much input waited, the host took none until its own output was read, and the host then asked for something, such as a `Ping` (#449). Answers to the host have a queue of their own now, and go first. If the host leaves 256 answers waiting and asks for more, the connection ends after 30 to 40 s.
+- Rust: over WebSocket, `wsh` and `wsh-client` give up a silent host after at most 60 s, also while much input is under way (#485). It was up to about 11 minutes. A link of about 30 kbit/s or more is not taken for a silent host; a slower one can be, as before.
 - Rust: on macOS, `wsh host command` whose output goes to a socket could say "failed writing exec output: Socket is not connected" when the reader had gone, and turned a status of 0 into 255 (#503). It treats that as a pipe without a reader now.
 
 ## 0.75.0 / Rust `rust-v0.41.0` (2026-12-30)

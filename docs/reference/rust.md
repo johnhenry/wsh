@@ -88,8 +88,7 @@ or wait for ever if the command reads nothing, until the second signal. For a sc
 never into the command's stdout. A plain `ws://` URL is accepted only for a loopback host.
 
 **A host that has gone silent** (the network dropped the connection without a word, or the host is frozen) ends the session after 30 to 40 s, over both transports.
-Over WebSocket it takes longer while much input is under way, because a slow link looks the same: 10 s more for each 64 KiB, which is up to about 11 minutes with
-the 4 MiB that `wsh-server` lets a client send ahead. The same signal twice ends `wsh` at once in any case.
+Over WebSocket it can take up to 60 s while much input is under way. A link with less than about 30 kbit/s can be taken for a silent host then. The same signal twice ends `wsh` at once in any case.
 Through a relay (`--via`, or a reverse host) it is the relay that answers: one that goes silent is noticed, a silent host behind it is not.
 
 **A computer that sleeps** loses its session over WebTransport after about 30 s, because QUIC gives a connection up that long after the last packet, on both

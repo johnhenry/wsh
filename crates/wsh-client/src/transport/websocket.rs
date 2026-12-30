@@ -511,8 +511,11 @@ async fn open_qmux_stream(
 const ASK_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 /// Pings without an answer after which the host is gone: after 30 to 40 s, as over WebTransport.
 const MAX_UNANSWERED: u64 = 3;
-/// The host has the time of one ping more for each of these that are under way to it: the ping comes behind them, and the link can be slow.
+/// While much is sent, there is a ping between it, with no more than this before it (a single message can be larger): on a slow link its answers show
+/// that the host is there (wsh #485).
 const BYTES_PER_PING: u64 = 64 * 1024;
+/// The host has the time of one ping more for each of these that it must take before the next ping that it can answer.
+const BYTES_PER_TICK: u64 = BYTES_PER_PING / 2;
 
 impl WebSocketSession {
     /// A handle that opens data streams without the transport lock.
@@ -621,21 +624,45 @@ impl WebSocketSession {
         // What was sent, and how much of it has reached the host: a ping has the first number, and so has its answer.
         let sent = std::sync::atomic::AtomicU64::new(0);
         let mut arrived = 0;
+        // The numbers of the pings that have no answer yet.
+        let asked = std::sync::Mutex::new(std::collections::VecDeque::new());
+        let ping = || {
+            let before = sent.load(Ordering::Relaxed);
+            if let Ok(mut asked) = asked.lock() {
+                asked.push_back(before);
+            }
+            let ping = Message::Ping(before.to_be_bytes().to_vec().into());
+            sent.fetch_add(ping.len() as u64, Ordering::Relaxed);
+            ping
+        };
         let writing = async {
+            // What was sent up to the last ping, with it.
+            let mut asked_at = 0;
             loop {
                 let message = tokio::select! {
-                    Some(message) = keepalive_rx.recv() => match message {
-                        Message::Ping(_) => {
-                            let before = sent.load(Ordering::Relaxed);
-                            Message::Ping(before.to_be_bytes().to_vec().into())
-                        }
-                        other => other,
-                    },
+                    Some(message) = keepalive_rx.recv() => message,
                     bytes = outbound_rx.recv() => match bytes {
                         Some(bytes) => Message::Binary(bytes.into()),
                         None => break,
                     },
                 };
+                if message.is_ping() {
+                    let ping = ping();
+                    asked_at = sent.load(Ordering::Relaxed);
+                    if ws_sink.send(ping).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                let since = sent.load(Ordering::Relaxed) - asked_at;
+                if since > 0 && since + message.len() as u64 > BYTES_PER_PING {
+                    // It goes out with the message.
+                    let ping = ping();
+                    asked_at = sent.load(Ordering::Relaxed);
+                    if ws_sink.feed(ping).await.is_err() {
+                        break;
+                    }
+                }
                 sent.fetch_add(message.len() as u64, Ordering::Relaxed);
                 if ws_sink.send(message).await.is_err() {
                     break;
@@ -655,7 +682,11 @@ impl WebSocketSession {
                     msg = ws_read.next() => msg,
                     _ = ask.tick() => {
                         let under_way = sent.load(Ordering::Relaxed).saturating_sub(arrived);
-                        if unanswered >= MAX_UNANSWERED + under_way / BYTES_PER_PING {
+                        let next = asked.lock().ok().and_then(|asked| asked.front().copied());
+                        let before_next = next.map_or(under_way, |next| next.saturating_sub(arrived));
+                        // With much under way, no less than for a whole part, also if the next ping is near: a slow link can stand still.
+                        let ahead = before_next.max(under_way.min(BYTES_PER_PING));
+                        if unanswered >= MAX_UNANSWERED + ahead / BYTES_PER_TICK {
                             tracing::error!(
                                 "the host has not answered for {} s: giving the connection up",
                                 ask_every.as_secs() * unanswered
@@ -686,6 +717,16 @@ impl WebSocketSession {
                     Some(Ok(Message::Pong(payload))) => {
                         if let Ok(before) = <[u8; 8]>::try_from(&payload[..]) {
                             arrived = arrived.max(u64::from_be_bytes(before));
+                            if let Ok(mut asked) = asked.lock() {
+                                while asked.front().is_some_and(|at| *at <= arrived) {
+                                    asked.pop_front();
+                                }
+                            }
+                            // A host up to rust-v0.41.0 holds back what it says next, as more room for our input, until it
+                            // knows that its answer has arrived. Linux tells it only after 40 ms if we send nothing.
+                            if sent.load(Ordering::Relaxed) > arrived + payload.len() as u64 {
+                                let _ = keepalive_tx.try_send(Message::Pong(Vec::new().into()));
+                            }
                         }
                     }
                     Some(Ok(_)) => continue,
@@ -909,29 +950,49 @@ mod close_tests {
     /// A host that no longer reads, as a stopped one, is noticed, also while input waits for it; one that only answers pings is not given up.
     #[tokio::test]
     async fn a_host_that_has_gone_silent_is_noticed() {
-        for (answers, input, wait) in [(false, 0, 2), (false, 20_000_000, 20), (true, 0, 2)] {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let port = listener.local_addr().unwrap().port();
-            let host = tokio::spawn(async move {
-                let (socket, _) = listener.accept().await.unwrap();
-                let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
-                while answers && ws.next().await.is_some() {}
-                std::future::pending::<()>().await;
-            });
-            let mut session = WebSocketSession::connect_asking(
-                &format!("ws://127.0.0.1:{port}/"),
-                Duration::from_millis(50),
-            )
-            .await
-            .unwrap();
-            if input > 0 {
-                let (qmux, id) = session.control_writer();
-                tokio::spawn(async move { qmux.write_stream(id, &vec![0u8; input]).await });
-            }
-            let end = tokio::time::timeout(Duration::from_secs(wait), session.recv_control()).await;
-            assert_eq!(end.is_ok(), !answers, "answers: {answers}, input: {input}");
-            host.abort();
+        // Whether the host answers, what is sent to it, and for how long it is still there or by when it must be given up.
+        for (answers, input, wait) in [(false, 0, 10), (false, 20_000_000, 3), (true, 0, 3)] {
+            let end = given_up(answers, None, input, wait).await;
+            assert_eq!(end, !answers, "answers: {answers}, input: {input}");
         }
+    }
+
+    /// The host takes 4 s for what is under way to it, much longer than one that is silent has (wsh #485).
+    #[tokio::test]
+    async fn a_slow_link_with_much_input_under_way_is_not_taken_for_a_silent_host() {
+        assert!(!given_up(true, Some(Duration::from_millis(250)), 20_000_000, 3).await);
+    }
+
+    /// Whether the client gives up a host within `wait` seconds that takes one message in each `pause`. It asks every 200 ms.
+    async fn given_up(answers: bool, pause: Option<Duration>, input: usize, wait: u64) -> bool {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let host = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+            while answers {
+                let Some(Ok(message)) = ws.next().await else {
+                    break;
+                };
+                if let (Some(pause), Message::Binary(_)) = (pause, message) {
+                    tokio::time::sleep(pause).await;
+                }
+            }
+            std::future::pending::<()>().await;
+        });
+        let mut session = WebSocketSession::connect_asking(
+            &format!("ws://127.0.0.1:{port}/"),
+            Duration::from_millis(200),
+        )
+        .await
+        .unwrap();
+        if input > 0 {
+            let (qmux, id) = session.control_writer();
+            tokio::spawn(async move { qmux.write_stream(id, &vec![0u8; input]).await });
+        }
+        let end = tokio::time::timeout(Duration::from_secs(wait), session.recv_control()).await;
+        host.abort();
+        end.is_ok()
     }
 
     fn framed(payload: &[u8]) -> Vec<u8> {
