@@ -81,8 +81,9 @@ wsh --tty alice@host top                      # a terminal for the command: raw 
 stdout and stderr stay separate where the host offers `exec-pipes`; the exit status is the command's.
 SIGINT, SIGTERM and SIGHUP sent to `wsh` are forwarded to the command, and the same signal twice
 disconnects at once, with 128 + the signal's number, whatever still waits to be sent. One signal goes to the command and never ends `wsh` by itself: the
-command may ignore it, or be slow. It waits its turn behind the input that was read before it. If the command reads none, as in `wsh host 'sleep 300' < bigfile`,
-it can wait for ever, until the second signal. For a script: `timeout -k 5 60 wsh ...` sends SIGKILL if SIGTERM was not enough.
+command may ignore it, or be slow. It goes before the input that still waits in `wsh`. Over WebSocket that is enough for a command that reads none, as in
+`wsh host 'sleep 300' < bigfile`. Over WebTransport, and on a sealed connection, input that `wsh` has already sent off is still before it: there the signal can come late,
+or wait for ever if the command reads nothing, until the second signal. For a script: `timeout -k 5 60 wsh ...` sends SIGKILL if SIGTERM was not enough.
 `wsh connect` ends when the remote session does. Diagnostics go to stderr (`-v` for more),
 never into the command's stdout. A plain `ws://` URL is accepted only for a loopback host.
 
