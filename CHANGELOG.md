@@ -4,9 +4,10 @@
 
 ### Fixed
 
-- A client that attached to a session while another one of the same connection was cut off, for not keeping up with its output, took that error as the refusal of the attach (#439). `Error` now has an optional `channel_id`, which `wsh-server` and the npm host send to a client that states `error-channel`, as the JS client and `wsh-client` do.
-  Both report such an error and go on waiting for their answer. With an older host, or through a relay, it is as before.
-- Rust: `wsh-client` could take the refusal of a request as the answer to an earlier one that had long been answered: `attach_session()` and `list_sessions()` then waited 30 s and failed with a timeout instead of the host's message (#439).
+- The JS client: one that attached to a session while another one of the same connection was cut off, for not keeping up with its output, took that error as the refusal of the attach (#439). `Error` now has an optional `channel_id`, which `wsh-server` and the npm host send to a client that states `error-channel`, as the JS client and `wsh-client` do.
+  Both report such an error and go on waiting for their answer. With an older host, or through a relay, the JS client still takes it as the refusal.
+- Rust: when the host refuses `attach_session()` or `list_sessions()` with an `Error`, `wsh-client` fails at once with the host's message (#439). It only logged the error, and failed with a timeout after 30 s. With a host that does not send `channel_id` yet, an error about another channel that comes while such a request waits now fails the request.
+- Rust: a session that the host refused to open after it had opened another one on the same connection fails at once with the host's reason, and so does a refused detach after one that worked. The refusal went to the earlier request, and `wsh-client` waited 30 s.
 
 ## 0.73.1 / Rust `rust-v0.39.0` (2026-12-27)
 

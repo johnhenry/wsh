@@ -270,7 +270,8 @@ request, or about the connection, as before.
 | --- | --- |
 | this JS client / this `wsh-client` | An error that names a channel is reported (`onError`; the log) and answers no request. |
 | released JS client / released Rust client | The error comes without the field, as before. |
-| this client against an older host | No field: an error goes to a request that waits, as before. |
+| this JS client against an older host | No field: an error goes to a request that waits, as before. |
+| this `wsh-client` against an older host | No field: an error goes to an attach or a list of the sessions that waits. That is new. Released versions log every error, so a refusal is a timeout after 30 s for them; now it is known at once, but an error about another channel can fail an attach that would have succeeded. |
 | over a reverse-host relay bridge | The host does not see the operator's `Hello`, so it leaves the field out. |
 
 `close()` without a reason sends nothing, as before. A Node server's own `Shutdown` (going down) is unchanged and still sent to every peer.
