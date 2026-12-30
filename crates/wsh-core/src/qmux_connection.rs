@@ -1524,7 +1524,7 @@ mod tests {
         let (events, _keep) = mpsc::unbounded_channel();
         let q = QMuxConnection::new(QMuxConnectionConfig::default(), |_| {}, events);
         let id = q.open_stream().await.unwrap();
-        let part = vec![0u8; MAX_STREAM_FRAME_DATA];
+        let part = vec![0u8; 64 * 1024];
         q.write_stream(id, &part).await.unwrap();
         // A writer has taken room for the next part, and has not sent it yet.
         let taken = q.wait_for_send_window(id, part.len()).await.unwrap();
@@ -1537,7 +1537,7 @@ mod tests {
         }
         q.send_stream_chunk(id, &part, false).unwrap();
         let inner = q.inner.lock().unwrap();
-        let sent = 2 * MAX_STREAM_FRAME_DATA as i64;
+        let sent = 2 * part.len() as i64;
         assert_eq!(
             inner.streams[&id].send_window,
             2 * DEFAULT_INITIAL_MAX_STREAM_DATA as i64 - sent

@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- JS and Rust, over WebSocket: a sender could go up to 64 KiB over what the other side allows, when new room arrived just as it was about to send, and the other side then closed the connection (#491). It was seen as `wsh` ending with status 255 and "control channel closed", in a large input for a command that starts to read after a pause.
+- JS and Rust, over WebSocket: a sender could go over what the other side allows, when new room arrived just as it was about to send, and the other side then closed the connection (#491). It was seen as `wsh` ending with status 255 and "control channel closed", in a large input for a command that starts to read after a pause.
 
 ## 0.73.2 / Rust `rust-v0.39.1` (2026-12-30)
 
