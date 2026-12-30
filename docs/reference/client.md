@@ -77,7 +77,7 @@ session: output keeps arriving and `onExit` / `onClose` fire as usual. Without `
 EOF is either the end of the session's stdin data stream (a **stream-mode** host: `@johnhenry/wsh/server`, any
 version) or, on a virtual-mode host, a zero-length `SessionData`. The Rust `wsh-server` from `rust-v0.5.0` supports the
 second form, and so do the hosts of this package on a connection without data streams (a relay bridge, a page host,
-`accept(socket, { dataStreams: false })`) from the version after 0.73.1: such a host advertises the `exec-pipes` feature, and a client that sees it opens the exec channel with
+`accept(socket, { dataStreams: false })`) from 0.74.0: such a host advertises the `exec-pipes` feature, and a client that sees it opens the exec channel with
 `stdio: 'pipes'` (`exec({ stdin })` does this by itself), so the command runs on plain pipes -- byte-exact input, no
 echo, stderr kept apart (`session.onStderr`, and `stderr` in the `exec()` result) -- and `closeStdin()` works. Against
 an older host (no `exec-pipes`; the exec of a Rust one is a PTY) nothing is sent that it would reject, and `closeStdin()` /
