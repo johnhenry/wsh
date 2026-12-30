@@ -20,6 +20,7 @@
 - Rust: when the host refuses `attach_session()` or `list_sessions()` with an `Error`, `wsh-client` fails at once with the host's message (#439). It only logged the error, and failed with a timeout after 30 s. With a host that does not send `channel_id` yet, an error about another channel that comes while such a request waits now fails the request.
 - Rust: a session that the host refused to open after it had opened another one on the same connection fails at once with the host's reason, and so does a refused detach after one that worked. The refusal went to the earlier request, and `wsh-client` waited 30 s.
 - Rust: `wsh-server` that was stopped closed its connections right after the `Shutdown`, which did not always arrive: `wsh -N` then ended with 1 and "the connection to the host was lost", not with 3 (#478). It waits until each client has it now, for up to 1 s.
+- Rust: `wsh` and `wsh-client` notice over WebSocket that the host has gone silent, for example when the network drops the connection without a word (#471). They ask every 10 s and give the connection up after 30 to 40 s without an answer, as over WebTransport. With much input under way it takes longer, up to about 11 minutes. They waited for ever. Through a relay, only a silent relay is noticed, not a silent host behind it. A host that is slow to read the input is not affected.
 
 ## 0.73.2 / Rust `rust-v0.39.1` (2026-12-30)
 

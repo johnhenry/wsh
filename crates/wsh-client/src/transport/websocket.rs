@@ -23,6 +23,7 @@
 //! what first exercised a real `wss://` connection all the way through
 //! TLS to the protocol layer and caught the mismatch).
 
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use futures_util::stream::SplitStream;
@@ -499,6 +500,14 @@ async fn open_qmux_stream(
     })
 }
 
+/// How often the host is asked whether it is still there, with a ping of the WebSocket protocol: other than one of ours it does not wait behind
+/// the input that the host has no room for.
+const ASK_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+/// Pings without an answer after which the host is gone: after 30 to 40 s, as over WebTransport.
+const MAX_UNANSWERED: u64 = 3;
+/// The host has the time of one ping more for each of these that are under way to it: the ping comes behind them, and the link can be slow.
+const BYTES_PER_PING: u64 = 64 * 1024;
+
 impl WebSocketSession {
     /// A handle that opens data streams without the transport lock.
     pub fn stream_opener(&self) -> super::StreamOpener {
@@ -509,13 +518,16 @@ impl WebSocketSession {
 
     /// Connect to a wsh server over WebSocket.
     pub async fn connect(url: &str) -> WshResult<Self> {
+        Self::connect_asking(url, ASK_EVERY).await
+    }
+
+    async fn connect_asking(url: &str, ask_every: std::time::Duration) -> WshResult<Self> {
         super::install_crypto_provider();
         let ws_stream = open_websocket(url).await?;
 
         tracing::info!("WebSocket connected to {}", redact_rendezvous(url));
 
         let (ws_sink, ws_read) = ws_stream.split();
-        let ws_sink = Arc::new(Mutex::new(ws_sink));
         let alive = Arc::new(Mutex::new(true));
 
         let (outbound_tx, outbound_rx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -536,17 +548,17 @@ impl WebSocketSession {
         ));
         qmux.send_handshake()?;
         let control_stream_id = qmux.open_stream().await?;
-        let ws_sink_for_io = ws_sink.clone();
         let qmux_for_io = qmux.clone();
         let qmux_for_close = qmux.clone();
         let alive_for_io = alive.clone();
         let io_handle = tokio::spawn(async move {
             Self::io_loop(
                 ws_read,
-                ws_sink_for_io,
+                ws_sink,
                 outbound_rx,
                 qmux_for_io,
                 alive_for_io,
+                ask_every,
             )
             .await;
             // The socket is gone (the peer closed it, or it failed): say so to whoever reads the control
@@ -591,53 +603,100 @@ impl WebSocketSession {
 
     async fn io_loop(
         mut ws_read: SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>,
-        ws_sink: Arc<Mutex<WsSink>>,
+        mut ws_sink: WsSink,
         mut outbound_rx: mpsc::UnboundedReceiver<Vec<u8>>,
         qmux: Arc<QMuxConnection>,
         alive: Arc<Mutex<bool>>,
+        ask_every: std::time::Duration,
     ) {
-        loop {
-            tokio::select! {
-                outbound = outbound_rx.recv() => {
-                    match outbound {
-                        Some(bytes) => {
-                            let mut sink = ws_sink.lock().await;
-                            if sink.send(Message::Binary(bytes.into())).await.is_err() {
-                                break;
-                            }
+        // Pings and pongs. They are of no use late, so what does not fit is left out.
+        let (keepalive_tx, mut keepalive_rx) = mpsc::channel::<Message>(4);
+        // Written apart from reading: a host that takes nothing must not keep us from noticing that it is gone.
+        // What was sent, and how much of it has reached the host: a ping has the first number, and so has its answer.
+        let sent = std::sync::atomic::AtomicU64::new(0);
+        let mut arrived = 0;
+        let writing = async {
+            loop {
+                let message = tokio::select! {
+                    Some(message) = keepalive_rx.recv() => match message {
+                        Message::Ping(_) => {
+                            let before = sent.load(Ordering::Relaxed);
+                            Message::Ping(before.to_be_bytes().to_vec().into())
                         }
+                        other => other,
+                    },
+                    bytes = outbound_rx.recv() => match bytes {
+                        Some(bytes) => Message::Binary(bytes.into()),
                         None => break,
-                    }
-                }
-                msg = ws_read.next() => {
-                    match msg {
-                        Some(Ok(Message::Binary(data))) => {
-                            if data.len() > MAX_WS_FRAME_SIZE {
-                                tracing::warn!("WS frame too large: {} bytes", data.len());
-                                break;
-                            }
-                            qmux.receive_bytes(&data);
-                        }
-                        Some(Ok(Message::Close(_))) => {
-                            tracing::debug!("WebSocket close frame received");
-                            break;
-                        }
-                        Some(Ok(Message::Ping(payload))) => {
-                            let mut sink = ws_sink.lock().await;
-                            let _ = sink.send(Message::Pong(payload)).await;
-                        }
-                        Some(Ok(_)) => continue,
-                        Some(Err(e)) => {
-                            // After our own `close()` the host may just drop the connection.
-                            if *alive.lock().await {
-                                tracing::error!("WebSocket read error: {}", e);
-                            }
-                            break;
-                        }
-                        None => break,
-                    }
+                    },
+                };
+                sent.fetch_add(message.len() as u64, Ordering::Relaxed);
+                if ws_sink.send(message).await.is_err() {
+                    break;
                 }
             }
+        };
+        let reading = async {
+            let mut ask = tokio::time::interval(ask_every);
+            ask.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ask.tick().await;
+            // Pings since the host was last heard. They are counted, not timed: a computer that was asleep asks first.
+            let mut unanswered = 0;
+            loop {
+                let msg = tokio::select! {
+                    // What has arrived counts before the time that has passed.
+                    biased;
+                    msg = ws_read.next() => msg,
+                    _ = ask.tick() => {
+                        let under_way = sent.load(Ordering::Relaxed).saturating_sub(arrived);
+                        if unanswered >= MAX_UNANSWERED + under_way / BYTES_PER_PING {
+                            tracing::error!(
+                                "the host has not answered for {} s: giving the connection up",
+                                ask_every.as_secs() * unanswered
+                            );
+                            break;
+                        }
+                        unanswered += 1;
+                        let _ = keepalive_tx.try_send(Message::Ping(Vec::new().into()));
+                        continue;
+                    }
+                };
+                unanswered = 0;
+                match msg {
+                    Some(Ok(Message::Binary(data))) => {
+                        if data.len() > MAX_WS_FRAME_SIZE {
+                            tracing::warn!("WS frame too large: {} bytes", data.len());
+                            break;
+                        }
+                        qmux.receive_bytes(&data);
+                    }
+                    Some(Ok(Message::Close(_))) => {
+                        tracing::debug!("WebSocket close frame received");
+                        break;
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        let _ = keepalive_tx.try_send(Message::Pong(payload));
+                    }
+                    Some(Ok(Message::Pong(payload))) => {
+                        if let Ok(before) = <[u8; 8]>::try_from(&payload[..]) {
+                            arrived = arrived.max(u64::from_be_bytes(before));
+                        }
+                    }
+                    Some(Ok(_)) => continue,
+                    Some(Err(e)) => {
+                        // After our own `close()` the host may just drop the connection.
+                        if *alive.lock().await {
+                            tracing::error!("WebSocket read error: {}", e);
+                        }
+                        break;
+                    }
+                    None => break,
+                }
+            }
+        };
+        tokio::select! {
+            () = writing => {}
+            () = reading => {}
         }
         *alive.lock().await = false;
     }
@@ -839,6 +898,34 @@ mod close_tests {
         assert!(sent.is_err());
         assert!(session.recv_control().await.is_err());
         host.await.unwrap();
+    }
+
+    /// A host that no longer reads, as a stopped one, is noticed, also while input waits for it; one that only answers pings is not given up.
+    #[tokio::test]
+    async fn a_host_that_has_gone_silent_is_noticed() {
+        for (answers, input, wait) in [(false, 0, 2), (false, 20_000_000, 20), (true, 0, 2)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let host = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+                while answers && ws.next().await.is_some() {}
+                std::future::pending::<()>().await;
+            });
+            let mut session = WebSocketSession::connect_asking(
+                &format!("ws://127.0.0.1:{port}/"),
+                Duration::from_millis(50),
+            )
+            .await
+            .unwrap();
+            if input > 0 {
+                let (qmux, id) = session.control_writer();
+                tokio::spawn(async move { qmux.write_stream(id, &vec![0u8; input]).await });
+            }
+            let end = tokio::time::timeout(Duration::from_secs(wait), session.recv_control()).await;
+            assert_eq!(end.is_ok(), !answers, "answers: {answers}, input: {input}");
+            host.abort();
+        }
     }
 
     fn framed(payload: &[u8]) -> Vec<u8> {

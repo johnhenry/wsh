@@ -86,6 +86,15 @@ it can wait for ever, until the second signal. For a script: `timeout -k 5 60 ws
 `wsh connect` ends when the remote session does. Diagnostics go to stderr (`-v` for more),
 never into the command's stdout. A plain `ws://` URL is accepted only for a loopback host.
 
+**A host that has gone silent** (the network dropped the connection without a word, or the host is frozen) ends the session after 30 to 40 s, over both transports.
+Over WebSocket it takes longer while much input is under way, because a slow link looks the same: 10 s more for each 64 KiB, which is up to about 11 minutes with
+the 4 MiB that `wsh-server` lets a client send ahead. The same signal twice ends `wsh` at once in any case.
+Through a relay (`--via`, or a reverse host) it is the relay that answers: one that goes silent is noticed, a silent host behind it is not.
+
+**A computer that sleeps** loses its session over WebTransport after about 30 s, because QUIC gives a connection up that long after the last packet, on both
+sides: `wsh` then ends with status 255 (#473). Over WebSocket the session goes on afterwards (measured with 60 s), as long as the network has kept the
+connection. So `-t ws` is the better choice for a laptop.
+
 **A name with several addresses** (`localhost` is usually `::1` and `127.0.0.1`) is tried on all of them, over both transports: each address gets a head start of 250 ms, or less when it
 refuses at once, and the first that connects is used. The certificate is checked against the name whichever address answers.
 
