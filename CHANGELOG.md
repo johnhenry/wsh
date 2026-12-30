@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.73.2 / Rust `rust-v0.39.1` (2026-12-30)
+
+This release is about `wsh`, the Rust client. In the npm package only the docs change; a range such as `^0.73.0` takes it in.
 
 ### Upgrading
 
