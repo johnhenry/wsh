@@ -1,6 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.74.0 / Rust `rust-v0.40.0` (2026-12-30)
+
+### Upgrading
+
+- npm: a range such as `^0.73.0` does not accept 0.74.0. Change it to `^0.74.0`.
+- Rust: `ErrorPayload` in `wsh-core` has a new field, `channel_id`. Code that builds one needs `channel_id: None`.
 
 ### Added
 
