@@ -542,8 +542,10 @@ describe('wsh -L / -R against the Rust wsh-server (Rust on both ends)', { skip: 
       for (let round = 0; round < 5; round++) {
         const h = makeHome();
         const { proc, port, certFile } = await startRustServer(h, '[gateway]\nenabled = true\n');
+        // WebTransport takes the server's own certificate only by its hash.
+        const trust = transport === 'wt' ? ['--cert-hash', new crypto.X509Certificate(readFileSync(certFile)).fingerprint256.replaceAll(':', '').toLowerCase()] : [];
         const all = [];
-        for (let i = 0; i < 4; i++) all.push(await wshBackground(['-t', transport, '-p', String(port), '-N', '-L', '0:127.0.0.1:9', 'localhost'], { home: h.home, env: { SSL_CERT_FILE: certFile } }));
+        for (let i = 0; i < 4; i++) all.push(await wshBackground(['-t', transport, ...trust, '-p', String(port), '-N', '-L', '0:127.0.0.1:9', 'localhost'], { home: h.home, env: { SSL_CERT_FILE: certFile } }));
         const stopped = new Promise((r) => proc.once('exit', (code, signal) => r({ code, signal, at: Date.now() })));
         const from = Date.now();
         proc.kill('SIGTERM');
