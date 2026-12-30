@@ -2508,16 +2508,18 @@ impl WshClient {
         let timeout_duration = Duration::from_secs(30);
 
         if let Some(fail_rx) = fail_rx {
-            tokio::select! {
-                result = rx => {
-                    result.map_err(|_| WshError::Transport("response channel dropped".into()))
+            // The answer takes both waiters away, so that one of them ends without a message is no sign of anything.
+            let answer = async {
+                tokio::select! {
+                    Ok(envelope) = rx => Some(envelope),
+                    Ok(envelope) = fail_rx => Some(envelope),
+                    else => None,
                 }
-                fail_result = fail_rx => {
-                    fail_result.map_err(|_| WshError::Transport("response channel dropped".into()))
-                }
-                _ = time::sleep(timeout_duration) => {
-                    Err(WshError::Timeout)
-                }
+            };
+            match time::timeout(timeout_duration, answer).await {
+                Ok(Some(envelope)) => Ok(envelope),
+                Ok(None) => Err(WshError::Transport("response channel dropped".into())),
+                Err(_) => Err(WshError::Timeout),
             }
         } else {
             tokio::select! {
