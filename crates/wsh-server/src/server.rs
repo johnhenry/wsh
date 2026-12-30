@@ -6106,11 +6106,11 @@ mod wisp_reverse_connect_e2e_tests {
         (got, close, told)
     }
 
-    /// Guest and reader send and read much at the same time, in many small frames: neither direction waits for the other (wsh #455).
+    /// Guest and reader send much at the same time, and the guest reads slowly: neither direction waits for the other (wsh #455).
     #[tokio::test]
     async fn a_wisp_bridge_carries_much_data_both_ways() {
         use crate::relay::wisp::{decode_frame, encode_frame, WISP_DATA, WISP_REVERSE_OPEN};
-        const FRAMES: usize = 30_000;
+        const FRAMES: usize = 8000;
         let _ = rustls::crypto::ring::default_provider().install_default();
         let (server, addr) = relay().await;
         let dial = |path: &str| {
@@ -6140,18 +6140,23 @@ mod wisp_reverse_connect_e2e_tests {
         };
         let reader_sends = async {
             for _ in 0..FRAMES {
-                let message = WsMessage::Binary(vec![2; 64].into());
+                let message = WsMessage::Binary(vec![2; 8192].into());
                 to_guest.send(message).await.unwrap();
             }
         };
-        async fn count<S, E>(from: &mut S) -> usize
+        async fn count<S, E>(from: &mut S, slowly: bool) -> usize
         where
             S: futures_util::Stream<Item = Result<WsMessage, E>> + Unpin,
         {
             let mut got = 0;
             while got < FRAMES {
                 match from.next().await {
-                    Some(Ok(WsMessage::Binary(_))) => got += 1,
+                    Some(Ok(WsMessage::Binary(_))) => {
+                        got += 1;
+                        if slowly && got % 4 == 0 {
+                            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                        }
+                    }
                     Some(Ok(WsMessage::Ping(_) | WsMessage::Pong(_))) => {}
                     _ => break,
                 }
@@ -6162,8 +6167,8 @@ mod wisp_reverse_connect_e2e_tests {
             tokio::join!(
                 guest_sends,
                 reader_sends,
-                count(&mut from_guest),
-                count(&mut from_reader)
+                count(&mut from_guest, false),
+                count(&mut from_reader, true)
             )
         };
         let (_, _, by_reader, by_guest) =
