@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- A host without data streams (a reverse host over a relay, a page host, `accept(socket, { dataStreams: false })`) offers `exec-pipes`, as `wsh-server` does (#446): `exec({ stdin })`, `closeStdin()` and `printf 12345 | wsh host 'wc -c'` work with it, and stderr is apart from
+  stdout. A command that read its input to the end never ended there. An `exec` runner has `io.writeErr()` for stderr; what it writes with `io.write()` stays in stdout.
+- Rust: `wsh` says so when the input has ended, the host cannot tell the command, and the command goes on for 5 s (#446).
+
 ## 0.73.1 / Rust `rust-v0.39.0` (2026-12-27)
 
 This release is about the Rust side. In the npm package only the docs and the text of the spec change; a range such as `^0.73.0` takes it in.

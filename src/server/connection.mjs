@@ -25,7 +25,7 @@ import {
   generateNonce, verifyChallenge, fingerprint, importPublicKeyRaw,
 } from '../auth.mjs';
 import { FILE_CHUNK_BYTES, MAX_ATTACHMENTS } from './constants.mjs';
-import { MCP_CALL_ID_FEATURE, MCP_CANCEL_FEATURE, RELAY_GATEWAY_FEATURE, SESSION_SEAL_FEATURE, SESSION_SEAL_REQUIRED_FEATURE, TARGETS_FEATURE, SHUTDOWN_REASON_FEATURE, INPUT_RESUME_FEATURE } from '../features.mjs';
+import { MCP_CALL_ID_FEATURE, MCP_CANCEL_FEATURE, EXEC_PIPES_FEATURE, RELAY_GATEWAY_FEATURE, SESSION_SEAL_FEATURE, SESSION_SEAL_REQUIRED_FEATURE, TARGETS_FEATURE, SHUTDOWN_REASON_FEATURE, INPUT_RESUME_FEATURE } from '../features.mjs';
 import { TARGET_NAME_RE } from '../host-backends.mjs';
 import { RpcChannel, RPC_FEATURE, RPC_VIRTUAL_FEATURE, RPC_MAX_MESSAGE_PREFIX, rpcProtocolFeature } from '../rpc.mjs';
 import { RpcCreditLink, rpcChannelOfCredit, rpcCreditId } from '../rpc-virtual.mjs';
@@ -59,6 +59,8 @@ export { SESSION_SEAL_FEATURE, SESSION_SEAL_REQUIRED_FEATURE };
  */
 export function hostFeatures(cfg, { dataStreams = true } = {}) {
   const features = dataStreams ? [STREAM_ANNOUNCE] : [];
+  // #446: where a data stream's end cannot be the end of stdin, `Open.stdio: 'pipes'` gives the client another way to say it (and stderr apart).
+  if (!dataStreams && (cfg.execRunner || [...(cfg.targets?.values() ?? [])].some((t) => t.execRunner))) features.push(EXEC_PIPES_FEATURE);
   if (cfg.mcp) features.push(MCP_CALL_ID_FEATURE, MCP_CANCEL_FEATURE);
   if (cfg.gateway) features.push(...gatewayFeatures(cfg.gateway));
   if (cfg.files) features.push('file-transfer', 'file-write', 'file-rename');
@@ -478,6 +480,8 @@ export function createConnectionFactory(cfg) {
     // must not be able to inject stdin around the encryption).
     /** channel id -> the session id its OpenOk named (the AAD of its frames). */
     const sessionOfChannel = new Map();
+    /** stderr channel -> the channel of its command (#446). Under E2E both go sealed on the latter: the peer opens one row of frames. */
+    const channelOfStderr = new Map();
     /** session id -> { key, sendCounter, recvCounter } for sessions with E2E on. */
     const e2eSessions = new Map();
     const MAX_E2E_SESSIONS = 64;
@@ -494,11 +498,12 @@ export function createConnectionFactory(cfg) {
       // E2E is on for something: everything goes through one chain, so a sealed frame cannot be overtaken
       // by (or overtake) the Exit that follows it.
       const done = outChain.then(async () => {
-        const st = msg.type === MSG.SESSION_DATA ? e2eFor(msg.channel_id) : undefined;
+        const channelId = channelOfStderr.get(msg.channel_id) ?? msg.channel_id;
+        const st = msg.type === MSG.SESSION_DATA ? e2eFor(channelId) : undefined;
         if (!st) return deliver(msg);
-        const sessionId = sessionOfChannel.get(msg.channel_id);
+        const sessionId = sessionOfChannel.get(channelId);
         const { nonce, ciphertext } = await sealFrame(st.key, sessionId, ROLE_TAGS.responder, st.sendCounter++, msg.data);
-        return deliver(encryptedFrameMsg({ channelId: msg.channel_id, nonce, ciphertext, sessionId }));
+        return deliver(encryptedFrameMsg({ channelId, nonce, ciphertext, sessionId }));
       });
       outChain = done.catch(() => {});
       return done.catch(() => {});
@@ -599,7 +604,11 @@ export function createConnectionFactory(cfg) {
     /** Pass input that came in a message to a channel. */
     function channelInput(channelId, data) {
       const ch = channels.get(channelId);
-      if (!ch?.input || !data?.byteLength || channels.isClosed(channelId)) return;
+      if (!ch?.input || channels.isClosed(channelId)) return;
+      if (!data?.byteLength) {
+        if (data instanceof Uint8Array) ch.inputEnd?.(); // the end of stdin, where `stdin-eof` was granted
+        return;
+      }
       const refused = ch.input(data, channels.share(channelId, control)) === false;
       if (closeTransport) {
         if (refused) refuseInput();
@@ -1388,6 +1397,10 @@ export function createConnectionFactory(cfg) {
       if (!command) return send(openFail({ reason: 'command is required for kind "exec"' }));
 
       const channelId = ++state.nextChannel;
+      // `Open.stdio: 'pipes'` (#446): an empty SessionData ends stdin, and stderr has a channel number of its own. A data stream has its own end.
+      const pipes = m.stdio === 'pipes' && !dataStreams;
+      const stderrChannelId = pipes ? ++state.nextChannel : undefined;
+      if (pipes) channelOfStderr.set(stderrChannelId, channelId);
       const abort = new AbortController();
       const hosted = cfg.sessions ? cfg.sessions.create({ owner: ownerRecord(), kind: 'exec', command, target: target ?? undefined }) : null;
       let stream = null;
@@ -1450,7 +1463,16 @@ export function createConnectionFactory(cfg) {
       channels.set(channelId, ch);
       if (dataStreams) pendingStreams.push(channelId);
       // No client-opened streams on this connection (a relay bridge): stdin arrives as SessionData.
-      else ch.input = input;
+      else if (!pipes) ch.input = input;
+      else {
+        let ended = false;
+        ch.input = (d, share) => (ended ? undefined : input(d, share));
+        ch.inputEnd = () => {
+          if (ended) return;
+          ended = true;
+          if (hosted) hosted.endInput(att); else stdin.end(programEnd);
+        };
+      }
 
       let timer = null;
       if (b.execOptions.timeoutMs > 0) timer = setTimeout(() => abort.abort(), b.execOptions.timeoutMs);
@@ -1472,6 +1494,11 @@ export function createConnectionFactory(cfg) {
         }
         const s = stream;
         wq = wq.then(() => s.write(bytes).then(() => drained?.(), () => {}));
+        return wq;
+      };
+      // stderr of its own goes to the connection that opened the session, and is not kept for others (`OpenOk.stderr_channel_id`).
+      const toStderr = (bytes) => {
+        wq = wq.then(() => (channels.has(channelId) ? send(sessionData({ channelId: stderrChannelId, data: bytes })) : undefined));
         return wq;
       };
       // Output is ready but the client's stream may not have been bound yet (a host without
@@ -1530,13 +1557,19 @@ export function createConnectionFactory(cfg) {
           const bytes = toBytes(data);
           return hosted ? hosted.push(bytes) ?? Promise.resolve() : toStream(bytes);
         },
+        writeErr(data) {
+          if (!pipes) return io.write(data);
+          const bytes = toBytes(data);
+          if (!bytes.byteLength) return Promise.resolve();
+          return hosted ? hosted.pushTo(att, bytes.byteLength, () => toStderr(bytes)) ?? Promise.resolve() : toStderr(bytes);
+        },
         onInput: (cb) => inputCbs.push(cb),
         onInputEnd: (cb) => endCbs.push(cb),
         onSignal: (cb) => signalCbs.push(cb),
       };
 
       await send(openOk({
-        channelId, dataMode: dataStreams ? 'stream' : 'virtual', capabilities: ['signal'],
+        channelId, dataMode: dataStreams ? 'stream' : 'virtual', capabilities: pipes ? ['signal', 'stdin-eof'] : ['signal'], stderrChannelId,
         sessionId: hosted?.id ?? randomUUID(), token: hosted?.token ?? randomBytes(16),
       }));
       log(`exec channel ${channelId}: ${command}`);
@@ -1548,7 +1581,7 @@ export function createConnectionFactory(cfg) {
       async function runExec() {
         let code;
         try { code = await b.execRunner(command, io); } catch (e) {
-          await io.write(`wsh: ${e.message}\n`);
+          await io.writeErr(`wsh: ${e.message}\n`);
           code = 1;
         }
         if (timer) clearTimeout(timer);

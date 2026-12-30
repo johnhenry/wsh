@@ -111,6 +111,24 @@ describe('createReverseHost: end-to-end encryption (#90)', () => {
     } finally { tap.restore(); }
   });
 
+  it('stderr that has a channel of its own (#446) is sealed too', async () => {
+    const { url } = await setup();
+    const bob = await operator(url);
+    const session = await bob.openSession({ type: 'exec', command: 'read a; echo "$a" >&2; cat', stdio: 'pipes' });
+    assert.ok(session.stderrChannelId !== undefined);
+    const out = [];
+    session.onData = (d) => out.push(dec.decode(d));
+    const tap = tapRelay();
+    try {
+      const e2e = await bob.initiateE2E(session.sessionId, 'X25519', 5000, { verifyPeer: hostRaw });
+      session.enableE2E(e2e.sharedSecret, { role: 'initiator' });
+      const secret = 'said-on-stderr';
+      await session.write(`${secret}\n`);
+      await until(() => out.join('').includes(secret), 'the line to come back decrypted');
+      assert.ok(!tap.seen.some((e) => e.msg.type === MSG.SESSION_DATA), 'no plaintext SessionData crossed the relay after the exchange');
+    } finally { tap.restore(); }
+  });
+
   for (let round = 0; round < 6; round += 1) {
     it(`hybrid X25519+ML-KEM-768 works with the host on either side of the encapsulator choice (${round + 1}/6)`, { skip: !mlkemAvailable && 'no ML-KEM backend in this runtime' }, async () => {
       const { url } = await setup();

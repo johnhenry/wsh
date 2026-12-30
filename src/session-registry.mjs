@@ -145,6 +145,20 @@ export class HostedSession {
     this.ring.push(bytes);
     for (const a of this.attachments) a.queue.add(bytes.byteLength, () => a.write(bytes));
     this.registry._keepInBounds(this, bytes.byteLength * this.attachments.size);
+    return this.#room();
+  }
+
+  /** Output for one attachment only (stderr on its own channel), which is not kept: `run` sends it in its turn. Returns what `push` does. */
+  pushTo(att, bytes, run) {
+    this.lastActivity = Date.now();
+    if (!this.attachments.has(att)) return undefined;
+    att.queue.add(bytes, run);
+    this.registry._keepInBounds(this, bytes);
+    return this.#room();
+  }
+
+  /** A promise while the process has to wait for whoever sets the pace. */
+  #room() {
     const first = paceSetter(this.attachments, this.owner.principal);
     if (first?.queue.isBehind(waitingLimit(this.attachments))) {
       this.#gate ??= waitForRoom(this.attachments, this.owner.principal).finally(() => { this.#gate = null; });

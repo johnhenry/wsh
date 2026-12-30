@@ -140,8 +140,9 @@ browser-safe.
 `exec: true` runs each command with `/bin/sh`. Pass an options object for
 `{ cwd, env, shell, timeoutMs, clientEnv }`, or a custom `run(command, io)`
 function for a restricted host with no shell at all. A runner gets the user,
-the requested environment, an abort signal, `write()`, and `onInput` /
-`onInputEnd` / `onSignal` hooks, and resolves with the exit code:
+the requested environment, an abort signal, `write()`, `writeErr()` (stderr,
+kept apart where the client asked for that and the connection can), and
+`onInput` / `onInputEnd` / `onSignal` hooks, and resolves with the exit code:
 
 ```js
 createWshServer({

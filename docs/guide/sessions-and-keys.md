@@ -223,7 +223,8 @@ const { stdout } = await WshClient.exec(url, 'wc -c', { username, keyPair, stdin
 
 On an open exec session, `await session.write(data); await session.closeStdin()`
 sends EOF without closing the session. Against a host that advertises
-`exec-pipes` (the Rust `wsh-server` from `rust-v0.5.0`) the command runs on
+`exec-pipes` (the Rust `wsh-server`, and an npm host on a connection without
+data streams, such as a relay bridge) the command runs on
 plain pipes, so stderr arrives separately (`session.onStderr`, and `stderr` in
 the `exec()` result). Against a host that can do neither, `closeStdin()` and
 `exec({ stdin })` fail with a clear error instead of hanging.

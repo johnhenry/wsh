@@ -1,6 +1,7 @@
 // test/rust/wsh-cli-exec-npm-host.test.mjs -- #405: the built Rust `wsh` running one command on a LISTENING npm host over ws:// and over
 // WebTransport, which offers data streams (the default). The output arrives, and so does the exit code, which the host sends after the
-// output's end; local stdin reaches the command, and so does its end.
+// output's end; local stdin reaches the command, and so does its end. #446: the same on one without data streams, where the end of stdin is
+// a message, and what `wsh` says to an older host that has none.
 //
 // Prerequisite: `cargo build --release -p wsh-cli` (or WSH_BIN). The WebTransport cases need the optional native packages
 // (@fails-components/webtransport); where they do not run, those cases are skipped, with the reason.
@@ -13,7 +14,11 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash, randomBytes } from 'node:crypto';
+import { WebSocketServer } from 'ws';
 import { createWshServer } from '@johnhenry/wsh/server';
+import { QMuxConnection } from '../../src/qmux-connection.mjs';
+import { FrameDecoder, frameEncode } from '../../src/cbor.mjs';
+import { MSG, serverHello, challenge, authOk, openOk, exit as exitMsg, close as closeMsg, sessionData } from '../../src/messages.gen.mjs';
 import { generateSelfSignedCertificate } from '../../src/server/self-signed.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -173,3 +178,76 @@ for (const transport of ['ws', 'wt']) {
     });
   });
 }
+
+describe('stdin of a command on an npm host without data streams (#446)', () => {
+  let home; let env;
+  const closers = [];
+  before(() => {
+    assert.ok(existsSync(WSH_BIN), `expected the built wsh binary at ${WSH_BIN} (cargo build --release -p wsh-cli, or set WSH_BIN)`);
+    home = mkdtempSync(path.join(tmpdir(), 'wsh-cli-npm-virtual-'));
+    env = { PATH: process.env.PATH, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: path.join(home, '.config'), USER: 'tester', TERM: 'xterm' };
+    execFileSync(WSH_BIN, ['keygen', 'default'], { env, stdio: 'ignore' });
+  });
+  after(async () => { for (const close of closers.splice(0).reverse()) await close(); if (home) rmSync(home, { recursive: true, force: true }); });
+
+  /** Listen, and hand each socket to `serve`. Returns the arguments that make `wsh` dial it. */
+  async function listen(serve) {
+    const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+    await new Promise((r) => wss.once('listening', r));
+    wss.on('connection', serve);
+    closers.push(() => new Promise((r) => { for (const c of wss.clients) c.terminate(); wss.close(r); }));
+    return ['--accept-new-host-key', `u@ws://127.0.0.1:${wss.address().port}`];
+  }
+  async function host(options = {}) {
+    const server = createWshServer({ auth: { authorizedKeys: readFileSync(path.join(home, '.wsh', 'keys', 'default.pub'), 'utf8').trim() }, exec: true, hostKey: true, ...options });
+    closers.push(() => server.close());
+    return listen((ws) => { void server.accept(ws, { dataStreams: false }); });
+  }
+  const wsh = (args, command, input) => new Promise((resolve) => {
+    const proc = spawn(WSH_BIN, [...args, command], { env, stdio: [input === null ? 'ignore' : 'pipe', 'pipe', 'pipe'] });
+    const out = []; const err = [];
+    proc.stdout.on('data', (d) => out.push(d));
+    proc.stderr.on('data', (d) => err.push(d));
+    proc.stdin?.on('error', () => {});
+    proc.stdin?.end(input);
+    const timer = setTimeout(() => proc.kill('SIGKILL'), 60_000);
+    proc.once('close', (code) => { clearTimeout(timer); resolve({ code, stdout: Buffer.concat(out), stderr: Buffer.concat(err).toString() }); });
+  });
+
+  for (const [what, options] of [['', {}], [', a hosted session', { sessions: true }]]) {
+    it(`its end reaches the command, and stderr stays apart${what}`, async () => {
+      const args = await host(options);
+      const count = await wsh(args, 'wc -c', '12345');
+      assert.deepEqual([count.code, count.stdout.toString().trim(), count.stderr], [0, '5', '']);
+      const none = await wsh(args, 'cat; echo problem >&2', null);
+      assert.deepEqual([none.code, none.stdout.toString(), none.stderr], [0, '', 'problem\n']);
+      const bytes = randomBytes(8 * 1024 * 1024);
+      const all = await wsh(args, 'cat', bytes);
+      assert.deepEqual([all.code, all.stdout.equals(bytes)], [0, true], all.stderr);
+    });
+  }
+
+  it('an older host cannot be told: wsh says so while the command goes on', async () => {
+    const args = await listen((ws) => {
+      const qmux = new QMuxConnection({ isClient: false, send: (b) => ws.send(b) });
+      const decoder = new FrameDecoder();
+      let control = null;
+      const send = async (...messages) => { for (const m of messages) await control.write(frameEncode(m)); };
+      const onMessage = async (m) => {
+        if (m.type === MSG.HELLO) await send(serverHello({ sessionId: 's1', features: [] }), challenge({ nonce: new Uint8Array(32).fill(1), sessionId: 's1' }));
+        else if (m.type === MSG.AUTH) await send(authOk({ sessionId: 's1', token: new Uint8Array(16), ttl: 0 }));
+        else if (m.type === MSG.OPEN) {
+          assert.equal('stdio' in m, false);
+          await send(openOk({ channelId: 7, dataMode: 'virtual', sessionId: 'x', token: new Uint8Array(4) }));
+          setTimeout(() => { void send(exitMsg({ channelId: 7, code: 0 }), closeMsg({ channelId: 7 })); }, 8_000);
+        } else if (m.type === MSG.SESSION_DATA) await send(sessionData({ channelId: 7, data: m.data }));
+      };
+      qmux.onStreamOpen = (s) => { if (s.id === 0) { control = s; s.onData = (d) => { for (const m of decoder.feed(d)) void onMessage(m); }; } };
+      qmux.sendHandshake();
+      ws.on('message', (d) => qmux.receiveBytes(new Uint8Array(d)));
+    });
+    const r = await wsh(args, 'cat', 'x');
+    assert.deepEqual([r.code, r.stdout.toString()], [0, 'x'], r.stderr);
+    assert.match(r.stderr, /the input has ended, but this host cannot tell the command so/);
+  });
+});
