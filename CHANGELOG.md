@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Rust: `wsh` and `wsh-client` notice over WebSocket that the host has gone silent, for example when the network drops the connection without a word (#471). They ask every 10 s and give the connection up after 30 to 40 s without an answer, as over WebTransport; later when
+  much input is under way to the host. They waited for ever. A host that is slow to read the input is not affected.
+
 ## 0.73.1 / Rust `rust-v0.39.0` (2026-12-27)
 
 This release is about the Rust side. In the npm package only the docs and the text of the spec change; a range such as `^0.73.0` takes it in.
