@@ -324,6 +324,29 @@ describe('wsh-mcp: an MCP client reaches an MCP server behind a wsh host (#127)'
     assert.match(c.stderr(), /could not reconnect; giving up/);
   });
 
+  it('a request that cannot be written because the connection has just gone gets the same error as one that was in flight (#507)', async () => {
+    const { runMcpStdioBridge } = await import('../src/mcp-stdio.mjs');
+    const { RpcChannel } = await import('../src/rpc.mjs');
+    const { PassThrough } = await import('node:stream');
+    const input = new PassThrough(); const out = [];
+    let client; let channel;
+    const clientFactory = () => (client = {
+      onClose: null, connect: async () => {}, hasFeature: () => true, serverFeatures: [], disconnect: async () => {},
+      // The stream is gone, and nothing has said so yet.
+      openRpc: async () => (channel = new RpcChannel({ write: async () => { throw new Error('WebSocket closed'); }, close: async () => {} })),
+    });
+    const run = runMcpStdioBridge({ url: 'ws://127.0.0.1:1', username: 'alice', signer: {}, reconnect: false, input, output: { write: (s) => out.push(JSON.parse(s)) }, errorOutput: { write() {} }, clientFactory });
+    input.write(`${JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'tools/list' })}\n`);
+    await until(() => out.length > 0, 'an answer');
+    assert.equal(out[0].id, 5);
+    assert.equal(out[0].error.code, -32603);
+    assert.match(out[0].error.message, /connection to the wsh host was lost/);
+    channel.handleClose('channel-closed');
+    client.onClose?.();
+    assert.equal(await run, 1);
+    assert.equal(out.length, 1, 'answered once');
+  });
+
   it('the client closing stdin ends the bridge with 0, and a signal ends it cleanly', async () => {
     const { url } = await nodeHost();
     const a = bridge(['--identity', identity, '--user', 'alice', url]);
