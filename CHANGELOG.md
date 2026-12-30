@@ -6,6 +6,10 @@
 
 - Rust: `wsh`, `wsh-client` and `wsh-server` set TCP_NODELAY on the connection under a WebSocket (#504). When both ends have this version, much input took about a third less time over a link with a delay of 10 ms each way.
 
+### Fixed
+
+- Rust: over WebSocket, `wsh` and `wsh-client` give up a silent host after at most 60 s, also while much input is under way (#485). It was up to about 11 minutes. A slow link is still not taken for a silent host.
+
 ## 0.75.0 / Rust `rust-v0.41.0` (2026-12-30)
 
 ### Upgrading
