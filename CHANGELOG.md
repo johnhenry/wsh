@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Rust: over WebSocket, `wsh` and `wsh-client` no longer give up a host while one large message comes in over a very slow link (#485). Such a message, for example 1 MiB at 200 kbit/s, takes longer than the 30 to 40 s that a silent host is given, and only whole messages counted. Now every part that arrives counts. A silent host behind a relay is still not noticed, because it is the relay that answers.
+
 ## 0.75.1 / Rust `rust-v0.42.0` (2026-12-30)
 
 This release is mostly about `wsh`, the Rust client. In the npm package only `wsh-mcp` changes; a range such as `^0.75.0` takes it in.

@@ -89,7 +89,9 @@ never into the command's stdout. A plain `ws://` URL is accepted only for a loop
 
 **A host that has gone silent** (the network dropped the connection without a word, or the host is frozen) ends the session after 30 to 40 s, over both transports.
 Over WebSocket it can take up to 60 s while much input is under way. A link with less than about 40 kbit/s can be taken for a silent host then. The same signal twice ends `wsh` at once in any case.
-Through a relay (`--via`, or a reverse host) it is the relay that answers: one that goes silent is noticed, a silent host behind it is not.
+Through a relay (`--via`, or a reverse host) it is the relay that answers: one that goes silent is noticed, a silent host behind it is not:
+`wsh` waits until the relay ends the connection, or until you do. And when the relay's own link to the host has less than about 80 kbit/s, a pipe relay with more than 1 MiB of your
+input waiting can stop reading for so long that it is itself taken for silent (by calculation; it did not happen in tests).
 
 **A computer that sleeps** loses its session over WebTransport after about 30 s, because QUIC gives a connection up that long after the last packet, on both
 sides: `wsh` then ends with status 255 (#473). Over WebSocket the session goes on afterwards (measured with 60 s), as long as the network has kept the
