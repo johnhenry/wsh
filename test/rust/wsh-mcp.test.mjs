@@ -371,6 +371,23 @@ describe('wsh mcp: an MCP client reaches an MCP server behind a wsh host (#127, 
     assert.equal((await b.exited).code, 0);
   });
 
+  it('every request that is sent before it exits because the host is gone gets one answer (#512)', async () => {
+    const { server, url } = await nodeHost();
+    const b = bridge(['--no-reconnect', `alice@${url}`]);
+    await b.initialize();
+    const last = 20_000;
+    let burst = '';
+    for (let id = 2; id <= last; id++) burst += `${JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'wait', arguments: { ms: 60_000 } } })}\n`;
+    const closed = server.close();
+    b.send(burst.trimEnd());
+    await closed;
+    assert.equal((await b.exited).code, 1);
+    const answers = new Map();
+    for (const l of b.lines) { const { id } = JSON.parse(l); answers.set(id, (answers.get(id) ?? 0) + 1); }
+    const wrong = []; for (let id = 1; id <= last; id++) if (answers.get(id) !== 1) wrong.push([id, answers.get(id) ?? 0]);
+    assert.deepEqual(wrong.slice(0, 5), [], `${wrong.length} of ${last} were not answered once`);
+  });
+
   it('--no-reconnect: exit 1 when the connection is lost; and exit 1 after the attempts when it does not come back', async () => {
     const a = await nodeHost();
     const b = bridge(['--no-reconnect', `alice@${a.url}`]);

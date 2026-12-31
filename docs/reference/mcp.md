@@ -97,7 +97,8 @@ its side, `1` the host was lost for good, `2` it could not start -- no connectio
 no such channel** (the error lists the channels it does offer and how to serve one). After a dropped connection it reconnects (5
 attempts from 500 ms, doubling), re-sends the client's `initialize` to the new channel without telling the client, answers a request
 that was in flight with a JSON-RPC error (`-32603`, the client may retry) and delivers what the client sent meanwhile (at most 200
-messages). `--target` is not offered: rpc channels are not per target on any host (#121). The same bridge is a function,
+messages). When it gives up it answers what the client still sends with `-32603` and exits once nothing came for 50 ms (after 2 s in any case);
+only a request that arrives in the instant it exits can go without an answer. `--target` is not offered: rpc channels are not per target on any host (#121). The same bridge is a function,
 `runMcpStdioBridge()` from `@johnhenry/wsh/mcp-stdio`.
 
 **Rust: `wsh mcp`** does the same without Node (the next `rust-v` release):

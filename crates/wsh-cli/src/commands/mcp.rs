@@ -589,6 +589,11 @@ async fn lose(bridge: &mut Bridge) {
     }
 }
 
+/// Before it exits because the host is gone, the bridge answers what the client still sends, until nothing came for this long ...
+const QUIET: Duration = Duration::from_millis(50);
+/// ... but not for longer than this, whatever the client does.
+const LAST_ANSWERS: Duration = Duration::from_secs(2);
+
 enum Recovery {
     Back,
     Exit(i32),
@@ -695,11 +700,24 @@ async fn recover(
     } else {
         "connection lost"
     });
-    for message in bridge.held.drain(..) {
-        if let (Some(id), Some(_)) = (message.get("id"), message.get("method")) {
-            if !id.is_null() {
-                emit(&error_response(id, -32603, "the wsh host is unreachable"));
+    // Requests can still be in the pipe, or read and not looked at yet (#512): answer until nothing more comes.
+    let end = tokio::time::Instant::now() + LAST_ANSWERS;
+    let mut closed = false;
+    loop {
+        for message in bridge.held.drain(..) {
+            if let (Some(id), Some(_)) = (message.get("id"), message.get("method")) {
+                if !id.is_null() {
+                    emit(&error_response(id, -32603, "the wsh host is unreachable"));
+                }
             }
+        }
+        if closed || tokio::time::Instant::now() >= end {
+            break;
+        }
+        let waited = wait_holding(bridge, rx, shutdown, sleep(QUIET)).await;
+        closed = matches!(waited, Waited::Closed);
+        if bridge.held.is_empty() {
+            break;
         }
     }
     Recovery::Exit(1)
