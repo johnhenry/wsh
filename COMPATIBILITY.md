@@ -141,8 +141,8 @@ How each gap #325 listed is handled:
 **The options are checked (#336).** In JS a decode option of the wrong type throws a `TypeError`: `strict`, `legacyIndefiniteMap` and `legacyNonCanonical` must be booleans (or absent), `unsafeIntegers` one of its three strings, `maxContainers` a positive integer; `strict: 1` was silently "not strict". A `FrameDecoder` checks them in its constructor.
 
 **The one legacy exception.** Every released `wsh-core` encoder wrote a message envelope as an **indefinite-length map** (`0xbf ... 0xff`):
-`Envelope` has a `#[serde(flatten)]` payload, which makes serde ask for an unsized map and ciborium write the indefinite form. All 110
-message types did this (`spec/cbor-vectors.json`, `rust_released`), so refusing it would refuse every message a released `wsh`,
+`Envelope` has a `#[serde(flatten)]` payload, which makes serde ask for an unsized map and ciborium write the indefinite form. Every
+message type did this (`spec/cbor-vectors.json`, `rust_released`), so refusing it would refuse every message a released `wsh`,
 `wsh-server` or `wsh-client` sends. Decoders therefore accept an indefinite-length map as the **top-level item** (`legacyIndefiniteMap`,
 default true), at **offset 0 only** (`cborDecodePrefix` and `item_end` read it at the start of a buffer and refuse it after another item or at any other offset), and nowhere else; what is inside it is held to every rule above. The Rust encoder in this tree writes a definite-length
 map (`Envelope` serializes by hand, generated from `spec/codegen.mjs`), so the exception is only for peers that predate it. It goes away with the rest of the
