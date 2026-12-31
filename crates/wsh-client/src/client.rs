@@ -5367,6 +5367,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_signal_goes_while_input_waits_for_the_room_the_host_gives() {
         use wsh_core::input_credit::{input_cost, INPUT_CREDIT_WINDOW};
+        use wsh_core::messages::InputCreditPayload;
         let (host, says) = mpsc::channel(16);
         let (takes, mut taken) = mpsc::channel(64);
         let transport = crate::transport::AnyTransport::Test(crate::transport::TestTransport {
