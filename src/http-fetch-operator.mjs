@@ -8,8 +8,8 @@
  * ```
  *
  * **It lends this machine's network position to the host.** Nothing is fetched without a rule in `allow`, and whatever a rule says:
- *  - only public addresses are dialled (`address-guard.mjs`, the classifier of the gateway and the Wisp relay). A name is resolved once for each hop, every answer
- *    must pass, and the connection goes to an address that passed, never to the name;
+ *  - only public addresses are dialled (`address-guard.mjs`, the classifier of the gateway and the Wisp relay), with one exception: an address that a rule names as
+ *    itself (`127.0.0.1:8080`, no block and no `*`) and that the host asks for as an address. A name is resolved once for each hop, every answer must be public, and the connection goes to an address that passed, never to the name;
  *  - every redirect is judged again from the start: rule, lookup, address;
  *  - a request with `authorization` is refused unless `allowCredentials`, and off the origin the host named the header is dropped for good;
  *  - mail ports are never dialled, and certificates are always checked.
@@ -26,7 +26,7 @@ import { HTTP_FETCH_PROTOCOL } from './http-fetch.mjs';
 import { AddressGuardError, dialChecked, resolveChecked } from './address-guard.mjs';
 import { MAX_DIALLED, canonicalAddress, parseIp } from './address-class.mjs';
 import { MAIL_PORTS } from './relay-policy.mjs';
-import { gatewayRulesAllow, parseGatewayRule } from './gateway-rule.mjs';
+import { gatewayRulesAllow, gatewayRulesNameAddress, parseGatewayRule } from './gateway-rule.mjs';
 import {
   DEFAULT_FETCH_METHODS, DEFAULT_MAX_REDIRECTS, FETCH_METHODS, FETCH_REFUSALS, FetchFormError, checkMethod, nextRequest, parseTarget, requestHeaders, responseHeaders,
 } from './fetch-form.mjs';
@@ -122,7 +122,8 @@ const pairsOf = (raw) => Array.from({ length: raw.length / 2 }, (_, i) => [raw[2
  *
  * @param {object} [options]
  * @param {string[]} [options.allow=[]] which hosts and ports may be fetched from: destination rules of spec/hostport.md, class `gateway-rule` (`api.example:443`,
- *   `*.example.com:443`, `example.com` for every port, `93.184.216.0/24:443`, `*`). A text that is no rule is a TypeError
+ *   `*.example.com:443`, `example.com` for every port, `93.184.216.0/24:443`, `*`). A text that is no rule is a TypeError. An address that is not public is opened by a rule that is
+ *   this address (`127.0.0.1:8080`), and by no other
  * @param {string[]} [options.methods=['GET', 'HEAD']]
  * @param {boolean} [options.allowCredentials=false] send the `authorization` header a host gives. Without it such a request is refused, not sent without
  * @param {number} [options.maxRequestBytes=1048576]
@@ -233,13 +234,15 @@ export function createHttpFetchOperator(options = {}) {
     if (!may) throw denied();
     if (MAIL_PORTS.includes(target.port)) throw new Refused('port-blocked');
     const ask = lookup ? (name, o) => track(place, 'open', lookup(name, o)) : (name, o) => systemLookup(name, o, { signal, place });
-    const found = (await until(resolveChecked(target.host, { lookup: ask, refuseMixed: true, timeoutMs: limit.headTimeoutMs, signal }), signal)).filter((a) => may(a.address));
+    // What is not public is for a rule that is that very address, asked for as an address: no name, block or `*` leads there.
+    const named = gatewayRulesNameAddress(rules, target.host, target.port) ? { allow: [target.host] } : {};
+    const found = (await until(resolveChecked(target.host, { ...named, lookup: ask, refuseMixed: true, timeoutMs: limit.headTimeoutMs, signal }), signal)).filter((a) => may(a.address));
     if (!found.length) throw denied();
     let last;
     for (const checked of found.slice(0, MAX_DIALLED)) {
       const address = canonicalAddress(checked.address); // one text for each address, whatever the resolver wrote
       try {
-        const work = dial ? track(place, 'open', dial({ address, port: target.port, family: parseIp(address).v, signal })) : dialChecked(address, target.port, { timeoutMs: limit.headTimeoutMs, signal }).then((r) => r.socket);
+        const work = dial ? track(place, 'open', dial({ address, port: target.port, family: parseIp(address).v, signal })) : dialChecked(address, target.port, { ...named, timeoutMs: limit.headTimeoutMs, signal }).then((r) => r.socket);
         return await until(work, signal, (s) => s?.destroy?.());
       } catch (e) {
         if (signal.aborted) throw signal.reason;

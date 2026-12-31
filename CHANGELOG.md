@@ -2,9 +2,14 @@
 
 ## Unreleased
 
+### Upgrading
+
+- `createHttpFetchOperator({ allow })`: a rule that is itself an address which is not public, such as `127.0.0.1:8080`, now opens that address (#356). It opened nothing before. If you have such a rule and do not want that, take it out. Blocks, `*` and names are as before.
+
 ### Added
 
 - Rust: `wsh` takes an IPv6 address with a zone, `wsh user@fe80::1%en0` (#469). A link-local address needs it to say which network interface it is on. In a URL it is `https://[fe80::1%25en0]:4422`; `%en0` works there too. The zone is only used to connect. Over WebSocket the certificate has to name the address without it. Over WebTransport the certificate has to be pinned with `--cert-hash`; without that, `wsh` uses WebSocket. In `known_hosts` the address has its zone. In `wsh-client`, `WshClient::connect` takes such URLs.
+- The command `wsh-http-fetch` (#356): `wsh-http-fetch --allow api.example:443 wss://host` makes the HTTP requests that a host asks for over `http-fetch`, from your computer, under the rules you give. It is `createHttpFetchOperator` without writing code.
 
 ### Changed
 

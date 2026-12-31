@@ -158,8 +158,8 @@ An [rpc channel](../docs/reference/rpc.md) with the protocol name `http-fetch`. 
 - **On a relay.** A sealed session hides all of it from the relay; on an unsealed one the relay reads the URL, the headers and the bodies.
 
 The allow rules take the `gateway-rule` notation of [`hostport.md`](hostport.md), with two points of its own. A name that only an address block could cover is looked up, and is
-`no-grant` when no address of it is in the block. And a rule that names an address or a block does **not** open the addresses in it that are not public: `http-fetch` dials public
-addresses only, and refuses a name when any of its addresses is not public (`destination-refused`).
+`no-grant` when no address of it is in the block. And an address that is not public is opened only by a rule that is this address (`127.0.0.1:8080`), for a request
+that has it as an address in its URL. A block, `*` or a name opens public addresses only, and a name is refused when any of its addresses is not public (`destination-refused`).
 
 ## The vectors
 

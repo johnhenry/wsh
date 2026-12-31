@@ -151,14 +151,27 @@ describe('what an operator refuses', () => {
     assert.deepEqual(looked, ['a.example']);
   });
 
-  it('an address that is not public, whatever a rule says and however it is written, without dialling', async () => {
-    const { web, dialled } = await setup({ allow: ['*', '127.0.0.1', '10.0.0.0/8', '::1', '0.0.0.0/0'] });
+  it('an address that is not public and that no rule is, however it is written, without dialling', async () => {
+    const { web, dialled } = await setup({ allow: ['*', '127.0.0.0/8', '127.0.0.1/32', '127.0.0.1:81', '127.0.0.2', '10.0.0.0/8', 'inside.example', 'localhost', '::/0', '0.0.0.0/0'] });
     for (const [u, addressClass] of [
       ['http://127.0.0.1/', 'loopback'], ['http://127.1/', 'loopback'], ['http://2130706433/', 'loopback'], ['http://[::1]/', 'loopback'], ['http://[::ffff:127.0.0.1]/', 'loopback'],
       ['http://10.0.0.5/', 'private'], ['http://169.254.1.1/', 'link-local'], ['http://169.254.169.254/', 'metadata'], ['http://[fe80::1]/', 'link-local'], ['http://[64:ff9b::7f00:1]/', 'loopback'], ['http://0.0.0.0/', 'unspecified'],
       ['http://inside.example/', 'private'], ['http://meta.example/', 'metadata'], ['http://local.example/', 'loopback'], ['http://mixed.example/', 'loopback'],
     ]) await assert.rejects(web.fetch(u), code('destination-refused', { addressClass }), u);
     assert.deepEqual(dialled, []);
+  });
+
+  it('an address that is not public is opened by a rule that is this address, at its port, and only as an address (#356)', async () => {
+    const s = await server(text('mine'));
+    for (const dial of ['ours', undefined]) {
+      const { web, dialled } = await setup({ allow: ['*', `127.0.0.1:${s.port}`, '10.0.0.5:80'], ...(dial ? {} : { dial }) }, { [`127.0.0.1:${s.port}`]: s.port });
+      assert.equal(await (await web.fetch(`http://127.0.0.1:${s.port}/`)).text(), 'mine');
+      assert.equal(await (await web.fetch(`http://127.1:${s.port}/`)).text(), 'mine', 'another spelling of it');
+      await assert.rejects(web.fetch(`http://127.0.0.1:${s.port + 1 > 65535 ? 1 : s.port + 1}/`), code('destination-refused', { addressClass: 'loopback' }));
+      await assert.rejects(web.fetch('http://inside.example/'), code('destination-refused', { addressClass: 'private' }), 'a name with that address');
+      await assert.rejects(web.fetch(`http://mixed.example:${s.port}/`), code('destination-refused', { addressClass: 'loopback' }));
+      assert.deepEqual([...new Set(dialled)], dial ? [`127.0.0.1:${s.port}`] : []);
+    }
   });
 
   it('the default dialler too: a server on loopback is not reached', async () => {
@@ -249,16 +262,18 @@ describe('credentials', () => {
 describe('redirects', () => {
   it('are judged again at every hop: the rule, the address, the scheme, how many', async () => {
     const s = await server((q, r) => (q.url.startsWith('/loop') ? to('/loop') : to(decodeURIComponent(q.url.slice(1))))(q, r));
-    const { web, dialled } = await setup({ allow: ['*.example:80', '127.0.0.1', '169.254.169.254'] }, { [`${A}:80`]: s.port });
+    const { web, dialled } = await setup({ allow: ['*.example:80'] }, { [`${A}:80`]: s.port });
+    const blocks = await setup({ allow: ['*.example:80', '127.0.0.0/8', '169.254.0.0/16'] }, { [`${A}:80`]: s.port });
     const via = (u) => web.fetch(`http://a.example/${encodeURIComponent(u)}`);
     await assert.rejects(via('http://other.test/'), code('redirect-refused'));
     await assert.rejects(via('http://b.example:81/'), code('redirect-refused'));
     await assert.rejects(via('file:///etc/passwd'), code('redirect-refused'));
-    await assert.rejects(via('http://127.0.0.1/'), code('destination-refused', { addressClass: 'loopback' }));
-    await assert.rejects(via('http://169.254.169.254/latest'), code('destination-refused', { addressClass: 'metadata' }));
+    for (const [u, addressClass] of [['http://127.0.0.1/', 'loopback'], ['http://169.254.169.254/latest', 'metadata']]) {
+      await assert.rejects(blocks.web.fetch(`http://a.example/${encodeURIComponent(u)}`), code('destination-refused', { addressClass }));
+    }
     await assert.rejects(via('http://inside.example/'), code('destination-refused', { addressClass: 'private' }));
     await assert.rejects(web.fetch('http://a.example/loop'), code('too-many-redirects'));
-    assert.deepEqual([...new Set(dialled)], [`${A}:80`]);
+    assert.deepEqual([...new Set([...dialled, ...blocks.dialled])], [`${A}:80`]);
     assert.equal(s.seen.length, 6 + 6);
   });
 
