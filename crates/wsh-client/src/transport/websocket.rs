@@ -1042,8 +1042,8 @@ mod close_tests {
         let port = listener.local_addr().unwrap().port();
         let host = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
-            let ws = tokio_tungstenite::accept_async(socket).await.unwrap();
-            let mut socket = ws.into_inner();
+            let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+            let socket = ws.get_mut();
             // A binary message of 60,000 bytes, by hand: 0x82, a length of 16 bits. (It is no QMux record.)
             let mut message = vec![0x82, 126];
             message.extend_from_slice(&60_000u16.to_be_bytes());
