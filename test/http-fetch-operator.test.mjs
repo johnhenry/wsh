@@ -262,16 +262,18 @@ describe('credentials', () => {
 describe('redirects', () => {
   it('are judged again at every hop: the rule, the address, the scheme, how many', async () => {
     const s = await server((q, r) => (q.url.startsWith('/loop') ? to('/loop') : to(decodeURIComponent(q.url.slice(1))))(q, r));
-    const { web, dialled } = await setup({ allow: ['*.example:80', '127.0.0.0/8', '169.254.0.0/16'] }, { [`${A}:80`]: s.port });
+    const { web, dialled } = await setup({ allow: ['*.example:80'] }, { [`${A}:80`]: s.port });
+    const blocks = await setup({ allow: ['*.example:80', '127.0.0.0/8', '169.254.0.0/16'] }, { [`${A}:80`]: s.port });
     const via = (u) => web.fetch(`http://a.example/${encodeURIComponent(u)}`);
     await assert.rejects(via('http://other.test/'), code('redirect-refused'));
     await assert.rejects(via('http://b.example:81/'), code('redirect-refused'));
     await assert.rejects(via('file:///etc/passwd'), code('redirect-refused'));
-    await assert.rejects(via('http://127.0.0.1/'), code('destination-refused', { addressClass: 'loopback' }));
-    await assert.rejects(via('http://169.254.169.254/latest'), code('destination-refused', { addressClass: 'metadata' }));
+    for (const [u, addressClass] of [['http://127.0.0.1/', 'loopback'], ['http://169.254.169.254/latest', 'metadata']]) {
+      await assert.rejects(blocks.web.fetch(`http://a.example/${encodeURIComponent(u)}`), code('destination-refused', { addressClass }));
+    }
     await assert.rejects(via('http://inside.example/'), code('destination-refused', { addressClass: 'private' }));
     await assert.rejects(web.fetch('http://a.example/loop'), code('too-many-redirects'));
-    assert.deepEqual([...new Set(dialled)], [`${A}:80`]);
+    assert.deepEqual([...new Set([...dialled, ...blocks.dialled])], [`${A}:80`]);
     assert.equal(s.seen.length, 6 + 6);
   });
 
