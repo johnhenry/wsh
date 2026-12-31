@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `wsh-mcp`, and Rust `wsh mcp`: requests that arrive while it ends because the host is gone are answered with `-32603` (#512). Some got no answer: those it had not looked at yet, and those whose answer still waited because the client had not read the ones before. It now goes on answering until nothing came for 50 ms, for 2 s at most, and waits up to 1 s for a client that reads slowly. A request that arrives in the instant it exits can still go without an answer; the client sees the process end.
+- `wsh-mcp`: when the connection was lost again while the messages held during a reconnect were being delivered, it never tried again and left everything after that unanswered (#512). It reconnects now.
+
 ## 0.75.1 / Rust `rust-v0.42.0` (2026-12-30)
 
 This release is mostly about `wsh`, the Rust client. In the npm package only `wsh-mcp` changes; a range such as `^0.75.0` takes it in.

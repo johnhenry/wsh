@@ -9,7 +9,7 @@
 //   - that everything else was dropped and counted, and the count reaches the operator with the next notification: delivered + dropped = fired, exactly.
 import { describe, it, before, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { WebSocketServer } from 'ws';
+import { WebSocket, WebSocketServer } from 'ws';
 import { createPageHost } from '@johnhenry/wsh/page';
 import { createObjectsClient, on } from '@johnhenry/wsh/objects';
 import { WshClient, generateKeyPair, exportPublicKeySSH } from '@johnhenry/wsh';
@@ -26,22 +26,24 @@ async function until(cond, what, ms = 20_000) {
 let alice; let aliceLine;
 before(async () => { alice = await generateKeyPair(true); aliceLine = await exportPublicKeySSH(alice.publicKey); });
 
-/** A relay that pairs the two halves of an id and copies bytes, counting each direction. The page host arrives first. */
+/** A relay that pairs the two halves of an id and copies bytes, counting each direction. The page host is the one that says `role=host`, whoever arrives first. */
 async function countingRelay() {
   const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
   await new Promise((r) => wss.once('listening', r));
   const waiting = new Map();
   const bytes = { fromHost: 0, fromOperator: 0 };
   wss.on('connection', (ws, req) => {
-    const id = new URL(req.url, 'ws://x').pathname.split('/').pop();
+    const url = new URL(req.url, 'ws://x');
+    const id = url.pathname.split('/').pop();
+    const mine = url.searchParams.get('role') === 'host' ? 'fromHost' : 'fromOperator';
     const first = waiting.get(id);
-    if (!first) { waiting.set(id, ws); ws.pause(); return; } // whoever dials first may send at once: nothing is read before there is a far side
+    if (!first) { waiting.set(id, { ws, key: mine }); ws.pause(); return; } // whoever dials first may send at once: nothing is read before there is a far side
     waiting.delete(id);
-    for (const [from, to, key] of [[first, ws, 'fromHost'], [ws, first, 'fromOperator']]) {
+    for (const [from, to, key] of [[first.ws, ws, first.key], [ws, first.ws, mine]]) {
       from.on('message', (data, isBinary) => { bytes[key] += data.length; if (to.readyState === 1) to.send(data, { binary: isBinary }); });
       from.on('close', () => { if (to.readyState === 1) to.close(); });
     }
-    first.resume();
+    first.ws.resume();
   });
   closers.push(async () => { for (const c of wss.clients) c.terminate(); wss.close(); });
   return { url: `ws://127.0.0.1:${wss.address().port}`, bytes };
@@ -117,6 +119,20 @@ async function burst({ relay, channel }, fire, got, what) {
   assert.ok(got[delivered] >= 10, `the one after the burst reports the drops of the stall: ${got[delivered]}`);
   return { onTheWire, delivered, dropped };
 }
+
+it('the relay double counts by who is the host, not by who arrives first (#431)', async () => {
+  for (const order of [['host', 'operator'], ['operator', 'host']]) {
+    const relay = await countingRelay();
+    const sockets = {};
+    for (const role of order) {
+      const ws = sockets[role] = new WebSocket(`${relay.url}/r/x${role === 'host' ? '?role=host' : ''}`);
+      await new Promise((resolve, reject) => { ws.once('open', resolve); ws.once('error', reject); });
+    }
+    sockets.host.send('12345'); sockets.operator.send('12');
+    await until(() => relay.bytes.fromHost + relay.bytes.fromOperator === 7, 'both messages');
+    assert.deepEqual(relay.bytes, { fromHost: 5, fromOperator: 2 }, order.join(' first, then '));
+  }
+});
 
 describe('wsh-objects on a sealed session through a relay: credit holds back events and callbacks', () => {
   it('events: an operator that stops reading gets one window and the bounded queue; the rest is dropped, counted and reported', async () => {
