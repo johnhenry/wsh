@@ -31,8 +31,8 @@ pub fn verify(host: &str, port: u16, server_fingerprint: &str) -> Result<()> {
         }
         wsh_client::HostStatus::Unknown => {
             let short_fp = &server_fingerprint[..server_fingerprint.len().min(16)];
-            eprintln!("The authenticity of host '{host_key}' cannot be established.");
-            eprintln!("Server key fingerprint is {short_fp}.");
+            say!("The authenticity of host '{host_key}' cannot be established.");
+            say!("Server key fingerprint is {short_fp}.");
 
             let accept = Confirm::new()
                 .with_prompt("Are you sure you want to continue connecting?")
@@ -48,7 +48,7 @@ pub fn verify(host: &str, port: u16, server_fingerprint: &str) -> Result<()> {
             known_hosts
                 .add_host(&host_key, server_fingerprint)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
-            eprintln!("Warning: Permanently added '{host_key}' to the list of known hosts.");
+            say!("Warning: Permanently added '{host_key}' to the list of known hosts.");
 
             Ok(())
         }
@@ -56,13 +56,13 @@ pub fn verify(host: &str, port: u16, server_fingerprint: &str) -> Result<()> {
             let short_expected = &expected[..expected.len().min(16)];
             let short_new = &server_fingerprint[..server_fingerprint.len().min(16)];
 
-            eprintln!("@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@");
-            eprintln!("@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!    @");
-            eprintln!("@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@");
-            eprintln!("IT IS POSSIBLE THAT SOMEONE IS DOING SOMETHING NASTY!");
-            eprintln!("The server key fingerprint for '{host_key}' has changed.");
-            eprintln!("  Previous: {short_expected}");
-            eprintln!("  Current:  {short_new}");
+            say!("@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@");
+            say!("@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!    @");
+            say!("@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@");
+            say!("IT IS POSSIBLE THAT SOMEONE IS DOING SOMETHING NASTY!");
+            say!("The server key fingerprint for '{host_key}' has changed.");
+            say!("  Previous: {short_expected}");
+            say!("  Current:  {short_new}");
 
             warn!(
                 host = %host_key,
@@ -87,7 +87,7 @@ pub fn verify(host: &str, port: u16, server_fingerprint: &str) -> Result<()> {
             known_hosts
                 .add_host(&host_key, server_fingerprint)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
-            eprintln!("Warning: Updated host key for '{host_key}'.");
+            say!("Warning: Updated host key for '{host_key}'.");
 
             Ok(())
         }

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Rust: no message of `wsh` or `wsh-client` ends the program any more when stderr cannot be written, such as on a full disk or when the reader of a pipe has gone (#428). `wsh` aborted with 134 in port forwarding, `scp`, `sftp`, `objects`, `mcp`, `pipe-relay`, `connect`, with `--share`, after a usage error and with the warnings about an unchecked certificate.
+
 ## 0.75.1 / Rust `rust-v0.42.0` (2026-12-30)
 
 This release is mostly about `wsh`, the Rust client. In the npm package only `wsh-mcp` changes; a range such as `^0.75.0` takes it in.

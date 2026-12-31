@@ -13,8 +13,9 @@ import { describe, it, before, after } from 'node:test';
 import './helpers/guard.mjs';
 import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
-import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
+import { networkInterfaces, tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocket as WsClient } from 'ws';
@@ -49,9 +50,9 @@ function makeHome() {
   return { home, pub, knownHosts: () => { try { return readFileSync(path.join(home, '.wsh', 'known_hosts'), 'utf8'); } catch { return ''; } } };
 }
 
-function wsh(args, { home, timeoutMs = 20_000, stderr = 'pipe' } = {}) {
+function wsh(args, { home, timeoutMs = 20_000, stderr = 'pipe', env = {} } = {}) {
   return new Promise((resolve) => {
-    const proc = spawn(WSH_BIN, ['--accept-new-host-key', ...args], { env: cleanEnv(home), stdio: ['pipe', 'pipe', stderr] });
+    const proc = spawn(WSH_BIN, ['--accept-new-host-key', ...args], { env: { ...cleanEnv(home), ...env }, stdio: ['pipe', 'pipe', stderr] });
     const out = [];
     const err = [];
     proc.stdout.on('data', (d) => out.push(d));
@@ -137,6 +138,70 @@ describe('wsh --via: through a pipe relay to a Node host', () => {
     } finally {
       closeSync(full);
     }
+  });
+
+  describe('no message aborts it when stderr cannot be written (#428)', { skip: !existsSync('/dev/full') && 'no /dev/full here' }, () => {
+    let full; let h;
+    before(() => { full = openSync('/dev/full', 'w'); h = makeHome(); });
+    after(() => closeSync(full));
+    const quiet = (args, options) => wsh(args, { home: h.home, stderr: full, ...options });
+
+    it('usage errors keep their status', async () => {
+      for (const [code, args] of [
+        [1, []],
+        [2, ['-N', 'h']],
+        [2, ['-L', 'nonsense', 'h', 'true']],
+        [2, ['-L', '1:h:1', 'keys']],
+        [2, ['--target', 't', 'keys']],
+        [2, ['--via', 'wss://h/r/x', 'keys']],
+        [2, ['--share', 'x', 'keys']],
+        [2, ['mcp', '--host-key', 'x', 'h']],
+        [2, ['mcp', '--channel', 'not valid', 'h']],
+        [2, ['mcp', '--no-reconnect', 'ws://127.0.0.1:1']],
+        [2, ['objects', '--host-key', 'x', 'h', 'roots']],
+        [2, ['pipe-relay', '--listen', 'nonsense']],
+      ]) {
+        const r = await quiet(args);
+        assert.deepEqual([r.code, r.signal], [code, null], args.join(' '));
+      }
+    });
+
+    it('-L with a command, and scp', async () => {
+      const relay = await startRelay();
+      const root = mkdtempSync(path.join(tmpdir(), 'wsh-cli-pipe-files-'));
+      scratch.push(root);
+      const server = createWshServer({ auth: { authorizedKeys: h.pub }, exec: makeExec([]), hostKey: true, fs: { root }, gateway: { allow: ['127.0.0.1:1'], allowPrivate: true } });
+      closers.push(() => server.close());
+      const dial = async () => { const id = newRendezvousId(); await dialHost(relay.url, id, (ws) => server.accept(ws, { dataStreams: false })); return via(relay, id); };
+      const forward = await quiet(['--via', await dial(), '-L', '0:127.0.0.1:1', 'alice@build.example.com', 'echo', 'done']);
+      assert.deepEqual([forward.code, forward.signal, forward.stdout], [0, null, 'done\n']);
+      const local = path.join(root, 'local');
+      writeFileSync(local, 'content');
+      const up = await quiet(['--via', await dial(), 'scp', local, 'alice@build.example.com:/remote']);
+      assert.deepEqual([up.code, up.signal], [0, null]);
+      assert.equal(readFileSync(path.join(root, 'remote'), 'utf8'), 'content');
+    });
+
+    it('wsh pipe-relay goes on', async () => {
+      const proc = spawn(WSH_BIN, ['pipe-relay', '--listen', '127.0.0.1:0'], { env: cleanEnv(h.home), stdio: ['ignore', 'ignore', full] });
+      const ended = new Promise((resolve) => proc.once('close', (code, signal) => resolve([code, signal])));
+      const early = await Promise.race([ended, new Promise((resolve) => setTimeout(resolve, 1000, 'runs'))]);
+      proc.kill('SIGKILL');
+      assert.equal(early, 'runs');
+    });
+
+    it('the warnings about a certificate', async () => {
+      const wt = await quiet(['--insecure-skip-cert-verification', 'https://127.0.0.1:1', 'true'], { timeoutMs: 40_000 });
+      assert.deepEqual([wt.code, wt.signal], [255, null]);
+      // The other one is about an address that is not a loopback one.
+      const address = Object.values(networkInterfaces()).flat().find((a) => a.family === 'IPv4' && !a.internal)?.address;
+      if (!address) return;
+      const taker = createServer((socket) => socket.destroy());
+      await new Promise((resolve) => taker.listen(0, address, resolve));
+      closers.push(async () => taker.close());
+      const ws = await quiet([`wss://${address}:${taker.address().port}`, 'true'], { env: { WSH_INSECURE_LOOPBACK_TLS: '1' } });
+      assert.deepEqual([ws.code, ws.signal], [255, null]);
+    });
   });
 
   it('keeps the user of user@host as the login name', async () => {

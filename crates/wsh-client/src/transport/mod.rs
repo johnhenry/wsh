@@ -14,6 +14,12 @@ pub use webtransport::{CertPolicy, WebTransportSession};
 use wsh_core::error::{WshError, WshResult};
 use wsh_core::transport::{IdentifiedStream, TransportSession};
 
+/// Print a line on stderr. One that takes nothing (closed, or on a full disk) is no reason to panic, as `eprintln!` would.
+fn say(line: &str) {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
+
 /// Transport kind, inferred from the connection URL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportKind {
