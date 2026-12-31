@@ -345,6 +345,25 @@ pub fn parse_rule_check(text: &str) -> Result<(), String> {
     Rule::parse(text).map(|_| ())
 }
 
+/// Why a rule that is accepted can never match, as `*:443`: it reads as a host that no request can name (`spec/hostport.md`). For a
+/// warning where the rules are given; `None` for any other rule, and for a text that is no rule.
+pub fn rule_matches_nothing(text: &str) -> Option<String> {
+    let Ok(Rule::Host { host, ip: None, .. }) = Rule::parse(text) else {
+        return None;
+    };
+    let unnameable = |c: char| {
+        c.is_whitespace() || c.is_control() || matches!(c, '*' | ':' | '[' | ']' | '\u{feff}')
+    };
+    if host == "*" {
+        return Some(
+            "`*` takes no port, so this rule matches nothing: name the hosts, or use `*` alone for every port"
+                .into(),
+        );
+    }
+    host.contains(unnameable)
+        .then(|| "no host can have this name, so this rule matches nothing".into())
+}
+
 /// An address a rule that does not name it may not reach: anything but global unicast.
 ///
 /// This is `!is_public_address(ip)`: the gateway accepts only what the classifier in
@@ -908,6 +927,48 @@ mod tests {
             count += 1;
         }
         assert!(count > 80, "{count} cases");
+    }
+
+    #[test]
+    fn a_rule_that_can_never_match_is_told_from_one_that_can() {
+        for rule in [
+            "*:443",
+            "*:8000-8100",
+            " *:443 ",
+            "a.*.example.com",
+            "**.example.com:443",
+            "*example.com:443",
+            "example.com :443",
+            "[ ::1 ]:443",
+            "[::1\u{feff}]:443",
+        ] {
+            assert!(parse_rule_check(rule).is_ok(), "{rule:?} is accepted");
+            assert!(rule_matches_nothing(rule).is_some(), "{rule:?}");
+        }
+        for rule in [
+            "*",
+            "*.example.com:443",
+            "example.com",
+            "my_host.internal:80",
+            "[example.com]:443",
+            "::1",
+            "[::1]:443",
+            "10.0.0.0/8:443",
+            "0.0.0.0/0:443",
+            "example.com:99999", // no rule at all: refused, or ignored with its own warning
+        ] {
+            assert_eq!(rule_matches_nothing(rule), None, "{rule:?}");
+        }
+        // Every pattern that the shared vectors say matches something is one that can.
+        let v: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../spec/hostport.vectors.json"))
+                .expect("the vectors file is JSON");
+        for case in v["matches"].as_array().unwrap() {
+            if case["matches"]["gateway-rule"] == true {
+                let pattern = case["pattern"].as_str().unwrap();
+                assert_eq!(rule_matches_nothing(pattern), None, "{pattern:?}");
+            }
+        }
     }
 
     /// Which address a rule that is an address or a block opens (`test/address-guard-export.test.mjs` runs the same file).

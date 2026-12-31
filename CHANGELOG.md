@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Rust: `wsh` and `wsh-server` warn at the start about a destination rule that can never match (#358), such as `*:443` in `--relay-gateway-allow`, `--dynamic-allow` or `[gateway] allowed_destinations`. Such a rule was accepted, and still is, but every connection was refused without a word on why. `*` takes no port: name the hosts, or write `*` alone.
+
 ## 0.75.1 / Rust `rust-v0.42.0` (2026-12-30)
 
 This release is mostly about `wsh`, the Rust client. In the npm package only `wsh-mcp` changes; a range such as `^0.75.0` takes it in.

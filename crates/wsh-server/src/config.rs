@@ -1013,6 +1013,11 @@ fn warn_about_gateway(gateway: &GatewaySection, reverse_bind_addr: std::net::IpA
     if gateway.allowed_destinations.is_empty() {
         warn!("[gateway] enabled with no allowed_destinations: every outbound connection will be refused");
     }
+    for rule in &gateway.allowed_destinations {
+        if let Some(why) = wsh_core::gateway::policy::rule_matches_nothing(rule) {
+            warn!(rule = %rule, "[gateway] allowed_destinations: {why}");
+        }
+    }
     if gateway.allowed_destinations.iter().any(|d| d == "*") {
         info!("[gateway] allowed_destinations contains \"*\": any authorized client can use this host to reach the public internet (not its own network, unless a rule names it)");
     }

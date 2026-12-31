@@ -640,6 +640,7 @@ fn relay_gateway_from_policy(
         },
     };
     gateway.validate().map_err(|why| anyhow::anyhow!(why))?;
+    gateway.warn_about_rules();
     Ok(Some(gateway))
 }
 
