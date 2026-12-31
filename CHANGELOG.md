@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Rust: on Linux, an upload to `wsh-server` that replaces a file keeps the flags set with `chattr`, such as `d` and `A` (#466). Such a file is now written as the data arrives, unless a new file in that folder gets the same flags, so an upload that is cut off damages it. `m` is still lost.
+- Rust: when the folder of an upload is moved away meanwhile, `wsh-server` still removes the temporary file (#466). It stayed in the moved folder, and nothing was logged. The upload itself fails, as before.
+
 ## 0.75.1 / Rust `rust-v0.42.0` (2026-12-30)
 
 This release is mostly about `wsh`, the Rust client. In the npm package only `wsh-mcp` changes; a range such as `^0.75.0` takes it in.

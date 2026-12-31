@@ -9,6 +9,8 @@
 
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, SeekFrom};
+use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
@@ -27,17 +29,34 @@ pub struct Upload {
 
 /// The temporary file, and what it will replace. Dropping it removes the file.
 struct Beside {
+    /// The folder that both are in, also after somebody has moved it. `None`: the account may not open it.
+    directory: Option<File>,
     temporary: PathBuf,
     target: PathBuf,
     /// The target was there at the start.
     replaces: bool,
+    /// The temporary file has become the target.
+    placed: bool,
 }
 
 impl Beside {
     fn remove(&self) -> io::Result<()> {
-        match std::fs::remove_file(&self.temporary) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            removed => removed,
+        if self.placed {
+            return Ok(());
+        }
+        let Some((directory, name)) = self.directory.as_ref().zip(self.temporary.file_name())
+        else {
+            // Not found is an error here: the folder can have been moved, and the file with it.
+            return std::fs::remove_file(&self.temporary);
+        };
+        let name = std::ffi::CString::new(name.as_bytes())?;
+        // SAFETY: the descriptor is open, and `name` ends with a zero.
+        match unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) } {
+            0 => Ok(()),
+            _ => match io::Error::last_os_error() {
+                e if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                e => Err(e),
+            },
         }
     }
 }
@@ -81,7 +100,9 @@ impl Upload {
         };
         let new = self.file.try_clone().await?.into_std().await;
         let (beside, done) = blocking(move || {
+            let mut beside = beside;
             let done = replace(&new, &beside);
+            beside.placed = done.is_ok();
             Ok((beside, done))
         })
         .await?;
@@ -126,6 +147,7 @@ fn start(path: &Path) -> Option<(File, Beside)> {
         _ => Path::new("."),
     };
     let temporary = directory.join(format!("{TEMPORARY}{:016x}", rand::random::<u64>()));
+    let directory = open_directory(directory).ok();
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -134,9 +156,11 @@ fn start(path: &Path) -> Option<(File, Beside)> {
         .open(&temporary)
         .ok()?;
     let beside = Beside {
+        directory,
         temporary,
         target,
         replaces: old.is_some(),
+        placed: false,
     };
     let goes = match &old {
         Some((old_file, old)) => {
@@ -150,6 +174,19 @@ fn start(path: &Path) -> Option<(File, Beside)> {
         return None;
     }
     Some((file, beside))
+}
+
+/// A folder, to find a file in it by.
+fn open_directory(path: &Path) -> io::Result<File> {
+    // A folder can be one that the account may use and not list.
+    #[cfg(target_os = "linux")]
+    let only_to_find = libc::O_PATH;
+    #[cfg(not(target_os = "linux"))]
+    let only_to_find = 0;
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | only_to_find)
+        .open(path)
 }
 
 /// The file at `path`, if it is one that a rename can replace: a regular file of this account that can be read and written, without another
@@ -233,7 +270,6 @@ mod acl {
 /// Take away the ACL that a new file got from its directory.
 #[cfg(target_os = "macos")]
 fn without_acl(file: &File) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
     // SAFETY: the descriptor is open, and the empty list is freed once.
     let done = unsafe {
         let empty = acl::acl_init(0);
@@ -258,7 +294,6 @@ fn without_acl(_: &File) -> io::Result<()> {
 
 #[cfg(target_os = "macos")]
 fn same_attributes(new: &File, old: &File) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
     let has_acl = |file: &File| {
         // SAFETY: the descriptor is open; what is found is freed once.
         unsafe {
@@ -288,7 +323,6 @@ fn same_attributes(new: &File, old: &File) -> io::Result<()> {
 /// Whether the system lets the temporary file be renamed, and `target` be replaced: an ACL can forbid it.
 #[cfg(target_os = "macos")]
 fn may_go(temporary: &Path, target: Option<&Path>) -> bool {
-    use std::os::unix::ffi::OsStrExt;
     /// `_DELETE_OK` in <sys/unistd.h>.
     const DELETE: libc::c_int = 1 << 12;
     std::iter::once(temporary).chain(target).all(|path| {
@@ -301,7 +335,6 @@ fn may_go(temporary: &Path, target: Option<&Path>) -> bool {
 /// Whether `target` can be replaced: a file that is a mount point cannot, as in a container.
 #[cfg(target_os = "linux")]
 fn may_go(temporary: &Path, target: Option<&Path>) -> bool {
-    use std::os::fd::AsRawFd;
     let mount = |path: &Path| {
         let file = File::open(path).ok()?;
         let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd()));
@@ -312,12 +345,30 @@ fn may_go(temporary: &Path, target: Option<&Path>) -> bool {
     target.is_none_or(|target| mount(target) == mount(temporary))
 }
 
-/// ACLs and security labels are extended attributes here. A file that has others than a new one gets is written directly.
+/// The flags of `chattr` that a write in place keeps. None where the file system has no flags.
+#[cfg(target_os = "linux")]
+fn flags(file: &File) -> libc::c_int {
+    // From <linux/fs.h>: s, u, c, S, i, a, d, A; j, t, P, x, C. The others are the file system's own, such as `e` of ext4, and `m`, which
+    // btrfs sets by itself on what does not compress.
+    const SETTABLE: libc::c_int = 0xff | 0x4000 | 0x8000 | 0x2000_0000 | 0x0200_0000 | 0x0080_0000;
+    // The kernel writes an `int`; the number of the call says `long`.
+    let mut flags = [0 as libc::c_int; 2];
+    // SAFETY: the descriptor is open, and there is room for a `long`.
+    match unsafe { libc::ioctl(file.as_raw_fd(), libc::FS_IOC_GETFLAGS, flags.as_mut_ptr()) } {
+        0 => flags[0] & SETTABLE,
+        _ => 0,
+    }
+}
+
+/// ACLs and security labels are extended attributes here. A file that has others than a new one gets, or other flags, is written directly.
 #[cfg(target_os = "linux")]
 fn same_attributes(new: &File, old: &File) -> io::Result<()> {
     use std::collections::BTreeMap;
     use std::ffi::{CStr, CString};
-    use std::os::fd::AsRawFd;
+
+    if flags(new) != flags(old) {
+        return Err(unlike());
+    }
 
     /// Call `get` with a buffer that is large enough. No support for attributes is the same as none.
     fn read(get: impl Fn(*mut libc::c_void, usize) -> libc::ssize_t) -> io::Result<Vec<u8>> {
@@ -513,6 +564,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_folder_that_is_moved_away_does_not_keep_the_temporary_file() {
+        let dir = Dir::new();
+        let (here, there) = (dir.0.join("here"), dir.0.join("there"));
+        for finish in [false, true] {
+            std::fs::create_dir(&here).unwrap();
+            std::fs::write(here.join("old"), "old").unwrap();
+            let mut upload = Upload::open(here.join("old")).await.unwrap();
+            upload.write(0, b"new").await.unwrap();
+            std::fs::rename(&here, &there).unwrap();
+            assert_eq!(std::fs::read_dir(&there).unwrap().count(), 2);
+            if finish {
+                assert!(upload.finish().await.is_err());
+                assert_eq!(upload.left_behind(), None);
+            }
+            drop(upload);
+            assert_eq!(read(&there.join("old")), "old");
+            assert_eq!(std::fs::read_dir(&there).unwrap().count(), 1);
+            std::fs::remove_dir_all(&there).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_temporary_file_that_cannot_be_found_again_is_reported() {
+        let dir = Dir::new();
+        let mut upload = Upload::open(dir.0.join("new")).await.unwrap();
+        let beside = upload.beside.as_mut().unwrap();
+        // As if the account may not open the folder.
+        beside.directory = None;
+        let temporary = beside.temporary.clone();
+        std::fs::rename(&temporary, dir.0.join("elsewhere")).unwrap();
+        assert_eq!(upload.left_behind(), Some(temporary.as_path()));
+    }
+
+    #[tokio::test]
     async fn what_cannot_be_written_is_refused_at_the_start() {
         let dir = Dir::new();
         for path in [
@@ -555,7 +640,12 @@ mod tests {
             let attributes = run("getfattr", &["-d", "-m-", "--absolute-names"], path);
             let attributes = attributes.map(|a| a.lines().skip(1).collect::<String>());
             let acl = run("getfacl", &["-cpn"], path);
-            format!("{:o} {attributes:?} {acl:?}", mode(path))
+            // The file system's own: `e` of ext4, and `N` of a small file there.
+            let flags = run("lsattr", &["-d"], path).map(|line| {
+                let flags = line.split_whitespace().next().unwrap_or_default();
+                flags.replace(['-', 'e', 'N'], "")
+            });
+            format!("{:o} {attributes:?} {acl:?} {flags:?}", mode(path))
         }
     }
 
@@ -587,6 +677,14 @@ mod tests {
                 (&[("setfacl", &["-m", "u:1:r"], false)], false),
                 (&[("setfacl", &["-m", "g::---,u:1:rw,m::rw"], false)], false),
                 (&[("setfacl", &["-dm", "u:1:rw"], true)], false),
+                (&[("chattr", &["+d"], false)], false),
+                (&[("chattr", &["+A"], false)], false),
+                // A new file gets it from the folder, and the old one does not have it.
+                (&[("chattr", &["+d"], true)], false),
+                (
+                    &[("chattr", &["+d"], true), ("chattr", &["+d"], false)],
+                    true,
+                ),
             ]
         };
         for (steps, renamed) in steps {
