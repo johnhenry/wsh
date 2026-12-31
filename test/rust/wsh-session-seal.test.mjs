@@ -204,7 +204,7 @@ describe('a sealed session through a pipe relay that copies bytes', () => {
   it('a plain message injected into a sealed session is not heard (a relay that speaks QMux can write one)', async () => {
     const h = makeHome(); const logs = [];
     counters.probe = 0;
-    const host = createMemoryHost({ auth: { authorizedKeys: h.pub }, exec, hostKey: true, dataStreams: false, requireChannelBinding: true, sealSession: 'offer', onLog: (l) => logs.push(l),
+    const host = createMemoryHost({ auth: { authorizedKeys: h.pub }, exec: async () => 0, hostKey: true, dataStreams: false, requireChannelBinding: true, sealSession: 'offer', onLog: (l) => logs.push(l),
       endpoints: { [ENDPOINT]: (d) => { d.readable.pipeTo(d.writable).catch(() => {}); }, probe: (d) => { counters.probe += 1; d.destroy(); } } });
     closers.push(() => host.close());
     const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
@@ -233,7 +233,7 @@ describe('a sealed session through a pipe relay that copies bytes', () => {
     assert.ok(logs.some((l) => /session sealed/.test(l)));
     // a plain client (the JS client seals on its own against `require` since #155 stage c, so this one opts out): refused, and nothing opens
     const kp = await generateKeyPair(true);
-    const h2 = createMemoryHost({ auth: { authorizedKeys: `${await exportPublicKeySSH(kp.publicKey)} u` }, exec, hostKey: true, dataStreams: false, sealSession: 'require', endpoints: { probe: () => { counters.probe += 1; } } });
+    const h2 = createMemoryHost({ auth: { authorizedKeys: `${await exportPublicKeySSH(kp.publicKey)} u` }, exec: async () => 0, hostKey: true, dataStreams: false, sealSession: 'require', endpoints: { probe: () => { counters.probe += 1; } } });
     closers.push(() => h2.close());
     const c = await h2.connect({ username: 'u', keyPair: kp, sealSession: false });
     let closed = false; c.onClose = () => { closed = true; };
