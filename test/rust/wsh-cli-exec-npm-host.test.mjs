@@ -132,7 +132,7 @@ for (const transport of ['ws', 'wt']) {
     });
 
     it('one signal reaches a command that does not read it (#484)', { skip: process.platform === 'win32' && 'POSIX signals' }, async () => {
-      for (const [options, flags] of [[{}, []], [{ dataStreams: false }, []], [{ hostKey: true, sealSession: 'offer' }, ['--sealed']]]) {
+      for (const [options, flags] of [[{}, []], [{ dataStreams: false }, []], [{ dataStreams: false, hostKey: true, sealSession: 'offer' }, ['--sealed']]]) {
         const h = await host({ exec: true, ...options });
         const proc = spawn(WSH_BIN, [...flags, ...h.args, 'echo ready; exec sleep 60'], { env, stdio: ['pipe', 'pipe', 'pipe'] });
         try {
