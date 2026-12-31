@@ -5821,6 +5821,8 @@ mod wisp_reverse_connect_e2e_tests {
                                         }
                                     }
                                 }
+                                // Such as a ping of the relay.
+                                Some(Ok(m)) if !m.is_close() => {}
                                 _ => break,
                             }
                         }
@@ -6043,11 +6045,17 @@ mod wisp_reverse_connect_e2e_tests {
             .await
             .unwrap();
 
-        let reply = tokio::time::timeout(std::time::Duration::from_secs(5), client_ws.next())
+        let reply = async {
+            loop {
+                match client_ws.next().await.expect("stream not closed") {
+                    Ok(WsMessage::Ping(_)) => {}
+                    other => return other.expect("no ws error"),
+                }
+            }
+        };
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(5), reply)
             .await
-            .expect("reply within timeout")
-            .expect("stream not closed")
-            .expect("no ws error");
+            .expect("reply within timeout");
 
         let WsMessage::Binary(reply_bytes) = reply else {
             panic!("expected binary reply, got {reply:?}");

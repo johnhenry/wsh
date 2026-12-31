@@ -139,7 +139,7 @@ fn error_response(id: &Value, code: i64, message: &str) -> Value {
 }
 
 fn note(line: &str) {
-    eprintln!("wsh mcp: {line}");
+    say!("wsh mcp: {line}");
 }
 
 /// stdout is the protocol: one line per message, flushed.
@@ -749,20 +749,20 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
 
 async fn start(opts: Options) -> i32 {
     if !wsh_client::rpc::valid_protocol_name(&opts.channel) {
-        eprintln!("wsh mcp: {:?} is not a valid channel name", opts.channel);
+        say!("wsh mcp: {:?} is not a valid channel name", opts.channel);
         return 2;
     }
     let resolved = match resolve_target(&opts.target, opts.port, opts.transport.as_deref()) {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("wsh mcp: {e:#}");
+            say!("wsh mcp: {e:#}");
             return 2;
         }
     };
     let first = match open(&opts, &resolved).await {
         Ok(c) => c,
         Err(f) => {
-            eprintln!("wsh mcp: {}", f.message());
+            say!("wsh mcp: {}", f.message());
             return 2;
         }
     };

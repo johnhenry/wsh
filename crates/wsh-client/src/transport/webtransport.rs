@@ -231,10 +231,31 @@ impl DnsResolver for ChosenAddress {
     }
 }
 
+/// `wtransport` takes an IPv6 address from the URL itself, where a zone has no place, and asks [`ChosenAddress`] only for a name.
+/// So it gets a name. The certificate cannot be checked against that one; a pinned certificate is compared by its hash, with
+/// no name (`wsh` #469). The host is told this name.
+fn url_for_zone(url: &str, policy: &CertPolicy) -> WshResult<String> {
+    if matches!(policy, CertPolicy::SystemRoots) {
+        return Err(WshError::Transport(
+            "WebTransport to an IPv6 address with a zone needs the certificate pinned with \
+             --cert-hash <sha256>; WebSocket (-t ws) does not"
+                .into(),
+        ));
+    }
+    let mut url =
+        url::Url::parse(url).map_err(|e| WshError::Transport(format!("invalid URL: {e}")))?;
+    url.set_host(Some("address-with-zone.invalid"))
+        .map_err(|e| WshError::Transport(format!("invalid URL: {e}")))?;
+    Ok(url.into())
+}
+
 /// The addresses of the host in a WebTransport URL.
-async fn addresses_of(url: &str) -> Result<Vec<SocketAddr>, String> {
+async fn addresses_of(url: &str, zoned: Option<&super::Zoned>) -> Result<Vec<SocketAddr>, String> {
     let url = url::Url::parse(url).map_err(|e| format!("invalid URL: {e}"))?;
     let port = url.port_or_known_default().unwrap_or(443);
+    if let Some(zoned) = zoned {
+        return super::addresses::resolve_zoned(&zoned.address, port).await;
+    }
     match url.host() {
         Some(url::Host::Ipv4(ip)) => Ok(vec![(ip, port).into()]),
         Some(url::Host::Ipv6(ip)) => Ok(vec![(ip, port).into()]),
@@ -264,8 +285,12 @@ impl WebTransportSession {
     /// Connect to a wsh server over WebTransport under `policy`. A name with several addresses is tried on all of them,
     /// each with a short head start; the certificate is checked against the name in the URL.
     pub async fn connect_with(url: &str, policy: &CertPolicy) -> WshResult<Self> {
-        let normalized_url = normalize_webtransport_url(url)?;
-        let addresses = addresses_of(&normalized_url)
+        let mut normalized_url = normalize_webtransport_url(url)?;
+        let zoned = super::zoned(&normalized_url)?;
+        if let Some(zoned) = &zoned {
+            normalized_url = url_for_zone(&zoned.url, policy)?;
+        }
+        let addresses = addresses_of(&normalized_url, zoned.as_ref())
             .await
             .map_err(|e| WshError::Transport(format!("WebTransport connect error: {e}")))?;
         Self::connect_at(normalized_url, policy, &addresses).await
@@ -295,7 +320,7 @@ impl WebTransportSession {
             }
             CertPolicy::InsecureSkipVerification => {
                 INSECURE_WARNINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                eprintln!("{}", insecure_warning(&normalized_url));
+                super::say(&insecure_warning(&normalized_url));
                 builder.with_no_cert_validation()
             }
         };
@@ -594,6 +619,48 @@ mod tests {
         .unwrap_or_else(|_| Err(WshError::Timeout))
     }
 
+    /// The addresses of this machine that need a zone, with it.
+    #[cfg(target_os = "linux")]
+    fn link_local() -> Vec<String> {
+        let all = std::fs::read_to_string("/proc/net/if_inet6").unwrap_or_default();
+        all.lines()
+            .filter_map(|line| {
+                let fields: Vec<_> = line.split_whitespace().collect();
+                let ip = u128::from_str_radix(fields.first()?, 16).ok()?;
+                let ip = std::net::Ipv6Addr::from(ip);
+                (ip.segments()[0] == 0xfe80).then(|| format!("{ip}%{}", fields[5]))
+            })
+            .collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_address_with_a_zone_is_reached() {
+        let (server_address, hash, server) = self_signed_server_on("[::]:0").await;
+        let port = server_address.port();
+        // The loopback interface has the number 1.
+        let mut hosts = vec!["::1%1".to_string()];
+        hosts.extend(link_local().into_iter().take(1));
+        for host in hosts {
+            let url = format!("https://[{}]:{port}/wsh", host.replace('%', "%25"));
+            let session = try_connect(&url, &CertPolicy::Pinned(vec![hash])).await;
+            assert!(session.is_ok(), "{url}: {:?}", session.err());
+        }
+        // The name in the certificate cannot be checked, so without a pin there is no connection.
+        let url = format!("https://[::1%251]:{port}/wsh");
+        let e = try_connect(&url, &CertPolicy::SystemRoots).await;
+        let e = e.err().unwrap().to_string();
+        assert!(e.contains("--cert-hash"), "{e}");
+        let url = format!("https://[fe80::1%25nosuch0]:{port}/wsh");
+        let e = try_connect(&url, &CertPolicy::Pinned(vec![hash])).await;
+        let e = e.err().unwrap().to_string();
+        assert!(
+            e.contains("no network interface for 'fe80::1%nosuch0'"),
+            "{e}"
+        );
+        server.abort();
+    }
+
     /// A name with both kinds of addresses, and a server on one of them only.
     #[tokio::test]
     async fn a_server_on_one_kind_of_address_is_found_whichever_is_tried_first() {
@@ -701,7 +768,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_addresses_of_a_url_are_its_literal_or_what_the_name_resolves_to() {
-        let of = |url: &'static str| addresses_of(url);
+        let of = |url: &'static str| addresses_of(url, None);
         assert_eq!(
             of("https://192.0.2.7/wsh").await.unwrap(),
             ["192.0.2.7:443".parse().unwrap()]
