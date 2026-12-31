@@ -79,7 +79,7 @@ pub async fn start_configured(client: &WshClient) -> Result<()> {
         .map_err(|e| anyhow::anyhow!("--share: {e}"))?;
     // Said once, to stderr, after the host accepted the offer's feature.
     for line in lines {
-        eprintln!("wsh: {line}");
+        say!("wsh: {line}");
     }
     Ok(())
 }

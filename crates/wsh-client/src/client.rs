@@ -3375,6 +3375,8 @@ fn envelope_channel_id(envelope: &Envelope) -> Option<u32> {
 }
 
 fn known_host_label(url: &str) -> WshResult<String> {
+    // The zone stays in the name: the same link-local address on another interface is another host.
+    let zoned = transport::zoned(url)?;
     let (scheme, remainder) = url
         .split_once("://")
         .ok_or_else(|| WshError::Transport(format!("invalid URL: {url}")))?;
@@ -3384,6 +3386,7 @@ fn known_host_label(url: &str) -> WshResult<String> {
         .next()
         .filter(|segment| !segment.is_empty())
         .ok_or_else(|| WshError::Transport(format!("invalid URL authority: {url}")))?;
+    let authority = zoned.as_ref().map_or(authority, |zoned| &zoned.authority);
 
     if authority_has_port(authority) {
         return Ok(authority.to_string());
@@ -3761,6 +3764,17 @@ mod tests {
         assert_eq!(
             known_host_label("wss://[2001:db8::1]:4422").unwrap(),
             "[2001:db8::1]:4422"
+        );
+    }
+
+    #[test]
+    fn known_host_label_keeps_the_zone_in_one_form() {
+        for url in ["https://[fe80::1%25en0]:4422", "wss://[fe80::1%en0]:4422/x"] {
+            assert_eq!(known_host_label(url).unwrap(), "[fe80::1%en0]:4422");
+        }
+        assert_eq!(
+            known_host_label("wss://[fe80::1%25en0]").unwrap(),
+            "[fe80::1%en0]:443"
         );
     }
 

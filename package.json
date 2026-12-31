@@ -148,7 +148,7 @@
   "scripts": {
     "test": "node scripts/run-tests.mjs",
     "test:docs": "node scripts/run-tests.mjs test/docs-links.test.mjs test/docs-facts.test.mjs test/docs-runnable.test.mjs test/api-index.test.mjs",
-    "test:rust": "node --test --test-timeout=180000 test/rust/*.test.mjs",
+    "test:rust": "cargo build -p wsh-core --examples && node --test --test-timeout=180000 test/rust/*.test.mjs",
     "test:browser": "playwright test --config test/browser/playwright.config.mjs",
     "size": "node scripts/bundle-size.mjs",
     "typecheck": "tsc --noEmit -p tsconfig.json",

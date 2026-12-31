@@ -71,6 +71,14 @@ const sleep = (ms) => new Promise((resolve) => { const t = setTimeout(resolve, m
 const errorResponse = (id, code, message) => ({ jsonrpc: '2.0', id, error: { code, message } });
 /** The answer to a request that was in flight when the connection went. */
 const lostResponse = (id) => errorResponse(id, -32603, 'the connection to the wsh host was lost before this request was answered');
+const isRequest = (message) => typeof message.method === 'string' && message.id !== undefined && message.id !== null;
+
+/** Before it exits because the host is gone, the bridge answers what the client still sends, until nothing came for this long ... */
+const QUIET_MS = 50;
+/** ... but not for longer than this, whatever the client does. */
+const LAST_ANSWERS_MS = 2000;
+/** How long the end waits for a client that does not read its answers. */
+const FLUSH_MS = 1000;
 
 /**
  * Bridge `input` / `output` (newline-delimited JSON-RPC, as MCP stdio does) to the `mcp` channel of the host at `url`.
@@ -124,6 +132,18 @@ export async function runMcpStdioBridge({
   const held = [];
   let reconnecting = false;
   let warnedUnpinned = false;
+  /** The host is lost for good, and the process is about to end. */
+  let unreachable = false;
+  /** The client has sent something since this was last cleared. */
+  let heard = false;
+
+  /** Wait until the client has taken what was written: a full pipe takes the rest later, and an exit would drop it (#512). */
+  async function flushed() {
+    if (!(output.writableLength > 0)) return;
+    await Promise.race([new Promise((resolve) => { output.write('', resolve); }), sleep(FLUSH_MS)]);
+  }
+
+  const refuse = (message) => { if (isRequest(message)) emit(errorResponse(message.id, -32603, 'the wsh host is unreachable')); };
 
   async function open() {
     const client = clientFactory();
@@ -213,11 +233,21 @@ export async function runMcpStdioBridge({
       }
       if (closing) return;
       note(policy.attempts > 0 ? 'could not reconnect; giving up' : 'connection lost');
-      for (const message of held.splice(0)) if (message.id !== undefined && message.id !== null && typeof message.method === 'string') emit(errorResponse(message.id, -32603, 'the wsh host is unreachable'));
       exitCode = 1;
+      unreachable = true;
+      for (const message of held.splice(0)) refuse(message);
+      // Requests can still be in the pipe, or read and not looked at yet (#512).
+      const end = Date.now() + LAST_ANSWERS_MS;
+      do {
+        heard = false;
+        await sleep(QUIET_MS);
+        await flushed();
+      } while (heard && Date.now() < end);
       await finish();
     } finally {
       reconnecting = false;
+      // Lost again while the held messages were being delivered: `lost()` could not start this then.
+      if (!current && !closing) void recover();
     }
   }
 
@@ -241,12 +271,12 @@ export async function runMcpStdioBridge({
   }
 
   async function forward(message) {
-    const isRequest = typeof message.method === 'string' && message.id !== undefined && message.id !== null;
-    if (isRequest) inflight.add(message.id);
+    const request = isRequest(message);
+    if (request) inflight.add(message.id);
     try {
       await current.transport.send(message);
     } catch (e) {
-      if (isRequest) { inflight.delete(message.id); emit(errorResponse(message.id, -32603, `wsh: ${e?.message ?? e}`)); }
+      if (request) { inflight.delete(message.id); emit(errorResponse(message.id, -32603, `wsh: ${e?.message ?? e}`)); }
       else note(`could not send ${message.method ?? 'a response'}: ${e?.message ?? e}`);
     }
   }
@@ -260,9 +290,10 @@ export async function runMcpStdioBridge({
     }
     if (message.method === 'initialize' && message.id !== undefined) initializeRequest = message;
     else if (message.method === 'notifications/initialized') initializedNotification = message;
+    if (unreachable) { refuse(message); return; }
     if (!current) {
       if (held.length >= maxQueued) {
-        if (message.id !== undefined && message.id !== null && typeof message.method === 'string') emit(errorResponse(message.id, -32603, 'too many messages while reconnecting'));
+        if (isRequest(message)) emit(errorResponse(message.id, -32603, 'too many messages while reconnecting'));
         return;
       }
       held.push(message);
@@ -278,6 +309,7 @@ export async function runMcpStdioBridge({
     const c = current;
     current = null;
     if (c) { await c.transport.close().catch(() => {}); await c.client.disconnect().catch(() => {}); }
+    await flushed();
     resolveDone(exitCode);
   }
 
@@ -294,6 +326,7 @@ export async function runMcpStdioBridge({
     const push = (line) => { chain = chain.then(() => fromClient(line)).catch((e) => note(`internal error: ${e?.message ?? e}`)); };
     try {
       for await (const chunk of input) {
+        heard = true;
         buf += typeof chunk === 'string' ? chunk : decoder.decode(chunk, { stream: true });
         let nl;
         while ((nl = buf.indexOf('\n')) >= 0) {

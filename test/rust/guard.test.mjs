@@ -28,6 +28,14 @@ describe('the test:rust guard', () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
+  it('a missing Rust example fails the tests that need it, with the command that builds it (#431)', () => {
+    for (const [file, variable] of [['cbor-differential', 'WSH_CBOR_ACCEPT_BIN'], ['cbor-differential', 'WSH_CBOR_CANON_BIN'], ['f64-integral', 'WSH_DECODE_ENVELOPE_BIN']]) {
+      const r = spawnSync(process.execPath, ['--test', path.join(path.dirname(fileURLToPath(import.meta.url)), `${file}.test.mjs`)], { env: { ...process.env, NODE_TEST_CONTEXT: undefined, [variable]: '/no/such/example' }, encoding: 'utf8', timeout: 60_000 });
+      assert.notEqual(r.status, 0, variable);
+      assert.match(r.stdout + r.stderr, /cargo build -p wsh-core --examples/, variable);
+    }
+  });
+
   it('the per-test limit stays in step with package.json', () => {
     const pkg = JSON.parse(readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'package.json'), 'utf8'));
     assert.ok(pkg.scripts['test:rust'].includes(`--test-timeout=${TEST_TIMEOUT_MS}`), pkg.scripts['test:rust']);
