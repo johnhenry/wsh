@@ -16,7 +16,7 @@ Part of the wsh reference. Back to the [README](../../README.md). Every export o
 - **MCP bridge** -- discover and invoke remote MCP tools through the control channel
 - **Session recording** -- own JSON schema (asciicast-v2-shaped, not a playable asciicast file -- see note below) recording and playback with seek/pause/resume
 - **Key management** -- IndexedDB storage with OPFS encrypted backup (PBKDF2 + AES-256-GCM)
-- **110 message types** -- handshake, channel, gateway, guest sharing, compression negotiation, copilot, policy, authorized-key management, and more. [`spec/message-matrix.md`](../../spec/message-matrix.md) says, for each, whether the JS host, JS client, Rust host and Rust client implement it (generated from the spec and the source; CI fails when it is stale), and [COMPATIBILITY.md](../../COMPATIBILITY.md) is the policy for changing the protocol without breaking a released peer
+- **111 message types** -- handshake, channel, gateway, guest sharing, compression negotiation, copilot, policy, authorized-key management, and more. [`spec/message-matrix.md`](../../spec/message-matrix.md) says, for each, whether the JS host, JS client, Rust host and Rust client implement it (generated from the spec and the source; CI fails when it is stale), and [COMPATIBILITY.md](../../COMPATIBILITY.md) is the policy for changing the protocol without breaking a released peer
 
 > **Session recording is asciicast-v2-shaped, but not an asciicast file.**
 > The JS `SessionRecorder.toJSON()` export borrows asciicast v2's vocabulary --
@@ -96,7 +96,7 @@ server implementations can speak the same framing.
 
 | Export | Description |
 |--------|-------------|
-| `MSG` | 110 message type constants (hex opcodes) |
+| `MSG` | 111 message type constants (hex opcodes) |
 | `CHANNEL_KIND` | Channel types: `pty`, `exec`, `meta`, `file`, `tcp`, `udp`, `job`, `rpc` |
 | `AUTH_METHOD` | Auth methods: `pubkey`, `password` |
 | `cborEncode` / `cborDecode` / `cborDecodePrefix` / `CborError` | CBOR codec (maps, arrays, strings, ints, bytes, bools, null, floats). The decoder is strict: one canonical item, lengths within the buffer, no tags, indefinite lengths or duplicate keys (see COMPATIBILITY.md rule 7) |

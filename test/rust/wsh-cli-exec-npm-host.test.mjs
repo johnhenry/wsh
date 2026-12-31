@@ -131,6 +131,26 @@ for (const transport of ['ws', 'wt']) {
       assert.deepEqual(short(late), [4, 'after the end\n'], late.stderr);
     });
 
+    it('one signal reaches a command that does not read it (#484)', { skip: process.platform === 'win32' && 'POSIX signals' }, async () => {
+      for (const [options, flags] of [[{}, []], [{ dataStreams: false }, []], [{ hostKey: true, sealSession: 'offer' }, ['--sealed']]]) {
+        const h = await host({ exec: true, ...options });
+        const proc = spawn(WSH_BIN, [...flags, ...h.args, 'echo ready; exec sleep 60'], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+        try {
+          let err = '';
+          proc.stderr.on('data', (d) => { err += d; });
+          proc.stdin.on('error', () => {});
+          const ended = new Promise((r) => proc.once('exit', (code, signal) => r(code ?? signal)));
+          await Promise.race([new Promise((r) => proc.stdout.once('data', r)), ended.then((how) => assert.fail(`wsh ended first (${how}): ${err}`))]);
+          proc.stdin.write(Buffer.alloc(20_000_000));
+          await new Promise((r) => setTimeout(r, 1_500));
+          proc.kill('SIGTERM');
+          const how = await Promise.race([ended, new Promise((r) => setTimeout(r, 5_000, 'still there'))]);
+          assert.equal(how, 143, `${JSON.stringify(options)}: ${err}`);
+          assert.match(err, /remote command exited with code/);
+        } finally { proc.kill('SIGKILL'); await h.s.close(); }
+      }
+    });
+
     it('from /dev/null it is empty and has ended', async () => {
       const cat = await wsh('cat', null);
       assert.deepEqual(short(cat), [0, ''], cat.stderr);

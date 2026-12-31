@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Rust: one signal for `wsh host command` now also reaches a command that reads no input over WebTransport, and on a sealed connection (#484), so `timeout 5 wsh host 'sleep 300' < bigfile` ends. The host tells `wsh` how much input it has room for (new message `InputCredit`, used when both ends state the feature `input-credit`), and `wsh` sends no more than that. Both ends have to have this version; with an older one all is as before. Not through a relay to a reverse host. The JavaScript client does not use it yet.
+
 ## 0.75.1 / Rust `rust-v0.42.0` (2026-12-30)
 
 This release is mostly about `wsh`, the Rust client. In the npm package only `wsh-mcp` changes; a range such as `^0.75.0` takes it in.

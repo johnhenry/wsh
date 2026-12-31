@@ -316,6 +316,7 @@ pub fn rule(t: MsgType) -> Rule {
         | M::GatewayClose
         | M::GatewayData
         | M::GatewayCredit
+        | M::InputCredit
         | M::InboundAccept
         | M::InboundReject
         | M::ListenClose => Rule::Connection,

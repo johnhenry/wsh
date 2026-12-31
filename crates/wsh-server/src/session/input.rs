@@ -3,7 +3,8 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
+use wsh_core::input_credit::InputGiven;
 
 /// How much input may wait for the programs of one connection before the client gets no more room. Its other messages (`Signal`,
 /// `Resize`, `Close`) come after the input on the same ordered stream: while less waits they get through. (3.5 MiB is sure: the room is
@@ -25,6 +26,9 @@ pub struct InputMeter {
     held: watch::Sender<usize>,
     /// Tells the client that it has room for so many bytes more.
     grant: Box<dyn Fn(usize) + Send + Sync>,
+    /// For a client that keeps to `InputCredit` (wsh #484).
+    credit: Mutex<Option<InputGiven>>,
+    credit_changed: Notify,
 }
 
 /// What waits from one channel; `None` once the channel is over (`InputMeter::release`), and counts no longer.
@@ -43,12 +47,42 @@ impl InputMeter {
             channels: Mutex::default(),
             held: watch::Sender::new(0),
             grant: Box::new(grant),
+            credit: Mutex::default(),
+            credit_changed: Notify::new(),
         })
     }
 
     /// `bytes` of the client's stream, input or not, have arrived.
     pub fn received(&self, bytes: usize) {
         self.settle(bytes);
+    }
+
+    fn locked_credit(&self) -> MutexGuard<'_, Option<InputGiven>> {
+        self.credit.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The client keeps to `InputCredit`.
+    pub fn give_credit(&self) {
+        *self.locked_credit() = Some(InputGiven::default());
+    }
+
+    /// A `SessionData` with `bytes` of data was dealt with: what waits of it is counted as waiting by now.
+    pub fn dealt_with(&self, bytes: usize) {
+        if let Some(credit) = self.locked_credit().as_mut() {
+            credit.came(bytes);
+        }
+        self.credit_changed.notify_one();
+    }
+
+    /// The next `InputCredit` for the client, once there is one. What it returns counts as told.
+    pub async fn credit_due(&self) -> u32 {
+        loop {
+            let waiting = *self.held.borrow();
+            if let Some(bytes) = self.locked_credit().as_mut().and_then(|c| c.due(waiting)) {
+                return bytes;
+            }
+            self.credit_changed.notified().await;
+        }
     }
 
     /// Count `bytes` of input on `channel` as waiting until what is returned is dropped, or the channel is over.
@@ -115,6 +149,7 @@ impl InputMeter {
         if room > 0 {
             (self.grant)(room);
         }
+        self.credit_changed.notify_one();
     }
 }
 

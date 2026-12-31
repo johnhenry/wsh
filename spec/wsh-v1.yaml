@@ -2818,6 +2818,29 @@ messages:
           type: "TargetInfo[]"
           required: true
 
+    InputCredit:
+      code: 0xad
+      description: >
+        Flow control for the input of a client (feature "input-credit"),
+        sent by the host: the client may send `bytes` more of SessionData
+        on this connection, whatever the channels. Each SessionData costs
+        the length of its data and 128 more. A client starts with 3145728
+        when it has logged in, and is given back what came for a program
+        and was taken by it, or was dropped, in steps of at least an eighth
+        of that. A SessionData that costs more than half of the 3145728 may
+        be sent once half of them are left, and is paid for afterwards. No
+        other message costs anything: a Signal can be sent at any time,
+        and the host reads on. Used only when the client listed
+        "input-credit" in Hello.features AND the host listed it in
+        ServerHello.features. A client that is bridged to a reverse host
+        through a relay does not use it from there on: it ignores the
+        message, and has no limit. On a sealed session it travels as every
+        other message.
+      fields:
+        bytes:
+          type: u32
+          required: true
+
 nested_types:
   TargetInfo:
     fields:
