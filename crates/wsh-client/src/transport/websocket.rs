@@ -248,7 +248,10 @@ fn tls_trust(requested: bool, peer: std::net::IpAddr) -> TlsTrust {
 async fn open_websocket(url: &str) -> WshResult<WebSocketStream<MaybeTlsStream<TcpStream>>> {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     let transport = |e: String| WshError::Transport(format!("WebSocket connect error: {e}"));
-    let request = url
+    let zoned = super::zoned(url)?;
+    let request = zoned
+        .as_ref()
+        .map_or(url, |zoned| &zoned.url)
         .into_client_request()
         .map_err(|e| transport(e.to_string()))?;
     let uri = request.uri().clone();
@@ -260,9 +263,13 @@ async fn open_websocket(url: &str) -> WshResult<WebSocketStream<MaybeTlsStream<T
         .to_string();
     let secure = uri.scheme_str() == Some("wss");
     let port = uri.port_u16().unwrap_or(if secure { 443 } else { 80 });
-    let addresses = super::addresses::resolve(&host, port)
-        .await
-        .map_err(|e| transport(format!("IO error: {e}")))?;
+    let addresses = match &zoned {
+        Some(zoned) => super::addresses::resolve_zoned(&zoned.address, port).await,
+        None => super::addresses::resolve(&host, port)
+            .await
+            .map_err(|e| format!("IO error: {e}")),
+    }
+    .map_err(&transport)?;
     let socket = open_socket(&addresses).await.map_err(&transport)?;
     let connector = if secure {
         connector_for(&host, &socket).map_err(|e| transport(e.to_string()))?
@@ -314,9 +321,9 @@ fn connector_for(host: &str, socket: &TcpStream) -> std::io::Result<Option<Conne
         TlsTrust::VerifyIgnored => {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| {
-                eprintln!(
+                super::say(&format!(
                     "wsh: {INSECURE_LOOPBACK_TLS_ENV} is ignored: {host} is not a loopback address, so its certificate is verified"
-                );
+                ));
             });
             None
         }
@@ -347,6 +354,39 @@ mod address_tests {
                 "{e}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+#[cfg(target_os = "linux")]
+mod zone_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// The zone is for this machine only: the host does not see it.
+    #[tokio::test]
+    async fn an_address_with_a_zone_is_reached_and_the_host_is_not_told_the_zone() {
+        let server = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        let asked = tokio::spawn(async move {
+            let (mut socket, _) = server.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(socket.read_u8().await.unwrap());
+            }
+            let no = b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\n\r\n";
+            socket.write_all(no).await.unwrap();
+            String::from_utf8(request).unwrap().to_ascii_lowercase()
+        });
+        // The loopback interface has the number 1.
+        let refused = open_websocket(&format!("ws://[::1%251]:{port}/x")).await;
+        assert!(refused.err().unwrap().to_string().contains("403"));
+        let request = asked.await.unwrap();
+        assert!(
+            request.contains(&format!("\r\nhost: [::1]:{port}\r\n")),
+            "{request}"
+        );
+        assert!(!request.contains('%'), "{request}");
     }
 }
 

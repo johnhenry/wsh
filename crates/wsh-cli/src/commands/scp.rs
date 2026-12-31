@@ -134,7 +134,7 @@ fn print_progress(transferred: u64, total: u64) {
     let filled = (pct / 100.0 * bar_width as f64) as usize;
     let empty = bar_width - filled;
 
-    eprint!(
+    let mut line = format!(
         "\r  [{}{}] {:5.1}% {}/{}",
         "=".repeat(filled),
         " ".repeat(empty),
@@ -144,9 +144,10 @@ fn print_progress(transferred: u64, total: u64) {
     );
 
     if transferred >= total {
-        eprintln!();
+        line.push('\n');
     }
-    let _ = io::stderr().flush();
+    // A stderr that takes nothing does not end the transfer.
+    let _ = crate::apart(|| io::stderr().write_all(line.as_bytes()));
 }
 
 /// Format a byte count as a human-readable string.

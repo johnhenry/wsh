@@ -4,12 +4,26 @@
 //! Provides interactive PTY sessions, one-off command execution,
 //! key management, file transfer, and MCP tool discovery.
 
-/// `eprintln!` for a stderr that may not take anything (closed, or on a full disk): `eprintln!` would abort then.
+/// `eprintln!` for a stderr that may not take anything (closed, or on a full disk): `eprintln!` would abort then, so it is not to be
+/// used here, see below.
 macro_rules! say {
     ($($arg:tt)*) => {{
         use std::io::Write as _;
         let _ = $crate::apart(|| writeln!(std::io::stderr(), $($arg)*));
     }};
+}
+
+#[allow(unused_macros)]
+macro_rules! eprintln {
+    ($($arg:tt)*) => {
+        compile_error!("eprintln! aborts when stderr cannot be written: use say!")
+    };
+}
+#[allow(unused_macros)]
+macro_rules! eprint {
+    ($($arg:tt)*) => {
+        compile_error!("eprint! aborts when stderr cannot be written")
+    };
 }
 
 /// Do `write`, which may have to wait for whoever reads stderr, and let the other tasks go on meanwhile: a task that this one has
@@ -767,7 +781,7 @@ async fn main() {
             Some(_) => false,
         };
         if !dials_a_host {
-            eprintln!(
+            say!(
                 "wsh: --via applies to `wsh [user@]host`, connect, scp, ls, sftp, targets and copy-id only"
             );
             std::process::exit(2);
@@ -787,14 +801,14 @@ async fn main() {
             || cli.replace_socket
             || !cli.shares.is_empty();
         if !runs_on_a_target || host_level {
-            eprintln!(
+            say!(
                 "wsh: --target applies to `wsh [user@]host [command...]` and `wsh connect` only (not to file \
                  transfer, forwarding, --share, -N or the other subcommands: they would use the host's own)"
             );
             std::process::exit(2);
         }
         if name.is_empty() {
-            eprintln!("wsh: --target needs a name (see `wsh targets [user@]host`)");
+            say!("wsh: --target needs a name (see `wsh targets [user@]host`)");
             std::process::exit(2);
         }
         commands::common::set_target(name.clone());
@@ -810,7 +824,7 @@ async fn main() {
     // `wsh reverse-connect` too (wsh #350): there the forwards ride the bridge to the host behind the relay, and start once it
     // accepted (only TCP targets and TCP ports: what a reverse host serves an operator behind a relay, #289).
     if !wants_forwarding && !cli.dynamic_allow.is_empty() {
-        eprintln!(
+        say!(
             "wsh: --dynamic-allow applies to a dynamic forward: -R [bind:]PORT with no destination"
         );
         std::process::exit(2);
@@ -819,7 +833,7 @@ async fn main() {
         let bridged = matches!(&cli.command, Some(Command::ReverseConnect { .. }));
         let allowed = bridged || matches!(&cli.command, None | Some(Command::Connect { .. }));
         if !allowed {
-            eprintln!("wsh: -L, -R, -N and --replace-socket apply to `wsh [user@]host [command...]`, `wsh connect` and `wsh reverse-connect` only");
+            say!("wsh: -L, -R, -N and --replace-socket apply to `wsh [user@]host [command...]`, `wsh connect` and `wsh reverse-connect` only");
             std::process::exit(2);
         }
         let config = match commands::forward::ForwardConfig::parse(
@@ -829,29 +843,29 @@ async fn main() {
         ) {
             Ok(c) => c,
             Err(e) => {
-                eprintln!("wsh: {e}");
+                say!("wsh: {e}");
                 std::process::exit(2);
             }
         };
         if let Err(e) = commands::forward::set_dynamic_rules(&config, &cli.dynamic_allow) {
-            eprintln!("wsh: {e}");
+            say!("wsh: {e}");
             std::process::exit(2);
         }
         if cli.no_command && config.is_empty() && cli.shares.is_empty() {
-            eprintln!("wsh: -N has nothing to do without -L, -R or --share");
+            say!("wsh: -N has nothing to do without -L, -R or --share");
             std::process::exit(2);
         }
         if cli.no_command && !bridged && (!matches!(&cli.command, None) || cli.args.len() != 1) {
-            eprintln!("wsh: -N takes just the host: wsh -N -L ... [user@]host (or wsh reverse-connect -N -L ... PEER RELAY)");
+            say!("wsh: -N takes just the host: wsh -N -L ... [user@]host (or wsh reverse-connect -N -L ... PEER RELAY)");
             std::process::exit(2);
         }
         if cli.no_command && bridged && config.is_empty() {
-            eprintln!("wsh: -N has nothing to do without -L or -R");
+            say!("wsh: -N has nothing to do without -L or -R");
             std::process::exit(2);
         }
         if bridged {
             if let Err(e) = commands::forward::check_bridgeable(&config) {
-                eprintln!("wsh: {e}");
+                say!("wsh: {e}");
                 std::process::exit(2);
             }
             commands::forward::set_over_a_bridge();
@@ -870,13 +884,11 @@ async fn main() {
     // is not on this list never offers a share.
     if !cli.shares.is_empty() {
         if !matches!(&cli.command, None | Some(Command::Connect { .. })) {
-            eprintln!(
-                "wsh: --share applies to `wsh [user@]host [command...]` and `wsh connect` only"
-            );
+            say!("wsh: --share applies to `wsh [user@]host [command...]` and `wsh connect` only");
             std::process::exit(2);
         }
         if let Err(e) = commands::share::set(&cli.shares, cli.share_hide_path) {
-            eprintln!("wsh: {e}");
+            say!("wsh: {e}");
             std::process::exit(2);
         }
     }
@@ -1024,7 +1036,7 @@ async fn main() {
             match built {
                 Ok(opts) => commands::pipe_relay::run(opts).await,
                 Err(e) => {
-                    eprintln!("wsh pipe-relay: {e:#}");
+                    say!("wsh pipe-relay: {e:#}");
                     std::process::exit(2);
                 }
             }
@@ -1047,7 +1059,7 @@ async fn main() {
                 None => None,
                 Some(Ok(fp)) => Some(fp),
                 Some(Err(e)) => {
-                    eprintln!("wsh mcp: {e}");
+                    say!("wsh mcp: {e}");
                     std::process::exit(2);
                 }
             };
@@ -1073,7 +1085,7 @@ async fn main() {
                 None => None,
                 Some(Ok(fp)) => Some(fp),
                 Some(Err(e)) => {
-                    eprintln!("wsh objects: {e}");
+                    say!("wsh objects: {e}");
                     std::process::exit(2);
                 }
             };
@@ -1125,7 +1137,7 @@ async fn main() {
         None => {
             // Positional args mode: wsh [user@]host [command...]
             if cli.args.is_empty() {
-                eprintln!("Usage: wsh [user@]host [command...]\n       wsh <subcommand>\n\nRun `wsh --help` for full usage.");
+                say!("Usage: wsh [user@]host [command...]\n       wsh <subcommand>\n\nRun `wsh --help` for full usage.");
                 std::process::exit(1);
             }
 
