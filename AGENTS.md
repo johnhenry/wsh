@@ -38,8 +38,9 @@ cargo fmt --all -- --check
 - `npm run test:rust` (`test/rust/*.test.mjs`) spawns the real
   `wsh-server` binary and drives it with this repo's own JS client. It is
   **not** part of `npm test` so JS-only contributors never need a Rust
-  toolchain; build the release binary first (`cargo build --release -p
-  wsh-server`) or set `WSH_SERVER_BIN`.
+  toolchain; build the release binaries first (`cargo build --release -p
+  wsh-server -p wsh-cli`) or set `WSH_SERVER_BIN` and `WSH_BIN`. It builds
+  the examples of `wsh-core` itself.
 - `npm run examples` -- every file in `examples/[0-9]*.mjs` is self-verifying;
   CI runs it as a smoke test.
 - A genuinely fresh clone before a release:

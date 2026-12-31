@@ -18,14 +18,14 @@ import { FrameDecoder, frameEncode } from '../cbor.mjs';
 import {
   MSG, serverHello, challenge, authOk, authFail, openOk, openFail, sessionData,
   exit as exitMsg, close as closeMsg, encryptedFrame as encryptedFrameMsg, pong, fileResult, fileChunk, mcpTools, mcpResult,
-  presence as presenceMsg, error as errorMsg, sessionList, detachOk, detachFail, reversePeers, reverseReject,
+  presence as presenceMsg, error as errorMsg, inputCredit, sessionList, detachOk, detachFail, reversePeers, reverseReject,
   targetList as targetListMsg, gatewayFail, listenFail, gatewayCredit, shutdown as shutdownMsg,
 } from '../messages.gen.mjs';
 import {
   generateNonce, verifyChallenge, fingerprint, importPublicKeyRaw,
 } from '../auth.mjs';
 import { FILE_CHUNK_BYTES, MAX_ATTACHMENTS } from './constants.mjs';
-import { MCP_CALL_ID_FEATURE, MCP_CANCEL_FEATURE, EXEC_PIPES_FEATURE, RELAY_GATEWAY_FEATURE, SESSION_SEAL_FEATURE, SESSION_SEAL_REQUIRED_FEATURE, TARGETS_FEATURE, SHUTDOWN_REASON_FEATURE, INPUT_RESUME_FEATURE, ERROR_CHANNEL_FEATURE } from '../features.mjs';
+import { MCP_CALL_ID_FEATURE, MCP_CANCEL_FEATURE, EXEC_PIPES_FEATURE, RELAY_GATEWAY_FEATURE, SESSION_SEAL_FEATURE, SESSION_SEAL_REQUIRED_FEATURE, TARGETS_FEATURE, SHUTDOWN_REASON_FEATURE, INPUT_RESUME_FEATURE, ERROR_CHANNEL_FEATURE, INPUT_CREDIT_FEATURE } from '../features.mjs';
 import { TARGET_NAME_RE } from '../host-backends.mjs';
 import { RpcChannel, RPC_FEATURE, RPC_VIRTUAL_FEATURE, RPC_MAX_MESSAGE_PREFIX, rpcProtocolFeature } from '../rpc.mjs';
 import { RpcCreditLink, rpcChannelOfCredit, rpcCreditId } from '../rpc-virtual.mjs';
@@ -46,7 +46,7 @@ import { HOST_KEY_PREFIX, HOST_KEY_SIG_PREFIX, findClientNonce, hostKeyProofMess
 import { checkKeyRequest } from '../key-options.mjs';
 import { resolveUsernamePattern, usernameAllowed } from './username.mjs';
 import { SHARES_FEATURE, createShareSession } from '../shares.mjs';
-import { allTaken, Fifo, InputGate, InputShare, INPUT_WINDOW, MAX_ON_ITS_WAY, MAX_WAITING_INPUT, NOT_KEPT_UP, OutputQueue, QUEUED_MESSAGE_COST, STREAM_WINDOW, TOO_MUCH_INPUT } from './flow.mjs';
+import { allTaken, Fifo, InputCredit, InputGate, InputShare, INPUT_WINDOW, MAX_ON_ITS_WAY, MAX_WAITING_INPUT, NOT_KEPT_UP, OutputQueue, QUEUED_MESSAGE_COST, STREAM_WINDOW, TOO_MUCH_INPUT } from './flow.mjs';
 import { ptyInput, ptyOutput } from './pty-io.mjs';
 
 export const STREAM_ANNOUNCE = 'stream-announce';
@@ -283,7 +283,10 @@ export function createConnectionFactory(cfg) {
       grant: authenticated?.grant ?? null,
     };
     /** @type {Map<number, any>} */
-    const channels = new Channels((n, stream) => countInput(n, stream));
+    const channels = new Channels((n, stream) => {
+      if (stream === control) credit?.waits(n);
+      countInput(n, stream);
+    });
     const live = { channels, fingerprint: () => state.fingerprint };
     liveConnections.add(live);
 
@@ -586,6 +589,8 @@ export function createConnectionFactory(cfg) {
     let inputHeld = 0;
     /** The part of it that is messages which are not handled yet. */
     let inboxHeld = 0;
+    /** For a client that keeps to `InputCredit` (#484). @type {InputCredit | null} */
+    let credit = null;
     const roomWaiters = [];
     /** `n` more bytes that came on `stream` wait, or (negative) no longer do: then the peer gets room for as many. */
     function countInput(n, stream) {
@@ -593,6 +598,8 @@ export function createConnectionFactory(cfg) {
       if (n > 0) { stream?.hold?.(n); return; }
       stream?.release?.(-n);
       if (inputHeld <= INPUT_WINDOW / 2) for (const go of roomWaiters.splice(0)) go();
+      const room = state.closed ? 0 : credit?.due();
+      if (room) void send(inputCredit({ bytes: room }));
     }
     /** After `size` more bytes: is this more than a peer that keeps to its windows can have waiting? There is one window for each data stream. */
     function isFlooded(size) {
@@ -697,6 +704,7 @@ export function createConnectionFactory(cfg) {
         if (inner === undefined) return;
         m = inner;
       }
+      if (m.type === MSG.SESSION_DATA) credit?.came(m.data?.byteLength ?? 0); // given back after it was handled, less what waits
       if (await handleRelay(m)) return;
       // Credit for a virtual-mode rpc channel (#191) is a GatewayCredit in a number space of its own; it is never the gateway's.
       if (m.type === MSG.GATEWAY_CREDIT && rpcChannelOfCredit(m.gateway_id) !== undefined) {
@@ -866,6 +874,9 @@ export function createConnectionFactory(cfg) {
         const features = hostFeatures(sealMode === cfg.sealSession ? cfg : { ...cfg, sealSession: sealMode }, { dataStreams });
         // UDP over datagrams only where this transport has them and the gateway serves (and allows) UDP.
         if (datagrams && gatewayDatagrams(cfg.gateway)) features.push(GATEWAY_DATAGRAM_FEATURE);
+        // #484: about this connection, so not a feature that a reverse host states over a bridge.
+        features.push(INPUT_CREDIT_FEATURE);
+        if (Array.isArray(m.features) && m.features.includes(INPUT_CREDIT_FEATURE)) credit = new InputCredit();
         let hostFingerprint;
         if (cfg.hostKey) {
           hostFingerprint = cfg.hostKey.fingerprint;

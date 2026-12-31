@@ -318,7 +318,7 @@ fn out(line: &str) {
 }
 
 fn note(line: &str) {
-    eprintln!("{line}");
+    say!("{line}");
 }
 
 // ── Arguments ───────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -355,7 +355,7 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
 
 async fn start(opts: Options) -> i32 {
     if !identity_policy().sealed_session {
-        eprintln!(
+        say!(
             "wsh objects: needs --sealed (wsh --sealed [--via RELAY] objects ...): the paths and values it carries are \
              what a relay must not see"
         );
@@ -365,14 +365,14 @@ async fn start(opts: Options) -> i32 {
     let plan = match Plan::new(&opts.op) {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("wsh objects: {e}");
+            say!("wsh objects: {e}");
             return 2;
         }
     };
     let resolved = match resolve_target(&opts.target, opts.port, opts.transport.as_deref()) {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("wsh objects: {e:#}");
+            say!("wsh objects: {e:#}");
             return 2;
         }
     };
@@ -386,7 +386,7 @@ async fn start(opts: Options) -> i32 {
     {
         Ok(c) => c,
         Err(e) => {
-            eprintln!(
+            say!(
                 "wsh objects: cannot connect to {}: {}",
                 redact_rendezvous(&resolved.url),
                 json_string(&format!("{e:#}"))
@@ -395,7 +395,7 @@ async fn start(opts: Options) -> i32 {
         }
     };
     if !client.session_sealed() {
-        eprintln!("wsh objects: the session is not sealed: refusing to carry objects over it");
+        say!("wsh objects: the session is not sealed: refusing to carry objects over it");
         let _ = client.disconnect().await;
         return 2;
     }
@@ -409,7 +409,7 @@ async fn start(opts: Options) -> i32 {
     {
         Ok(o) => o,
         Err(e) => {
-            eprintln!("{}", render_error_line(&e));
+            say!("{}", render_error_line(&e));
             let code = exit_code(&e);
             let _ = client.disconnect().await;
             return code;
@@ -418,11 +418,11 @@ async fn start(opts: Options) -> i32 {
     let code = match plan.execute(&objects).await {
         Ok(()) => 0,
         Err(Stop::Error(e)) => {
-            eprintln!("{}", render_error_line(&e));
+            say!("{}", render_error_line(&e));
             exit_code(&e)
         }
         Err(Stop::Usage(m)) => {
-            eprintln!("wsh objects: {m}");
+            say!("wsh objects: {m}");
             2
         }
     };

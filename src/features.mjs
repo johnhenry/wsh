@@ -62,6 +62,13 @@ export const SHUTDOWN_REASON_FEATURE = 'shutdown-reason';
 export const ERROR_CHANNEL_FEATURE = 'error-channel';
 
 /**
+ * Client and host feature (#484): the client sends only as much input as the host has room for, and the host says in `InputCredit` when there is more.
+ * So the host never has to stop reading, and a signal gets through while much input waits. Used when both state it at login (`Hello.features`,
+ * `ServerHello.features`); not over a relay bridge. The JS hosts and `wsh-server` do, and of the clients the Rust `wsh`.
+ */
+export const INPUT_CREDIT_FEATURE = 'input-credit';
+
+/**
  * Host feature (#155): this host seals the whole session end to end when asked (a signed `KeyExchange` for the
  * connection's session id, then every message but the keepalive as an `EncryptedFrame` on channel 0).
  */

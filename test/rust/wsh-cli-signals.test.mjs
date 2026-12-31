@@ -77,15 +77,18 @@ describe('signals end the Rust wsh (#471)', { skip: process.platform === 'win32'
   });
   after(() => { if (home) rmSync(home, { recursive: true, force: true }); });
 
-  /** `wsh` with `input` ('much', 'little') runs `command`, over a link of `rate` if there is one; `fn` gets it once the command has printed "ready". */
-  async function running(transport, input, command, fn, rate) {
+  /** `wsh` over `transport` ('ws', 'wt', 'sealed': ws and end-to-end encrypted) with `input` ('much', 'little') runs `command`, over a link of `rate` if there is one; `fn` gets it once the command has printed "ready". */
+  async function running(how, input, command, fn, rate) {
+    const sealed = how === 'sealed';
+    const transport = sealed ? 'ws' : how;
     const dir = mkdtempSync(path.join(home, 'server-'));
     mkdirSync(path.join(dir, '.wsh'), { mode: 0o700 });
     writeFileSync(path.join(dir, '.wsh', 'authorized_keys'), authorizedKeys, { mode: 0o600 });
     const cert = generateSelfSignedCertificate({});
     writeFileSync(path.join(dir, 'cert.pem'), cert.cert);
     writeFileSync(path.join(dir, 'key.pem'), cert.privKey, { mode: 0o600 });
-    const server = spawn(SERVER_BIN, ['--port', '0', '--cert', path.join(dir, 'cert.pem'), '--key', path.join(dir, 'key.pem')], { env: { ...process.env, HOME: dir, USERPROFILE: dir }, stdio: ['ignore', 'pipe', 'pipe'] });
+    if (sealed) writeFileSync(path.join(dir, '.wsh', 'config.toml'), `[server]\nhost_key = ${JSON.stringify(path.join(dir, '.wsh', 'host_key'))}\nseal_session = "offer"\n`);
+    const server = spawn(SERVER_BIN, ['--port', '0', ...(sealed ? ['--config', path.join(dir, '.wsh', 'config.toml')] : []), '--cert', path.join(dir, 'cert.pem'), '--key', path.join(dir, 'key.pem')], { env: { ...process.env, HOME: dir, USERPROFILE: dir }, stdio: ['ignore', 'pipe', 'pipe'] });
     let client; let stdin; let link;
     try {
       let port = await new Promise((resolve, reject) => {
@@ -96,7 +99,7 @@ describe('signals end the Rust wsh (#471)', { skip: process.platform === 'win32'
       });
       if (rate) { link = await limitedLink(transport, Number(port), rate); port = String(link.port); }
       stdin = input === 'much' ? openSync(path.join(home, 'much'), 'r') : null;
-      client = spawn(WSH_BIN, ['--accept-new-host-key', '-t', transport, ...(transport === 'wt' ? ['--cert-hash', cert.hashHex] : []), '-p', port, `${userInfo().username}@127.0.0.1`, command], {
+      client = spawn(WSH_BIN, ['--accept-new-host-key', ...(sealed ? ['--sealed'] : []), '-t', transport, ...(transport === 'wt' ? ['--cert-hash', cert.hashHex] : []), '-p', port, `${userInfo().username}@127.0.0.1`, command], {
         env: { PATH: process.env.PATH, HOME: home, USER: 'tester', TERM: 'xterm', SSL_CERT_FILE: path.join(dir, 'cert.pem') }, stdio: [stdin ?? 'pipe', 'pipe', 'pipe'],
       });
       const seen = { bytes: 0, last: '', stderr: '' };
@@ -128,11 +131,11 @@ describe('signals end the Rust wsh (#471)', { skip: process.platform === 'win32'
       });
     }
 
-    if (transport === 'ws') {
-      // Over WebTransport the client does not see how much room the host has.
+    const ways = transport === 'ws' ? ['ws', 'sealed'] : ['wt'];
+    for (const way of ways) {
       for (const [signal, status] of [['SIGTERM', 143], ['SIGINT', 130], ['SIGHUP', 129]]) {
-        it(`${transport}: one ${signal} reaches a command that does not read its input (#484)`, async () => {
-          await running(transport, 'much', 'echo ready; exec sleep 60', async ({ client, within, seen }) => {
+        it(`${way}: one ${signal} reaches a command that does not read its input (#484)`, async () => {
+          await running(way, 'much', 'echo ready; exec sleep 60', async ({ client, within, seen }) => {
             await sleep(1_000);
             client.kill(signal);
             assert.equal(await within(5_000), status, seen.stderr);
@@ -141,15 +144,15 @@ describe('signals end the Rust wsh (#471)', { skip: process.platform === 'win32'
         });
       }
 
-      it(`${transport}: a signal goes before the input that waits, and a command that ignores it still gets all of that (#484)`, async () => {
+      it(`${way}: a signal goes before the input that waits, and a command that ignores it still gets all of that (#484)`, async () => {
         const reader = (mode) => `exec '${process.execPath}' '${path.join(home, 'reader.mjs')}' 2000000 ${mode}`;
         await Promise.all([
-          running(transport, 'much', reader('handle'), async ({ client, within, seen }) => {
+          running(way, 'much', reader('handle'), async ({ client, within, seen }) => {
             client.kill('SIGTERM');
             assert.equal(await within(5_000), 7, seen.stderr);
             assert.ok(Number(/heard it after (\d+)/.exec(seen.last)[1]) < 6_000_000, seen.last);
           }),
-          running(transport, 'much', reader('ignore'), async ({ client, within, seen }) => {
+          running(way, 'much', reader('ignore'), async ({ client, within, seen }) => {
             client.kill('SIGTERM');
             assert.equal(await within(60_000), 0, seen.stderr);
             assert.match(seen.last, /read all 20000000/);

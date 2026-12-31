@@ -14,6 +14,57 @@ pub use webtransport::{CertPolicy, WebTransportSession};
 use wsh_core::error::{WshError, WshResult};
 use wsh_core::transport::{IdentifiedStream, TransportSession};
 
+/// The zone of an IPv6 address in a URL (`https://[fe80::1%25en0]:4422`, wsh #469). It says which interface the address is on, and means
+/// nothing to anybody else, so only this machine uses it, to connect; it is not in the URL that goes on, and so neither in what the host is
+/// told nor in the name its certificate is checked against. That is also what curl does.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Zoned {
+    /// The URL without the zone.
+    pub url: String,
+    /// The address with its zone, as the system reads it: `fe80::1%en0`.
+    pub address: String,
+    /// `[fe80::1%en0]:4422`, or without the port when the URL has none.
+    pub authority: String,
+}
+
+/// `None`: the host has no zone. The `%` can be written `%25`, as in a URL (RFC 6874), or as it is.
+pub(crate) fn zoned(url: &str) -> WshResult<Option<Zoned>> {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return Ok(None);
+    };
+    let (authority, tail) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    let Some((host, port)) = authority
+        .strip_prefix('[')
+        .and_then(|rest| rest.split_once(']'))
+    else {
+        return Ok(None);
+    };
+    let Some((ip, zone)) = host.split_once('%') else {
+        return Ok(None);
+    };
+    // `%25` alone is the interface with the number 25.
+    let zone = zone
+        .strip_prefix("25")
+        .filter(|zone| !zone.is_empty())
+        .unwrap_or(zone);
+    let bad = |why: &str| WshError::Transport(format!("invalid IPv6 address '{host}': {why}"));
+    if ip.parse::<std::net::Ipv6Addr>().is_err() {
+        return Err(bad("a zone needs an IPv6 address before the '%'"));
+    }
+    let fits = |c: char| c.is_ascii_alphanumeric() || "-._~".contains(c);
+    if zone.is_empty() || !zone.chars().all(fits) {
+        return Err(bad(
+            "the zone after the '%' is the name or the number of a network interface; \
+             use the number for a name with other characters than letters, digits and -._~",
+        ));
+    }
+    Ok(Some(Zoned {
+        url: format!("{scheme}://[{ip}]{port}{tail}"),
+        address: format!("{ip}%{zone}"),
+        authority: format!("[{ip}%{zone}]{port}"),
+    }))
+}
+
 /// Transport kind, inferred from the connection URL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportKind {
@@ -221,6 +272,12 @@ pub fn install_crypto_provider() {
     });
 }
 
+/// Print a line on stderr. One that takes nothing (closed, or on a full disk) is no reason to panic, as `eprintln!` would.
+fn say(line: &str) {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
+
 /// Connect to a wsh server, auto-selecting the transport from the URL scheme. A WebTransport
 /// server's certificate is validated against the system trust store ([`CertPolicy::SystemRoots`]).
 pub async fn auto_connect(url: &str) -> WshResult<AnyTransport> {
@@ -257,6 +314,57 @@ pub async fn auto_connect_with(url: &str, policy: &CertPolicy) -> WshResult<AnyT
 mod tests {
     use super::*;
     use crate::transport::webtransport::normalize_webtransport_url;
+
+    #[test]
+    fn a_zone_is_taken_out_of_the_url() {
+        for (url, without, address, authority) in [
+            (
+                "https://[fe80::1%25en0]:4422/a%20b?c",
+                "https://[fe80::1]:4422/a%20b?c",
+                "fe80::1%en0",
+                "[fe80::1%en0]:4422",
+            ),
+            (
+                "wss://[fe80::1%en0]",
+                "wss://[fe80::1]",
+                "fe80::1%en0",
+                "[fe80::1%en0]",
+            ),
+            (
+                "wss://[fe80::1%25]/",
+                "wss://[fe80::1]/",
+                "fe80::1%25",
+                "[fe80::1%25]",
+            ),
+            (
+                "wss://[fe80::1%2525]/",
+                "wss://[fe80::1]/",
+                "fe80::1%25",
+                "[fe80::1%25]",
+            ),
+        ] {
+            let found = zoned(url).unwrap().unwrap();
+            assert_eq!(
+                (&*found.url, &*found.address, &*found.authority),
+                (without, address, authority)
+            );
+        }
+        for url in [
+            "https://[fe80::1]:4422/%25en0",
+            "wss://host/[a%b]",
+            "wss://h%25x",
+        ] {
+            assert_eq!(zoned(url).unwrap(), None, "{url}");
+        }
+        for url in [
+            "wss://[fe80::1%]",
+            "wss://[fe80::1%a b]",
+            "wss://[fe80::1%a@b]",
+            "wss://[name%en0]",
+        ] {
+            assert!(zoned(url).is_err(), "{url}");
+        }
+    }
 
     #[test]
     fn install_crypto_provider_sets_a_process_default() {

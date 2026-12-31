@@ -67,7 +67,7 @@ const nextInt = (min = 0) => { const v = INTS[ints++ % INTS.length]; return v < 
  * Integer fields added after the released sides were recorded (#384). They get a fixed sample: drawing from the shared sequence would change
  * the sample of every later message, and the released sides, which are never re-recorded, could not be compared any more.
  */
-const ADDED_INTS = { 'AttachmentInfo.input_seq': 2 ** 32, 'Error.channel_id': 256 };
+const ADDED_INTS = { 'AttachmentInfo.input_seq': 2 ** 32, 'Error.channel_id': 256, 'InputCredit.bytes': 393216 };
 
 function sample(spec, type, depth = 0) {
   const arr = type.match(/^(.*)\[\]$/);
@@ -151,7 +151,10 @@ function withoutAdded(now, then, path, added) {
   return out;
 }
 
-/** The recorded encoder sides of an existing vector: kept when the JS side is regenerated. */
+/**
+ * The recorded encoder sides of an existing vector: kept when the JS side is regenerated. No released encoder ever wrote a message that is newer than the
+ * recording (InputCredit, #484): its released sides are written by hand, in the form those encoders had.
+ */
 const pick = (v) => (v ? Object.fromEntries(["rust", "rust_error", "rust_released", "js_released"].filter((k) => v[k] !== undefined).map((k) => [k, v[k]])) : {});
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {

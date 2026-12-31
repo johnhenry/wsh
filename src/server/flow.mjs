@@ -33,6 +33,28 @@ export const INPUT_WINDOW = 4 * 1024 * 1024;
 /** Most input that waits for one session, or from one connection: past it the client has not kept to its window, and is ended. */
 export const MAX_WAITING_INPUT = 32 * 1024 * 1024;
 export const TOO_MUCH_INPUT = 'too much input waits for the program';
+/** Room for a client that keeps to `InputCredit` (#484) is given back in steps of at least this: an eighth of the 3 MiB it starts with. */
+const INPUT_CREDIT_STEP = 3 * 1024 * 1024 / 8;
+/** What a `SessionData` costs such a client beside its bytes. */
+const INPUT_CREDIT_MESSAGE = 128;
+
+/** How much room such a client was given back. */
+export class InputCredit {
+  #came = 0;
+  #waits = 0;
+  #given = 0;
+  /** `bytes` more wait for a program, or (negative) no longer do. */
+  waits(bytes) { this.#waits += bytes; }
+  /** A `SessionData` with `bytes` of data came. */
+  came(bytes) { this.#came += bytes + INPUT_CREDIT_MESSAGE; }
+  /** What to give back now; 0: too little to tell. */
+  due() {
+    const room = this.#came - this.#waits - this.#given;
+    if (room < INPUT_CREDIT_STEP) return 0;
+    this.#given += room;
+    return room;
+  }
+}
 
 /** What a message costs beside its data. */
 const MESSAGE_COST = 128;

@@ -16,7 +16,7 @@ Part of the wsh reference. Back to the [README](../../README.md). Every export o
 - **MCP bridge** -- discover and invoke remote MCP tools through the control channel
 - **Session recording** -- own JSON schema (asciicast-v2-shaped, not a playable asciicast file -- see note below) recording and playback with seek/pause/resume
 - **Key management** -- IndexedDB storage with OPFS encrypted backup (PBKDF2 + AES-256-GCM)
-- **110 message types** -- handshake, channel, gateway, guest sharing, compression negotiation, copilot, policy, authorized-key management, and more. [`spec/message-matrix.md`](../../spec/message-matrix.md) says, for each, whether the JS host, JS client, Rust host and Rust client implement it (generated from the spec and the source; CI fails when it is stale), and [COMPATIBILITY.md](../../COMPATIBILITY.md) is the policy for changing the protocol without breaking a released peer
+- **111 message types** -- handshake, channel, gateway, guest sharing, compression negotiation, copilot, policy, authorized-key management, and more. [`spec/message-matrix.md`](../../spec/message-matrix.md) says, for each, whether the JS host, JS client, Rust host and Rust client implement it (generated from the spec and the source; CI fails when it is stale), and [COMPATIBILITY.md](../../COMPATIBILITY.md) is the policy for changing the protocol without breaking a released peer
 
 > **Session recording is asciicast-v2-shaped, but not an asciicast file.**
 > The JS `SessionRecorder.toJSON()` export borrows asciicast v2's vocabulary --
@@ -96,7 +96,7 @@ server implementations can speak the same framing.
 
 | Export | Description |
 |--------|-------------|
-| `MSG` | 110 message type constants (hex opcodes) |
+| `MSG` | 111 message type constants (hex opcodes) |
 | `CHANNEL_KIND` | Channel types: `pty`, `exec`, `meta`, `file`, `tcp`, `udp`, `job`, `rpc` |
 | `AUTH_METHOD` | Auth methods: `pubkey`, `password` |
 | `cborEncode` / `cborDecode` / `cborDecodePrefix` / `CborError` | CBOR codec (maps, arrays, strings, ints, bytes, bools, null, floats). The decoder is strict: one canonical item, lengths within the buffer, no tags, indefinite lengths or duplicate keys (see COMPATIBILITY.md rule 7) |
@@ -221,6 +221,7 @@ Every message of the protocol, in opcode order. A message being defined does not
 | shares | ShareReply | 0xaa | `shareReply` | - | yes | - | - | yes | The client's answer to one ShareRequest. |
 | targets | ListTargets | 0xab | `listTargets` | `client.listTargets()` | yes | yes | yes | yes | Sent by the client to a host that listed "targets" to ask which execution targets it may use. |
 | targets | TargetList | 0xac | `targetList` | - | yes | yes | - | yes | The host's answer to ListTargets: the targets the caller is allowed on (the host decides what to reveal per key), in the host's order. |
+| targets | InputCredit | 0xad | `inputCredit` | - | yes | - | yes | yes | Flow control for the input of a client (feature "input-credit"), sent by the host: the client may send `bytes` more of SessionData on this connection, whatever the channels. |
 
 <!-- wire-table:end -->
 

@@ -38,16 +38,18 @@ after(() => {
 
 describe('the Rust server ends the gateway connections of a key that expires (#297)', () => {
   let home; let proc; let url; let echo; let echoPort; const keys = {}; const clients = []; const logs = [];
-  let at;
+  // Keys that expire after so many seconds. The first one that is long enough for this machine to log in and open two connections is used (#431).
+  const SOON = [10, 40, 120]; const expiry = new Map();
   before(async () => {
-    at = (Math.floor(Date.now() / 1000) + 10) * 1000; // whole seconds; far enough for a login and two connections
+    const now = Math.floor(Date.now() / 1000);
+    for (const s of SOON) expiry.set(`soon${s}`, (now + s) * 1000);
     echo = net.createServer((c) => { c.on('data', (d) => c.write(Buffer.concat([Buffer.from('echo:'), d]))); c.on('error', () => {}); });
     await new Promise((r) => echo.listen(0, '127.0.0.1', r));
     echoPort = echo.address().port;
     home = mkdtempSync(path.join(tmpdir(), 'wsh-expiry-rust-'));
     mkdirSync(path.join(home, '.wsh'));
     const lines = [];
-    for (const [name, extra] of [['soon', `expires="${new Date(at).toISOString().replace(/\.\d+Z$/, 'Z')}" `], ['forever', '']]) {
+    for (const [name, extra] of [...[...expiry].map(([n, at]) => [n, `expires="${new Date(at).toISOString().replace(/\.\d+Z$/, 'Z')}" `]), ['forever', '']]) {
       keys[name] = await generateKeyPair(true);
       lines.push(`${extra}${await exportPublicKeySSH(keys[name].publicKey)} ${name}@test`);
     }
@@ -85,13 +87,21 @@ describe('the Rust server ends the gateway connections of a key that expires (#2
   }
 
   it('closes the open connections with the reason, stops the listener, and leaves another key alone', async () => {
-    const soon = await login('soon'); const forever = await login('forever');
-    await openEcho(soon, 1); await openEcho(soon, 2); await openEcho(forever, 1);
-    const handle = await soon.listenTcp(0, { onConnection() {} });
-    assert.equal(await refusedConnect(handle.port), false, 'listening');
+    const forever = await login('forever'); await openEcho(forever, 1);
+    let soon; let handle; let at;
+    for (const [name, when] of expiry) {
+      at = when;
+      try {
+        soon = await login(name);
+        await openEcho(soon, 1); await openEcho(soon, 2);
+        handle = await soon.listenTcp(0, { onConnection() {} });
+        assert.equal(await refusedConnect(handle.port), false, 'listening');
+        if (Date.now() < at) break;
+      } catch (e) { if (Date.now() < at) throw e; }
+    }
     assert.ok(Date.now() < at, 'everything above happened before the expiry');
     for (const id of [1, 2]) {
-      await until(() => closes(soon.inbox, id).length >= 2, `the two closes of ${id}`, 15_000);
+      await until(() => closes(soon.inbox, id).length >= 2, `the two closes of ${id}`, at - Date.now() + 15_000);
       const [first, second] = closes(soon.inbox, id);
       assert.equal(first.reason, 'key expired');
       assert.equal(second.reason, 'discarded');
