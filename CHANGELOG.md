@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- Rust: on Linux, an upload to `wsh-server` that replaces a file keeps the flags set with `chattr`, such as `d` and `A` (#466). Such a file is now written as the data arrives, unless a new file in that folder gets the same flags, so an upload that is cut off damages it. `m` is still lost.
+- Rust: when the folder of an upload is moved away meanwhile, `wsh-server` still removes the temporary file (#466). It stayed in the moved folder, and nothing was logged. The upload itself fails, as before.
 ### Added
 
 - Rust: `wsh` takes an IPv6 address with a zone, `wsh user@fe80::1%en0` (#469). A link-local address needs it to say which network interface it is on. In a URL it is `https://[fe80::1%25en0]:4422`; `%en0` works there too. The zone is only used to connect. Over WebSocket the certificate has to name the address without it. Over WebTransport the certificate has to be pinned with `--cert-hash`; without that, `wsh` uses WebSocket. In `known_hosts` the address has its zone. In `wsh-client`, `WshClient::connect` takes such URLs.
