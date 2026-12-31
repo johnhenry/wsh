@@ -146,6 +146,9 @@ mod tests {
             Some(step as u32)
         );
         assert_eq!(given.due(INPUT_CREDIT_WINDOW - INPUT_CREDIT_STEP), None);
-        assert_eq!(given.due(0), Some((INPUT_CREDIT_WINDOW + INPUT_CREDIT_MESSAGE - step) as u32));
+        assert_eq!(
+            given.due(0),
+            Some((INPUT_CREDIT_WINDOW + INPUT_CREDIT_MESSAGE - step) as u32)
+        );
     }
 }

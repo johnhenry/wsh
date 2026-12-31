@@ -2278,9 +2278,11 @@ impl WshClient {
                 _ => return Err(WshError::InvalidMessage("expected SERVER_HELLO".into())),
             };
         gateway_credit_on(&self.gateway, &advertised_features);
-        self.gateway
-            .input
-            .limit(advertised_features.iter().any(|f| f == INPUT_CREDIT_FEATURE));
+        self.gateway.input.limit(
+            advertised_features
+                .iter()
+                .any(|f| f == INPUT_CREDIT_FEATURE),
+        );
         // Both ends must state `gateway-lossless-close` (wsh #286).
         self.gateway.set_lossless(
             config.lossless_close
@@ -5395,7 +5397,10 @@ mod tests {
         for _ in 0..4 {
             let data = vec![0; piece];
             action_tx
-                .send(ControlAction::Data { channel_id: 1, data })
+                .send(ControlAction::Data {
+                    channel_id: 1,
+                    data,
+                })
                 .await
                 .unwrap();
         }
@@ -5406,7 +5411,10 @@ mod tests {
         time::sleep(Duration::from_secs(1)).await;
         let signal = "TERM".to_string();
         signal_tx
-            .send(ControlAction::Signal { channel_id: 1, signal })
+            .send(ControlAction::Signal {
+                channel_id: 1,
+                signal,
+            })
             .await
             .unwrap();
         time::sleep(Duration::from_secs(1)).await;
