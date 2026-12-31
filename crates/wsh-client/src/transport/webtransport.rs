@@ -745,7 +745,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_addresses_of_a_url_are_its_literal_or_what_the_name_resolves_to() {
-        let of = |url: &'static str| addresses_of(url);
+        let of = |url: &'static str| addresses_of(url, None);
         assert_eq!(
             of("https://192.0.2.7/wsh").await.unwrap(),
             ["192.0.2.7:443".parse().unwrap()]
