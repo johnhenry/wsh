@@ -53,6 +53,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, info, warn};
 use wsh_client::e2e::{E2eResponder, InitiatorAuth};
 use wsh_client::seal_gate::{SealGate, SESSION_SEAL_FEATURE, SESSION_SEAL_REQUIRED_FEATURE};
+use wsh_core::input_credit::INPUT_CREDIT_FEATURE;
 use wsh_core::keys::{load_authorized_keys, AuthorizedKey};
 use wsh_core::messages::*;
 use wsh_core::qmux::ErrorCode;
@@ -164,6 +165,21 @@ struct ConnectionContext {
     hears_shutdown: bool,
     /// It takes `Error.channel_id`.
     hears_channel: bool,
+}
+
+/// How many bytes of input the message brings, if it is one that costs the client room (`InputCredit`).
+fn input_bytes(envelope: &Envelope) -> Option<usize> {
+    match &envelope.payload {
+        Payload::SessionData(p) => Some(p.data.len()),
+        _ => None,
+    }
+}
+
+fn input_credit(bytes: u32) -> Envelope {
+    Envelope {
+        msg_type: MsgType::InputCredit,
+        payload: Payload::InputCredit(InputCreditPayload { bytes }),
+    }
 }
 
 fn states(hello: &HelloPayload, feature: &str) -> bool {
@@ -1076,6 +1092,10 @@ impl WshServer {
                     }))
                 });
 
+                if states(&hello, INPUT_CREDIT_FEATURE) {
+                    ctx.input.give_credit();
+                }
+
                 // Session message loop
                 let result = ended
                     .or(self.session_loop_quic(
@@ -1964,6 +1984,19 @@ impl WshServer {
                     }
                 }
 
+                bytes = input.credit_due() => {
+                    let frame = match frame_encode(&input_credit(bytes)) {
+                        Ok(f) => f,
+                        Err(e) => break 'session Err(e),
+                    };
+                    let write = write_control(&qmux, &seal, CONTROL_STREAM_ID, frame);
+                    match write_while_serving(write, &mut conn.ws_stream, &mut outbound_rx, &qmux, &ended).await {
+                        Ok(true) => {}
+                        Ok(false) => break 'session Ok(()),
+                        Err(e) => break 'session Err(e),
+                    }
+                }
+
                 // Outbound QMux record bytes (handshake/window-update/data
                 // frames the connection wants to send) -- pump them to the
                 // real WebSocket.
@@ -2341,6 +2374,9 @@ impl WshServer {
                                                                 hears_shutdown: hears_shutdown(&hello),
                                                                 hears_channel: hears_channel(&hello),
                                                 });
+                                                if states(&hello, INPUT_CREDIT_FEATURE) {
+                                                    input.give_credit();
+                                                }
                                                 rpc_sessions.set_user(&result.username);
                                                 // A sealed session (#155): from here the key exchange for this connection's
                                                 // session id is answered by the gate, which holds the host key and the login
@@ -2393,10 +2429,12 @@ impl WshServer {
                                         if matches!(envelope.msg_type, MsgType::ReverseRegister) {
                                             conn.notice_its_loss_sooner();
                                         }
-                                        match self
-                                            .dispatch_message(envelope, ctx_ref)
-                                            .await
-                                        {
+                                        let brought = input_bytes(&envelope);
+                                        let handled = self.dispatch_message(envelope, ctx_ref).await;
+                                        if let Some(bytes) = brought {
+                                            input.dealt_with(bytes);
+                                        }
+                                        match handled {
                                             Ok(Some(response)) => {
                                                 let frame = match frame_encode(&response) {
                                                     Ok(f) => f,
@@ -2774,7 +2812,15 @@ impl WshServer {
                     }
                 }
 
-                // While too much input waits nothing is read, and QUIC's own flow control holds the client up.
+                bytes = input.credit_due() => {
+                    let frame = frame_encode(&input_credit(bytes))?;
+                    send.write_all(&frame)
+                        .await
+                        .map_err(|e| WshError::Transport(format!("WebTransport write: {e}")))?;
+                }
+
+                // While too much input waits nothing is read, and QUIC's own flow control holds the client up. One that keeps to
+                // `InputCredit` does not come to that, and its signals are heard (wsh #484).
                 frame_result = async {
                     tokio::select! {
                         () = input.room() => frames.next(recv).await,
@@ -2785,7 +2831,12 @@ impl WshServer {
                     match frame_result {
                         Ok(data) => {
                             let envelope = decode_envelope(&data)?;
-                            if let Some(response) = self.dispatch_message(envelope, ctx).await? {
+                            let brought = input_bytes(&envelope);
+                            let response = self.dispatch_message(envelope, ctx).await?;
+                            if let Some(bytes) = brought {
+                                input.dealt_with(bytes);
+                            }
+                            if let Some(response) = response {
                                 let frame = frame_encode(&response)?;
                                 send.write_all(&frame)
                                     .await
@@ -2995,6 +3046,8 @@ impl WshServer {
             // `writer_id` on Open / Attach / Resume, answered with `input_seq`
             // (wsh #384): input lost with a connection can be sent again.
             "input-resume".to_string(),
+            // `InputCredit` (wsh #484): used only when the client lists it too.
+            INPUT_CREDIT_FEATURE.to_string(),
         ];
         if self.gateway_enabled {
             features.push("gateway".to_string());
@@ -5821,6 +5874,8 @@ mod wisp_reverse_connect_e2e_tests {
                                         }
                                     }
                                 }
+                                // Such as a ping of the relay.
+                                Some(Ok(m)) if !m.is_close() => {}
                                 _ => break,
                             }
                         }
@@ -6043,11 +6098,17 @@ mod wisp_reverse_connect_e2e_tests {
             .await
             .unwrap();
 
-        let reply = tokio::time::timeout(std::time::Duration::from_secs(5), client_ws.next())
+        let reply = async {
+            loop {
+                match client_ws.next().await.expect("stream not closed") {
+                    Ok(WsMessage::Ping(_)) => {}
+                    other => return other.expect("no ws error"),
+                }
+            }
+        };
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(5), reply)
             .await
-            .expect("reply within timeout")
-            .expect("stream not closed")
-            .expect("no ws error");
+            .expect("reply within timeout");
 
         let WsMessage::Binary(reply_bytes) = reply else {
             panic!("expected binary reply, got {reply:?}");

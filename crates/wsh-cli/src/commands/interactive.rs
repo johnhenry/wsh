@@ -83,7 +83,7 @@ pub async fn run_session_with(session: Arc<WshSession>, label: Option<&str>) -> 
     });
 
     if let Some(label) = label {
-        eprintln!("Connected to {label}. Press Ctrl+] to exit.\r");
+        say!("Connected to {label}. Press Ctrl+] to exit.\r");
     }
 
     let mut stdout = std::io::stdout();
@@ -127,7 +127,7 @@ pub async fn run_session_with(session: Arc<WshSession>, label: Option<&str>) -> 
     let _ = input_handle.await;
     let _ = session.close().await;
     if let Some(label) = label {
-        eprintln!("\r\nConnection to {label} closed.");
+        say!("\r\nConnection to {label} closed.");
     }
 
     Ok(())

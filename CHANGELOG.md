@@ -8,7 +8,23 @@
 
 ### Added
 
+- Rust: `wsh` takes an IPv6 address with a zone, `wsh user@fe80::1%en0` (#469). A link-local address needs it to say which network interface it is on. In a URL it is `https://[fe80::1%25en0]:4422`; `%en0` works there too. The zone is only used to connect. Over WebSocket the certificate has to name the address without it. Over WebTransport the certificate has to be pinned with `--cert-hash`; without that, `wsh` uses WebSocket. In `known_hosts` the address has its zone. In `wsh-client`, `WshClient::connect` takes such URLs.
 - The command `wsh-http-fetch` (#356): `wsh-http-fetch --allow api.example:443 wss://host` makes the HTTP requests that a host asks for over `http-fetch`, from your computer, under the rules you give. It is `createHttpFetchOperator` without writing code.
+
+### Changed
+
+- Rust: `wsh` and `wsh-server` warn at the start about a destination rule that can never match (#358), such as `*:443` in `--relay-gateway-allow`, `--dynamic-allow` or `[gateway] allowed_destinations`. Such a rule was accepted, and still is, but every connection was refused without a word on why. `*` takes no port: name the hosts, or write `*` alone.
+
+### Fixed
+
+- `wsh-mcp`, and Rust `wsh mcp`: requests that arrive while it ends because the host is gone are answered with `-32603` (#512). Some got no answer: those it had not looked at yet, and those whose answer still waited because the client had not read the ones before. It now goes on answering until nothing came for 50 ms, for 2 s at most, and waits up to 1 s for a client that reads slowly. A request that arrives in the instant it exits can still go without an answer; the client sees the process end.
+- `wsh-mcp`: when the connection was lost again while the messages held during a reconnect were being delivered, it never tried again and left everything after that unanswered (#512). It reconnects now.
+- Rust: on Linux, an upload to `wsh-server` that replaces a file keeps the flags set with `chattr`, such as `d` and `A` (#466). Such a file is now written as the data arrives, unless a new file in that folder gets the same flags, so an upload that is cut off damages it. `m` is still lost.
+- Rust: when the folder of an upload is moved away meanwhile, `wsh-server` still removes the temporary file (#466). It stayed in the moved folder, and nothing was logged. The upload itself fails, as before.
+- Rust: `wsh scp` and `wsh ls` take an IPv6 address in brackets, `wsh scp file 'user@[::1]:/path'` (#470). Without brackets the error says to add them. A local file whose name begins with such an address needs `./` in front, such as `./::1:x`.
+- Rust: no message of `wsh` or `wsh-client` ends the program any more when stderr cannot be written, such as on a full disk or when the reader of a pipe has gone (#428). `wsh` aborted with 134 in port forwarding, `scp`, `sftp`, `objects`, `mcp`, `pipe-relay`, `connect`, with `--share`, after a usage error and with the warnings about an unchecked certificate.
+- Rust: one signal for `wsh host command` now also reaches a command that reads no input over WebTransport, and on a sealed connection (#484), so `timeout 5 wsh host 'sleep 300' < bigfile` ends. The host tells `wsh` how much input it has room for (new message `InputCredit`, used when both ends state the feature `input-credit`), and `wsh` sends no more than that. Both ends have to have this version; with an older one all is as before. Not through a relay to a reverse host. The JavaScript client does not use it yet.
+- Rust: over WebSocket, `wsh` and `wsh-client` no longer give up a host while one large message comes in over a very slow link (#485). Such a message, for example 1 MiB at 200 kbit/s, takes longer than the 30 to 40 s that a silent host is given, and only whole messages counted. Now every part that arrives counts. A silent host behind a relay is still not noticed, because it is the relay that answers.
 
 ## 0.75.1 / Rust `rust-v0.42.0` (2026-12-30)
 

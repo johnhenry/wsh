@@ -88,9 +88,9 @@ async function copyingRelay() {
   return relay;
 }
 
-async function pageHost(h, relay, { sealSession, endpoints, logs = [] } = {}) {
+async function pageHost(h, relay, { sealSession, endpoints, exec = async () => 0, logs = [] } = {}) {
   const host = createMemoryHost({
-    auth: { authorizedKeys: h.pub }, exec: async () => 0, hostKey: true, dataStreams: false, requireChannelBinding: true, sealSession,
+    auth: { authorizedKeys: h.pub }, exec, hostKey: true, dataStreams: false, requireChannelBinding: true, sealSession,
     endpoints: endpoints ?? { [ENDPOINT]: (d) => { d.readable.pipeTo(d.writable).catch(() => {}); }, probe: (d) => { counters.probe += 1; d.destroy(); } },
     onLog: (l) => logs.push(l),
   });
@@ -159,6 +159,31 @@ describe('a sealed session through a pipe relay that copies bytes', () => {
     const echoed = await roundTrip(f.port, payload);
     assert.equal(crypto.createHash('sha256').update(echoed).digest('hex'), crypto.createHash('sha256').update(payload).digest('hex'));
   });
+
+  for (const sealed of [true, false]) {
+    it(`${sealed ? 'SEALED' : 'control: UNSEALED'}: one signal reaches a command that takes no input while 20 MB of it wait (#484)`, { skip: process.platform === 'win32' && 'POSIX signals' }, async () => {
+      const h = makeHome(); const relay = await copyingRelay();
+      const exec = (_command, io) => new Promise((resolve) => {
+        io.onInput(() => new Promise(() => {}));
+        io.onSignal((name) => resolve(name.endsWith('TERM') ? 143 : 1));
+        void io.write('ready\n');
+      });
+      const { id } = await pageHost(h, relay, { sealSession: 'offer', exec });
+      const proc = spawn(WSH_BIN, ['--accept-new-host-key', '--via', `${relay.url}/r/${id}`, ...(sealed ? ['--sealed'] : []), 'alice@tab.example', 'wait'], { env: cleanEnv(h.home), stdio: ['pipe', 'pipe', 'pipe'] });
+      procs.push(proc);
+      let err = '';
+      proc.stderr.on('data', (d) => { err += d; });
+      proc.stdin.on('error', () => {});
+      const ended = new Promise((r) => { proc.once('exit', (code, signal) => r(code ?? signal)); });
+      await Promise.race([new Promise((r) => { proc.stdout.once('data', r); }), ended.then((how) => assert.fail(`wsh ended first (${how}): ${err}`))]);
+      proc.stdin.write(Buffer.alloc(20_000_000));
+      await sleep(1_500);
+      proc.kill('SIGTERM');
+      const how = await Promise.race([ended, sleep(5_000).then(() => 'still there')]);
+      assert.equal(how, 143, err);
+      assert.match(err, /remote command exited with code/, 'by the host, not by giving up');
+    });
+  }
 
   it('a flipped bit in a frame closes the session: nothing is delivered, the host says why, and `-N` exits instead of waiting', async () => {
     const h = makeHome(); const relay = await copyingRelay(); const logs = [];

@@ -896,6 +896,8 @@ pub(crate) struct GatewayHub {
     next_id: AtomicU32,
     budget: AtomicUsize,
     state: Mutex<HubState>,
+    /// How much input the host has room for (wsh #484).
+    pub(crate) input: wsh_core::input_credit::InputRoom,
     /// Folders this client offers to the host (#159): the hub already holds the connection's
     /// outgoing sender and is told when the connection ends, which is all shares need.
     pub(crate) shares: crate::share::ShareHub,
@@ -932,6 +934,7 @@ impl GatewayHub {
             next_id: AtomicU32::new(1),
             budget: AtomicUsize::new(0),
             state: Mutex::new(HubState::default()),
+            input: Default::default(),
             shares: crate::share::ShareHub::new(out.clone()),
             shutdown_reason: Mutex::new(None),
             bridge: Mutex::new(None),
@@ -941,6 +944,8 @@ impl GatewayHub {
 
     /// The connection is now a bridge to the host behind the relay (wsh #350).
     pub(crate) fn set_bridge(&self, bridge: Bridge) {
+        // What this client sends from here on is for the host behind the relay.
+        self.input.limit(false);
         *self.bridge.lock().expect("hub") = Some(bridge);
     }
 

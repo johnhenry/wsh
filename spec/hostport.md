@@ -51,7 +51,7 @@ requires a port unless it says otherwise: a grant that leaves a port out by mist
 
 **Texts a `gateway-rule` accepts and gives no meaning.** That parser predates this document and refuses nothing it used to
 accept. Where the text is no pattern of the grammar (`a.*.example.com`, `**.example.com`) and for `*:PORT`, it reads a host
-literally named so, which no request names: the rule matches nothing. White space around a rule (Unicode `White_Space`, so not
+literally named so, which no request names: the rule matches nothing. `wsh` and `wsh-server` accept it and say so in a warning when they start. White space around a rule (Unicode `White_Space`, so not
 U+FEFF) is taken off; white space or U+FEFF anywhere else makes such a text of a host (`[ ::1 ]:443`), and no address of a CIDR
 block, which is refused. A reader may refuse all of these where the rules are options of a program, as the operator of
 [`http-fetch`](fetch-form.md) does. For "any host at one port" in this class, write a CIDR

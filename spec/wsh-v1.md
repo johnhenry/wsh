@@ -19,7 +19,7 @@
 - **Version**: `wsh-v1`
 - **Wire format**: CBOR
 - **Framing**: length prefixed be32
-- **Total message types**: 110
+- **Total message types**: 111
 
 ## Enums
 
@@ -183,6 +183,7 @@ Type: `string`
 | `0xaa` | ShareReply | shares |
 | `0xab` | ListTargets | targets |
 | `0xac` | TargetList | targets |
+| `0xad` | InputCredit | targets |
 
 ## Message Details
 
@@ -1501,6 +1502,16 @@ Category: **targets**
 | Field | Type | Required | Default |
 |-------|------|----------|---------|
 | `targets` | `TargetInfo[]` | yes | — |
+
+### InputCredit (`0xad`)
+
+Category: **targets**
+
+> >
+
+| Field | Type | Required | Default |
+|-------|------|----------|---------|
+| `bytes` | `u32` | yes | — |
 
 ## Nested Types
 

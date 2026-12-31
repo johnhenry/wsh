@@ -676,4 +676,11 @@ describe('wsh -R PORT (no destination): a reverse dynamic forward, SOCKS5 answer
       assert.match(r.stderr, re, args.join(' '));
     }
   });
+
+  it('a --dynamic-allow rule that can never match (`*:443`) is accepted with a warning (#358)', async () => {
+    const { fwd } = await world(['*:443', '127.0.0.1']);
+    assert.match(fwd.stderr(), /warning: --dynamic-allow \*:443: .*matches nothing/);
+    assert.doesNotMatch(fwd.stderr(), /--dynamic-allow 127/);
+    await fwd.stop();
+  });
 });

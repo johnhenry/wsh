@@ -347,6 +347,55 @@ describe('wsh-mcp: an MCP client reaches an MCP server behind a wsh host (#127)'
     assert.equal(out.length, 1, 'answered once');
   });
 
+  it('every request that is sent before it exits because the host is gone gets one answer, also when the client reads late (#512)', async () => {
+    const { server, url } = await nodeHost();
+    const b = bridge(['--identity', identity, '--user', 'alice', '--no-reconnect', url]);
+    await b.initialize();
+    b.proc.stdout.pause();
+    const last = 20_000;
+    let burst = '';
+    for (let id = 2; id <= last; id++) burst += `${JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'wait', arguments: { ms: 60_000 } } })}\n`;
+    const closed = server.close();
+    b.proc.stdin.on('error', () => {});
+    b.send(burst.trimEnd());
+    await sleep(300);
+    b.proc.stdout.resume();
+    await closed;
+    assert.equal((await b.exited).code, 1);
+    const answers = new Map();
+    for (const l of b.lines) { const { id } = JSON.parse(l); answers.set(id, (answers.get(id) ?? 0) + 1); }
+    const wrong = []; for (let id = 1; id <= last; id++) if (answers.get(id) !== 1) wrong.push([id, answers.get(id) ?? 0]);
+    assert.deepEqual(wrong.slice(0, 5), [], `${wrong.length} of ${last} were not answered once`);
+  });
+
+  it('a connection that is lost again while the held messages are delivered is re-made again (#512)', async () => {
+    const { runMcpStdioBridge } = await import('../src/mcp-stdio.mjs');
+    const { RpcChannel } = await import('../src/rpc.mjs');
+    const { PassThrough } = await import('node:stream');
+    const input = new PassThrough(); const out = []; const clients = [];
+    const clientFactory = () => {
+      const client = {
+        onClose: null, connect: async () => {}, hasFeature: () => true, serverFeatures: [], disconnect: async () => {},
+        openRpc: async () => new RpcChannel({ write: async () => {}, close: async () => {} }),
+      };
+      clients.push(client);
+      return client;
+    };
+    let notes = '';
+    // The second connection ends just as the bridge begins to use it.
+    const errorOutput = { write(s) { notes += s; if (/: reconnected/.test(s) && clients.length === 2) clients[1].onClose(); } };
+    const run = runMcpStdioBridge({ url: 'ws://127.0.0.1:1', username: 'alice', signer: {}, reconnect: { attempts: 2, delayMs: 5 }, input, output: { write: (s) => out.push(JSON.parse(s)) }, errorOutput, clientFactory });
+    await until(() => clients[0]?.onClose, 'the first connection');
+    await sleep(20);
+    clients[0].onClose();
+    input.write(`${JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'tools/list' })}\n`);
+    await until(() => clients.length === 3 && (notes.match(/: reconnected/g) ?? []).length === 2, 'the third connection');
+    await until(() => out.length === 1, 'an answer');
+    assert.deepEqual([out[0].id, out[0].error.code], [7, -32603]);
+    input.end();
+    assert.equal(await run, 0);
+  });
+
   it('the client closing stdin ends the bridge with 0, and a signal ends it cleanly', async () => {
     const { url } = await nodeHost();
     const a = bridge(['--identity', identity, '--user', 'alice', url]);

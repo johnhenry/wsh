@@ -26,12 +26,23 @@ pub enum Endpoint {
 
 /// Parse an endpoint string. Remote endpoints use `[user@]host:path` syntax.
 pub fn parse_endpoint(s: &str) -> Result<Endpoint> {
+    if let Some(address) = bare_ipv6_host(s) {
+        anyhow::bail!(
+            "in '{s}' it is not clear where the IPv6 address ends: put it in brackets, such as \
+             [{address}]:path (for a local file, write ./ before the name)"
+        );
+    }
+    let host = s.split_once("@[").map_or(s, |(_, host)| host);
+    let host = host.trim_start_matches('[').strip_suffix(']');
+    if host.is_some_and(is_ipv6) {
+        anyhow::bail!("no path in '{s}': write {s}:path");
+    }
     // Look for the colon that separates host from path, but skip Windows drive letters
     // (e.g., C:\path) by requiring that the part before the colon contains no path separators
     // AND isn't itself a single drive-letter character (a bare "C" is never a valid host
     // either, so treating a single alphabetic char before ':' as local is unambiguous --
     // this check was previously missing here, so `C:\Users\...` parsed as remote host "C").
-    if let Some(colon_pos) = s.find(':') {
+    if let Some(colon_pos) = colon_after_brackets(s).or_else(|| s.find(':')) {
         let before = &s[..colon_pos];
         let is_drive_letter =
             before.len() == 1 && before.chars().next().unwrap().is_ascii_alphabetic();
@@ -58,6 +69,41 @@ pub fn parse_endpoint(s: &str) -> Result<Endpoint> {
     }
 
     Ok(Endpoint::Local(PathBuf::from(s)))
+}
+
+/// The colon after `[address]` or `user@[address]`.
+fn colon_after_brackets(s: &str) -> Option<usize> {
+    let open = if s.starts_with('[') {
+        0
+    } else {
+        s.find("@[")? + 1
+    };
+    // Something other than a user is before it, such as a path or another host.
+    if s[..open].contains([':', '/', '\\']) {
+        return None;
+    }
+    let close = open + s[open..].find(']')?;
+    s[close + 1..].starts_with(':').then_some(close + 1)
+}
+
+/// The IPv6 address without brackets at the start of `[user@]address:path`, or alone.
+fn bare_ipv6_host(s: &str) -> Option<&str> {
+    let s = s.split('/').next()?;
+    let host = match s.split_once('@') {
+        Some((user, host)) if !user.contains(':') => host,
+        _ => s,
+    };
+    let ends = host.match_indices(':').map(|(i, _)| i);
+    ends.chain([host.len()])
+        .map(|end| &host[..end])
+        .filter(|address| is_ipv6(address))
+        .last()
+}
+
+/// An IPv6 address, with or without a zone (`fe80::1%en0`).
+fn is_ipv6(host: &str) -> bool {
+    let (address, zone) = host.split_once('%').unwrap_or((host, ""));
+    address.parse::<std::net::Ipv6Addr>().is_ok() && !zone.contains(':')
 }
 
 /// Get the current system username.
@@ -256,11 +302,17 @@ fn resolve_target_direct(
     }
     let (user, mut host) = parse_target(target)?;
     // An IPv6 address without the brackets that a URL needs.
-    if host.parse::<std::net::Ipv6Addr>().is_ok() {
+    if is_ipv6(&host) {
         host = format!("[{host}]");
     }
     let transport = transport.map(ToString::to_string);
-    let mut urls = connection_urls(&host, port, transport.as_deref())?;
+    // The `%` before the zone of an IPv6 address has to be escaped in a URL.
+    let in_url = if host.starts_with('[') {
+        host.replacen('%', "%25", 1)
+    } else {
+        host.clone()
+    };
+    let mut urls = connection_urls(&in_url, port, transport.as_deref())?;
     let url = urls.remove(0);
     Ok(ResolvedTarget {
         user,
@@ -640,6 +692,7 @@ fn relay_gateway_from_policy(
         },
     };
     gateway.validate().map_err(|why| anyhow::anyhow!(why))?;
+    gateway.warn_about_rules();
     Ok(Some(gateway))
 }
 
@@ -702,8 +755,8 @@ pub async fn connect_checked(
     if let Err(wsh_client::WshError::HostKeyUnknown { fingerprint, .. }) = &result {
         let fingerprint = fingerprint.clone();
         if std::io::stdin().is_terminal() && std::io::stderr().is_terminal() {
-            eprintln!("The authenticity of host '{host}' cannot be established.");
-            eprintln!("Host key fingerprint (SHA-256, proven by the host) is {fingerprint}.");
+            say!("The authenticity of host '{host}' cannot be established.");
+            say!("Host key fingerprint (SHA-256, proven by the host) is {fingerprint}.");
             let yes = dialoguer::Confirm::new()
                 .with_prompt("Are you sure you want to continue connecting?")
                 .default(false)
@@ -731,7 +784,7 @@ pub async fn connect_checked(
             None => {
                 // A terminal gets told; a script keeps a quiet stderr (it has --require-host-key).
                 if std::io::stderr().is_terminal() {
-                    eprintln!(
+                    say!(
                         "Warning: {host} presented no host-key proof: its identity is not verified \
                          (--require-host-key refuses such a host)"
                     );
@@ -811,7 +864,7 @@ pub async fn connect_client_with(
             Ok(client) => {
                 // `-L` / `-R`: the forwards live as long as this connection does.
                 if client.session_sealed() {
-                    eprintln!("wsh: session sealed end to end (a relay in the middle carries ciphertext only)");
+                    say!("wsh: session sealed end to end (a relay in the middle carries ciphertext only)");
                 }
                 crate::commands::forward::start_configured(&client).await?;
                 // `--share`: offer the folders for the life of this connection.
@@ -1263,6 +1316,26 @@ mod tests {
     }
 
     #[test]
+    fn an_ipv6_address_can_have_a_zone() {
+        for target in ["alice@fe80::1%en0", "alice@[fe80::1%en0]"] {
+            let r = resolve_target(target, 4422, None).unwrap();
+            assert_eq!(r.host, "[fe80::1%en0]");
+            assert_eq!(r.url, "https://[fe80::1%25en0]:4422");
+            assert_eq!(r.fallback_urls, ["wss://[fe80::1%25en0]:4422"]);
+            // What `wsh attach` and the like use later.
+            let again = resolve_target(&format!("{}@{}", r.user, r.host), 4422, None).unwrap();
+            assert_eq!(again.url, r.url);
+        }
+        // The interface with the number 251.
+        let r = resolve_target("alice@fe80::1%251", 4422, Some("ws")).unwrap();
+        assert_eq!(r.url, "wss://[fe80::1%25251]:4422");
+        let via = apply_via(r, &format!("wss://relay.example.com/r/{ID}")).unwrap();
+        assert_eq!(via.known_host.as_deref(), Some("[fe80::1%251]:4422"));
+        // Plain text stays refused.
+        assert!(resolve_target("ws://[fe80::1%25en0]/x", 4422, None).is_err());
+    }
+
+    #[test]
     fn resolve_target_supports_wt() {
         let resolved = resolve_target("bob@example.com", 4433, Some("wt")).unwrap();
         assert_eq!(resolved.url, "https://example.com:4433");
@@ -1329,6 +1402,46 @@ mod tests {
             parse_endpoint("C:\\Users\\alice\\file.txt").unwrap(),
             Endpoint::Local(PathBuf::from("C:\\Users\\alice\\file.txt"))
         );
+    }
+
+    #[test]
+    fn parse_endpoint_takes_an_ipv6_address_in_brackets() {
+        for (text, with_host, with_path) in [
+            ("alice@[::1]:/path", "[::1]", "/path"),
+            ("alice@[2001:db8::7]:a:b", "[2001:db8::7]", "a:b"),
+            ("alice@[fe80::1%en0]:x@[y]:z", "[fe80::1%en0]", "x@[y]:z"),
+            ("[::1]:/path", "[::1]", "/path"),
+        ] {
+            match parse_endpoint(text).unwrap() {
+                Endpoint::Remote { host, path, .. } => {
+                    assert_eq!((&*host, &*path), (with_host, with_path), "{text}")
+                }
+                other => panic!("{text}: {other:?}"),
+            }
+        }
+        assert!(parse_endpoint("alice@[::1]:").is_err());
+        let e = parse_endpoint("alice@[::1]").unwrap_err().to_string();
+        assert!(e.contains("no path"), "{e}");
+        assert_eq!(
+            parse_endpoint("./a@[::1]:b").unwrap(),
+            Endpoint::Local(PathBuf::from("./a@[::1]:b"))
+        );
+    }
+
+    #[test]
+    fn parse_endpoint_asks_for_the_brackets_of_an_ipv6_address() {
+        for (text, address) in [
+            ("alice@::1:/path", "[::1]:path"),
+            ("::1:/path", "[::1]:path"),
+            ("alice@2001:db8::7:file", "[2001:db8::7]:path"),
+            ("alice@fe80::1%en0:/path", "[fe80::1%en0]:path"),
+            ("alice@fe80::1", "[fe80::1]:path"),
+        ] {
+            let e = parse_endpoint(text).unwrap_err().to_string();
+            assert!(e.contains(address), "{text}: {e}");
+        }
+        assert!(parse_endpoint("./::1:/path").is_ok());
+        assert!(parse_endpoint("alice@example.com:a::b").is_ok());
     }
 
     #[test]
