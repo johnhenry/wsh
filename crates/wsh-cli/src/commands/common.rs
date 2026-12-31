@@ -102,8 +102,8 @@ fn bare_ipv6_host(s: &str) -> Option<&str> {
 
 /// An IPv6 address, with or without a zone (`fe80::1%en0`).
 fn is_ipv6(host: &str) -> bool {
-    let address = host.split_once('%').map_or(host, |(address, _)| address);
-    address.parse::<std::net::Ipv6Addr>().is_ok()
+    let (address, zone) = host.split_once('%').unwrap_or((host, ""));
+    address.parse::<std::net::Ipv6Addr>().is_ok() && !zone.contains(':')
 }
 
 /// Get the current system username.
