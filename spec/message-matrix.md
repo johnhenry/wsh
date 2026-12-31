@@ -15,10 +15,10 @@ Which messages a peer may RECEIVE without negotiating, and what to do about a me
 
 | | messages named | of |
 | --- | ---: | ---: |
-| JS host | 70 | 110 |
-| JS client | 97 | 110 |
-| Rust host | 105 | 110 |
-| Rust client | 75 | 110 |
+| JS host | 71 | 111 |
+| JS client | 97 | 111 |
+| Rust host | 106 | 111 |
+| Rust client | 76 | 111 |
 
 63 messages are named by all four; 1 by none of them (defined in the spec, implemented nowhere yet).
 
@@ -253,6 +253,7 @@ Which messages a peer may RECEIVE without negotiating, and what to do about a me
 | --- | --- | :---: | :---: | :---: | :---: |
 | ListTargets | 0xab | yes | yes | yes | yes |
 | TargetList | 0xac | yes | yes | - | yes |
+| InputCredit | 0xad | yes | - | yes | yes |
 
 ## Defined but named by no implementation
 

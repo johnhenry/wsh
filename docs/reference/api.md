@@ -221,6 +221,7 @@ Every message of the protocol, in opcode order. A message being defined does not
 | shares | ShareReply | 0xaa | `shareReply` | - | yes | - | - | yes | The client's answer to one ShareRequest. |
 | targets | ListTargets | 0xab | `listTargets` | `client.listTargets()` | yes | yes | yes | yes | Sent by the client to a host that listed "targets" to ask which execution targets it may use. |
 | targets | TargetList | 0xac | `targetList` | - | yes | yes | - | yes | The host's answer to ListTargets: the targets the caller is allowed on (the host decides what to reveal per key), in the host's order. |
+| targets | InputCredit | 0xad | `inputCredit` | - | yes | - | yes | yes | Flow control for the input of a client (feature "input-credit"), sent by the host: the client may send `bytes` more of SessionData on this connection, whatever the channels. |
 
 <!-- wire-table:end -->
 
