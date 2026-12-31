@@ -44,9 +44,19 @@ pub(crate) async fn resolve(host: &str, port: u16) -> std::io::Result<Vec<Socket
 
 /// The address of a host with a zone, such as `fe80::1%en0`.
 pub(crate) async fn resolve_zoned(address: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
-    resolve(address, port)
+    let mut addresses = resolve(address, port)
         .await
-        .map_err(|e| format!("no network interface for '{address}': {e}"))
+        .map_err(|e| format!("no network interface for '{address}': {e}"))?;
+    // The system uses the zone of a link-local address only. An answer from another address comes without one, and QUIC would
+    // take it for an answer from somebody else.
+    for address in &mut addresses {
+        if let SocketAddr::V6(address) = address {
+            if address.ip().segments()[0] & 0xffc0 != 0xfe80 {
+                address.set_scope_id(0);
+            }
+        }
+    }
+    Ok(addresses)
 }
 
 /// The system's order, but with the two kinds of addresses taking turns, so that one kind that does not work costs one
