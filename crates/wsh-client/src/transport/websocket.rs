@@ -23,11 +23,13 @@
 //! what first exercised a real `wss://` connection all the way through
 //! TLS to the protocol layer and caught the mismatch).
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
 use futures_util::stream::SplitStream;
 use futures_util::{SinkExt, StreamExt};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, Mutex};
 use tokio_tungstenite::tungstenite::Message;
@@ -243,12 +245,70 @@ fn tls_trust(requested: bool, peer: std::net::IpAddr) -> TlsTrust {
     }
 }
 
+/// The socket under a WebSocket, with a count of the reads that brought something. A large message is handed on only when all of it is
+/// there, and over a slow link that takes longer than a silent host is given (wsh #485).
+struct Counted {
+    socket: TcpStream,
+    reads: Arc<AtomicU64>,
+}
+
+impl AsyncRead for Counted {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let read = Pin::new(&mut self.socket).poll_read(cx, buf);
+        if buf.filled().len() > before {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+        }
+        read
+    }
+}
+
+impl AsyncWrite for Counted {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.socket).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.socket).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.socket.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.socket).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.socket).poll_shutdown(cx)
+    }
+}
+
 /// Open the WebSocket: the socket first, on the first of the name's addresses that takes it, and then TLS and the upgrade
 /// for the name in the URL.
-async fn open_websocket(url: &str) -> WshResult<WebSocketStream<MaybeTlsStream<TcpStream>>> {
+/// With it comes the count of its reads (see [`Counted`]).
+async fn open_websocket(
+    url: &str,
+) -> WshResult<(WebSocketStream<MaybeTlsStream<Counted>>, Arc<AtomicU64>)> {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     let transport = |e: String| WshError::Transport(format!("WebSocket connect error: {e}"));
-    let request = url
+    let zoned = super::zoned(url)?;
+    let request = zoned
+        .as_ref()
+        .map_or(url, |zoned| &zoned.url)
         .into_client_request()
         .map_err(|e| transport(e.to_string()))?;
     let uri = request.uri().clone();
@@ -260,14 +320,23 @@ async fn open_websocket(url: &str) -> WshResult<WebSocketStream<MaybeTlsStream<T
         .to_string();
     let secure = uri.scheme_str() == Some("wss");
     let port = uri.port_u16().unwrap_or(if secure { 443 } else { 80 });
-    let addresses = super::addresses::resolve(&host, port)
-        .await
-        .map_err(|e| transport(format!("IO error: {e}")))?;
+    let addresses = match &zoned {
+        Some(zoned) => super::addresses::resolve_zoned(&zoned.address, port).await,
+        None => super::addresses::resolve(&host, port)
+            .await
+            .map_err(|e| format!("IO error: {e}")),
+    }
+    .map_err(&transport)?;
     let socket = open_socket(&addresses).await.map_err(&transport)?;
     let connector = if secure {
         connector_for(&host, &socket).map_err(|e| transport(e.to_string()))?
     } else {
         None
+    };
+    let reads = Arc::new(AtomicU64::new(0));
+    let socket = Counted {
+        socket,
+        reads: reads.clone(),
     };
     let (stream, _response) =
         tokio_tungstenite::client_async_tls_with_config(request, socket, None, connector)
@@ -282,7 +351,7 @@ async fn open_websocket(url: &str) -> WshResult<WebSocketStream<MaybeTlsStream<T
                 };
                 transport(format!("{e}{hint}"))
             })?;
-    Ok(stream)
+    Ok((stream, reads))
 }
 
 /// A TCP connection to the first of `addresses` that takes one, see [`super::addresses`].
@@ -314,9 +383,9 @@ fn connector_for(host: &str, socket: &TcpStream) -> std::io::Result<Option<Conne
         TlsTrust::VerifyIgnored => {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| {
-                eprintln!(
+                super::say(&format!(
                     "wsh: {INSECURE_LOOPBACK_TLS_ENV} is ignored: {host} is not a loopback address, so its certificate is verified"
-                );
+                ));
             });
             None
         }
@@ -347,6 +416,39 @@ mod address_tests {
                 "{e}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+#[cfg(target_os = "linux")]
+mod zone_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// The zone is for this machine only: the host does not see it.
+    #[tokio::test]
+    async fn an_address_with_a_zone_is_reached_and_the_host_is_not_told_the_zone() {
+        let server = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        let asked = tokio::spawn(async move {
+            let (mut socket, _) = server.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(socket.read_u8().await.unwrap());
+            }
+            let no = b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\n\r\n";
+            socket.write_all(no).await.unwrap();
+            String::from_utf8(request).unwrap().to_ascii_lowercase()
+        });
+        // The loopback interface has the number 1.
+        let refused = open_websocket(&format!("ws://[::1%251]:{port}/x")).await;
+        assert!(refused.err().unwrap().to_string().contains("403"));
+        let request = asked.await.unwrap();
+        assert!(
+            request.contains(&format!("\r\nhost: [::1]:{port}\r\n")),
+            "{request}"
+        );
+        assert!(!request.contains('%'), "{request}");
     }
 }
 
@@ -460,7 +562,7 @@ fn build_insecure_loopback_connector() -> Connector {
 /// server's `MAX_WS_FRAME_SIZE`).
 const MAX_WS_FRAME_SIZE: usize = 1_048_576;
 
-type WsSink = futures_util::stream::SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>;
+type WsSink = futures_util::stream::SplitSink<WebSocketStream<MaybeTlsStream<Counted>>, Message>;
 
 pub struct WebSocketSession {
     qmux: Arc<QMuxConnection>,
@@ -532,7 +634,7 @@ impl WebSocketSession {
 
     async fn connect_asking(url: &str, ask_every: std::time::Duration) -> WshResult<Self> {
         super::install_crypto_provider();
-        let ws_stream = open_websocket(url).await?;
+        let (ws_stream, reads) = open_websocket(url).await?;
 
         tracing::info!("WebSocket connected to {}", redact_rendezvous(url));
 
@@ -568,6 +670,7 @@ impl WebSocketSession {
                 qmux_for_io,
                 alive_for_io,
                 ask_every,
+                reads,
             )
             .await;
             // The socket is gone (the peer closed it, or it failed): say so to whoever reads the control
@@ -611,12 +714,13 @@ impl WebSocketSession {
     }
 
     async fn io_loop(
-        mut ws_read: SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>,
+        mut ws_read: SplitStream<WebSocketStream<MaybeTlsStream<Counted>>>,
         mut ws_sink: WsSink,
         mut outbound_rx: mpsc::UnboundedReceiver<Vec<u8>>,
         qmux: Arc<QMuxConnection>,
         alive: Arc<Mutex<bool>>,
         ask_every: std::time::Duration,
+        reads: Arc<AtomicU64>,
     ) {
         // Pings and pongs. They are of no use late, so what does not fit is left out.
         let (keepalive_tx, mut keepalive_rx) = mpsc::channel::<Message>(4);
@@ -675,12 +779,19 @@ impl WebSocketSession {
             ask.tick().await;
             // Pings since the host was last heard. They are counted, not timed: a computer that was asleep asks first.
             let mut unanswered = 0;
+            let mut reads_before = reads.load(Ordering::Relaxed);
             loop {
                 let msg = tokio::select! {
                     // What has arrived counts before the time that has passed.
                     biased;
                     msg = ws_read.next() => msg,
                     _ = ask.tick() => {
+                        // A part of a message is a sign of the host as well.
+                        let reads_now = reads.load(Ordering::Relaxed);
+                        if reads_now != reads_before {
+                            unanswered = 0;
+                        }
+                        reads_before = reads_now;
                         let under_way = sent.load(Ordering::Relaxed).saturating_sub(arrived);
                         let next = asked.lock().ok().and_then(|asked| asked.front().copied());
                         let before_next = next.map_or(under_way, |next| next.saturating_sub(arrived));
@@ -961,6 +1072,39 @@ mod close_tests {
     #[tokio::test]
     async fn a_slow_link_with_much_input_under_way_is_not_taken_for_a_silent_host() {
         assert!(!given_up(true, Some(Duration::from_millis(250)), 20_000_000, 3).await);
+    }
+
+    /// One message takes 3 s to come in, and nothing else can come meanwhile: the answers to the pings stand behind it (wsh #485).
+    #[tokio::test]
+    async fn a_host_whose_message_is_still_coming_in_is_not_taken_for_a_silent_one() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let host = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+            let socket = ws.get_mut();
+            // A binary message of 60,000 bytes, by hand: 0x82, a length of 16 bits. (It is no QMux record.)
+            let mut message = vec![0x82, 126];
+            message.extend_from_slice(&60_000u16.to_be_bytes());
+            message.resize(message.len() + 60_000, 0);
+            for part in message.chunks(2_000) {
+                if socket.write_all(part).await.is_err() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            std::future::pending::<()>().await;
+        });
+        let mut session = WebSocketSession::connect_asking(
+            &format!("ws://127.0.0.1:{port}/"),
+            Duration::from_millis(200),
+        )
+        .await
+        .unwrap();
+        let end = tokio::time::timeout(Duration::from_millis(2_500), session.recv_control()).await;
+        assert!(end.is_err(), "given up while the message comes in");
+        host.abort();
     }
 
     /// Whether the client gives up a host within `wait` seconds that takes one message in each `pause`. It asks every 200 ms.

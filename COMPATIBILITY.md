@@ -57,7 +57,7 @@ Counter-examples this repository has paid for: `ReverseAccept.features` was reje
 
 - A host states what it can do in `ServerHello.features` (and, behind a relay or a bridge, `ReverseAccept.features`); the other side sends
   the new field or message **only** to a peer that stated the feature. Examples: `mcp-call-id`, `mcp-cancel`, `targets`,
-  `relay-multi-operator`, `relay-gateway`, `e2e-sign`, `operator-proof`, `e2e-sealed`, `e2e-session`, `exec-pipes`, `stream-announce`, `input-resume`. The names live in
+  `relay-multi-operator`, `relay-gateway`, `e2e-sign`, `operator-proof`, `e2e-sealed`, `e2e-session`, `exec-pipes`, `stream-announce`, `input-resume`, `input-credit`. The names live in
   `src/features.mjs` and next to their handlers in the Rust crates; add the new one to both and to the capability matrix in `docs/reference/rust.md`.
 - The receiving side of a feature is built before the sending side is turned on, and a peer that did not state the feature is never
   sent it, **even when it is probably fine**: a peer that predates the feature can only be assumed to reject or ignore it.
@@ -141,8 +141,8 @@ How each gap #325 listed is handled:
 **The options are checked (#336).** In JS a decode option of the wrong type throws a `TypeError`: `strict`, `legacyIndefiniteMap` and `legacyNonCanonical` must be booleans (or absent), `unsafeIntegers` one of its three strings, `maxContainers` a positive integer; `strict: 1` was silently "not strict". A `FrameDecoder` checks them in its constructor.
 
 **The one legacy exception.** Every released `wsh-core` encoder wrote a message envelope as an **indefinite-length map** (`0xbf ... 0xff`):
-`Envelope` has a `#[serde(flatten)]` payload, which makes serde ask for an unsized map and ciborium write the indefinite form. All 110
-message types did this (`spec/cbor-vectors.json`, `rust_released`), so refusing it would refuse every message a released `wsh`,
+`Envelope` has a `#[serde(flatten)]` payload, which makes serde ask for an unsized map and ciborium write the indefinite form. Every
+message type did this (`spec/cbor-vectors.json`, `rust_released`), so refusing it would refuse every message a released `wsh`,
 `wsh-server` or `wsh-client` sends. Decoders therefore accept an indefinite-length map as the **top-level item** (`legacyIndefiniteMap`,
 default true), at **offset 0 only** (`cborDecodePrefix` and `item_end` read it at the start of a buffer and refuse it after another item or at any other offset), and nowhere else; what is inside it is held to every rule above. The Rust encoder in this tree writes a definite-length
 map (`Envelope` serializes by hand, generated from `spec/codegen.mjs`), so the exception is only for peers that predate it. It goes away with the rest of the
@@ -273,6 +273,17 @@ request, or about the connection, as before.
 | this JS client against an older host | No field: an error goes to a request that waits, as before. |
 | this `wsh-client` against an older host | No field: an error goes to an attach or a list of the sessions that waits. That is new. Released versions log every error, so a refusal is a timeout after 30 s for them; now it is known at once, but an error about another channel can fail an attach that would have succeeded. |
 | over a reverse-host relay bridge | The host does not see the operator's `Hello`, so it leaves the field out. |
+
+**#484: one feature string and one message.** Over WebTransport a host stops reading a client that has 4 MiB of input waiting for programs, and
+then does not hear its signals either. With `input-credit` in both `Hello.features` and `ServerHello.features` the host sends `InputCredit`
+(0xad), and the client sends `SessionData` only within the room it has: 3 MiB from the login on, and what it is given back. So the host goes on reading.
+
+| Peer | What happens |
+| --- | --- |
+| this `wsh-client` with this `wsh-server` or npm host | Input within the room; a `Signal` at any time. |
+| this `wsh-client` with an older host | The host does not state the feature: no limit, as before. |
+| a released client, or this JS client | Does not state it: the host never sends the message, and stops reading as before. |
+| over a relay bridge | Not used: the client has no limit from the bridge on, and ignores the message. |
 
 `close()` without a reason sends nothing, as before. A Node server's own `Shutdown` (going down) is unchanged and still sent to every peer.
 

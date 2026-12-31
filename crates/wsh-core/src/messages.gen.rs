@@ -143,6 +143,7 @@ pub enum MsgType {
 
     ListTargets = 0xab,
     TargetList = 0xac,
+    InputCredit = 0xad,
 }
 
 impl From<MsgType> for u8 {
@@ -265,6 +266,7 @@ impl TryFrom<u8> for MsgType {
             0xaa => Ok(Self::ShareReply),
             0xab => Ok(Self::ListTargets),
             0xac => Ok(Self::TargetList),
+            0xad => Ok(Self::InputCredit),
             _ => Err(format!("unknown message type: 0x{v:02x}")),
         }
     }
@@ -483,6 +485,7 @@ pub enum Payload {
     ShareReply(ShareReplyPayload),
     ListTargets(ListTargetsPayload),
     TargetList(TargetListPayload),
+    InputCredit(InputCreditPayload),
     Empty(EmptyPayload),
 }
 
@@ -602,6 +605,7 @@ impl Payload {
             MsgType::ShareReply => Ok(Self::ShareReply(ciborium::from_reader(cursor)?)),
             MsgType::ListTargets => Ok(Self::ListTargets(ciborium::from_reader(cursor)?)),
             MsgType::TargetList => Ok(Self::TargetList(ciborium::from_reader(cursor)?)),
+            MsgType::InputCredit => Ok(Self::InputCredit(ciborium::from_reader(cursor)?)),
         }
     }
 }
@@ -1684,6 +1688,12 @@ pub struct ListTargetsPayload {
 #[serde(deny_unknown_fields)]
 pub struct TargetListPayload {
     pub targets: Vec<TargetInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InputCreditPayload {
+    pub bytes: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

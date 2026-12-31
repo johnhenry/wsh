@@ -2,19 +2,20 @@
 // `f93c00`), and the Rust typed decode of an `f64` field must accept it (#335). Every `f64` field in spec/wsh-v1.yaml is covered, with what the JS
 // encoder writes; other fields stay as strict as before. The Rust side is `crates/wsh-core/examples/decode_envelope.rs`.
 //
-// Prerequisite: cargo build -p wsh-core --example decode_envelope   (or WSH_DECODE_ENVELOPE_BIN=<path>; default target/debug/examples/decode_envelope).
+// Prerequisite: cargo build -p wsh-core --examples, which `npm run test:rust` does (or WSH_DECODE_ENVELOPE_BIN=<path>; default target/debug/examples/decode_envelope).
 import { describe, it } from 'node:test';
 import './helpers/guard.mjs';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { readFileSync, existsSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { cborEncode } from '../../src/cbor.mjs';
 import { MSG } from '../../src/messages.gen.mjs';
+import { example } from './helpers/example.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
-const BIN = process.env.WSH_DECODE_ENVELOPE_BIN || path.join(REPO_ROOT, 'target', 'debug', 'examples', 'decode_envelope');
+const BIN = example('decode_envelope');
 const hex = (b) => Buffer.from(b).toString('hex');
 const run = (inputs) => {
   const r = spawnSync(BIN, [], { input: inputs.map(hex).join('\n') + '\n', encoding: 'utf8', maxBuffer: 1 << 26 });
@@ -58,7 +59,7 @@ function withRaw(msg, field, raw) {
   return Buffer.concat([enc.subarray(0, at), raw, enc.subarray(at + 5)]);
 }
 
-describe('Rust typed decode of an f64 field accepts what a JS peer writes (#335)', { skip: existsSync(BIN) ? false : `no ${BIN}: cargo build -p wsh-core --example decode_envelope` }, () => {
+describe('Rust typed decode of an f64 field accepts what a JS peer writes (#335)', () => {
   it('the spec has exactly the f64 fields this test builds messages for', () => {
     assert.deepEqual(specF64Fields().map((f) => `${f.owner}.${f.field}`).sort(), ['CopilotSuggest.confidence', 'Metrics.cpu', 'NodeAnnounce.load']);
   });

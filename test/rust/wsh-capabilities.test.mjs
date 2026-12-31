@@ -131,14 +131,16 @@ describe('Rust wsh-server: per-key capabilities on Open and FileOp (#122)', () =
 });
 
 describe('Rust wsh-server: per-key capabilities on MCP and login (#122)', () => {
-  let s; let soon;
+  let s; const soon = {};
   before(async () => {
-    soon = Math.floor(Date.now() / 1000) + 10; // from here, not from when the file is loaded: the tests above take their time
+    const now = Math.floor(Date.now() / 1000); // from here, not from when the file is loaded: the tests above take their time
+    // The first of these that is long enough for this machine to log in and run a command is used (#431).
+    for (const seconds of [10, 40, 120]) soon[`soon${seconds}`] = (now + seconds) * 1000;
     s = await startServer({
       caps: {
         exec: ['exec'], mcpAll: ['mcp:*'],
         expired: ['exec', ',expires="2020-01-01T00:00:00Z"'],
-        soon: ['exec', `,expires="${new Date(soon * 1000).toISOString().replace(/\.\d+Z$/, 'Z')}"`],
+        ...Object.fromEntries(Object.entries(soon).map(([name, at]) => [name, ['exec', `,expires="${new Date(at).toISOString().replace(/\.\d+Z$/, 'Z')}"`]])),
       },
     });
   });
@@ -156,9 +158,16 @@ describe('Rust wsh-server: per-key capabilities on MCP and login (#122)', () => 
     const c = new WshClient();
     await assert.rejects(c.connect(s.url, { username: 'alice', keyPair: s.keys.expired.keyPair }), /expired/);
     assert.match(s.logs(), /key refused at login/);
-    const k = await s.login('soon');
-    assert.match(await runExec(k), /cap-ok/);
-    await new Promise((r) => setTimeout(r, Math.max(0, soon * 1000 - Date.now()) + 100));
+    let k; let at;
+    for (const [name, when] of Object.entries(soon)) {
+      at = when;
+      try {
+        k = await s.login(name);
+        assert.match(await runExec(k), /cap-ok/);
+        break;
+      } catch (e) { if (Date.now() < at || name === 'soon120') throw e; }
+    }
+    await new Promise((r) => setTimeout(r, Math.max(0, at - Date.now()) + 100));
     await refusedWith(k.openSession({ type: 'exec', command: 'echo late' }), /expired/);
   });
 });

@@ -139,7 +139,7 @@ fn error_response(id: &Value, code: i64, message: &str) -> Value {
 }
 
 fn note(line: &str) {
-    eprintln!("wsh mcp: {line}");
+    say!("wsh mcp: {line}");
 }
 
 /// stdout is the protocol: one line per message, flushed.
@@ -589,6 +589,11 @@ async fn lose(bridge: &mut Bridge) {
     }
 }
 
+/// Before it exits because the host is gone, the bridge answers what the client still sends, until nothing came for this long ...
+const QUIET: Duration = Duration::from_millis(50);
+/// ... but not for longer than this, whatever the client does.
+const LAST_ANSWERS: Duration = Duration::from_secs(2);
+
 enum Recovery {
     Back,
     Exit(i32),
@@ -695,11 +700,24 @@ async fn recover(
     } else {
         "connection lost"
     });
-    for message in bridge.held.drain(..) {
-        if let (Some(id), Some(_)) = (message.get("id"), message.get("method")) {
-            if !id.is_null() {
-                emit(&error_response(id, -32603, "the wsh host is unreachable"));
+    // Requests can still be in the pipe, or read and not looked at yet (#512): answer until nothing more comes.
+    let end = tokio::time::Instant::now() + LAST_ANSWERS;
+    let mut closed = false;
+    loop {
+        for message in bridge.held.drain(..) {
+            if let (Some(id), Some(_)) = (message.get("id"), message.get("method")) {
+                if !id.is_null() {
+                    emit(&error_response(id, -32603, "the wsh host is unreachable"));
+                }
             }
+        }
+        if closed || tokio::time::Instant::now() >= end {
+            break;
+        }
+        let waited = wait_holding(bridge, rx, shutdown, sleep(QUIET)).await;
+        closed = matches!(waited, Waited::Closed);
+        if bridge.held.is_empty() {
+            break;
         }
     }
     Recovery::Exit(1)
@@ -731,20 +749,20 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
 
 async fn start(opts: Options) -> i32 {
     if !wsh_client::rpc::valid_protocol_name(&opts.channel) {
-        eprintln!("wsh mcp: {:?} is not a valid channel name", opts.channel);
+        say!("wsh mcp: {:?} is not a valid channel name", opts.channel);
         return 2;
     }
     let resolved = match resolve_target(&opts.target, opts.port, opts.transport.as_deref()) {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("wsh mcp: {e:#}");
+            say!("wsh mcp: {e:#}");
             return 2;
         }
     };
     let first = match open(&opts, &resolved).await {
         Ok(c) => c,
         Err(f) => {
-            eprintln!("wsh mcp: {}", f.message());
+            say!("wsh mcp: {}", f.message());
             return 2;
         }
     };

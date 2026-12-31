@@ -1,20 +1,21 @@
 // test/rust/cbor-differential.test.mjs -- the JS and the Rust decoder agree on accept/reject, and on the rule that refused, for the shared table and
 // for 20000 fixed-seed mutations of the golden vectors (#317). The Rust side is `crates/wsh-core/examples/cbor_accept.rs`.
 //
-// Prerequisite: cargo build -p wsh-core --example cbor_accept   (or WSH_CBOR_ACCEPT_BIN=<path>; default target/debug/examples/cbor_accept).
+// Prerequisite: cargo build -p wsh-core --examples, which `npm run test:rust` does (or WSH_CBOR_ACCEPT_BIN=<path> and WSH_CBOR_CANON_BIN=<path>; default target/debug/examples/...).
 import { describe, it } from 'node:test';
 import './helpers/guard.mjs';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { readFileSync, existsSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { cborDecode, cborEncode } from '../../src/cbor.mjs';
 import { mutate, xorshift, randomValue } from '../helpers/cbor-fuzz.mjs';
+import { example } from './helpers/example.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
-const BIN = process.env.WSH_CBOR_ACCEPT_BIN || path.join(REPO_ROOT, 'target', 'debug', 'examples', 'cbor_accept');
-const CANON = process.env.WSH_CBOR_CANON_BIN || path.join(REPO_ROOT, 'target', 'debug', 'examples', 'cbor_canon');
+const BIN = example('cbor_accept');
+const CANON = example('cbor_canon');
 /** Integers above 2^53 are read exactly: the Rust decoder reads them, so the comparison must not be about what a JS number can carry. */
 const BIG = { unsafeIntegers: 'bigint' };
 const read = (p) => JSON.parse(readFileSync(path.join(REPO_ROOT, p), 'utf8'));
@@ -29,7 +30,7 @@ const run = (bin, args, inputs) => {
 const rustVerdicts = (inputs, args = []) => run(BIN, args, inputs);
 const canonVerdicts = (inputs) => run(CANON, [], inputs);
 
-describe('JS and Rust strict decoders agree (#317, #325)', { skip: existsSync(BIN) ? false : `no ${BIN}: cargo build -p wsh-core --example cbor_accept` }, () => {
+describe('JS and Rust strict decoders agree (#317, #325)', () => {
   it('on every case of the shared table, with the same rule code', () => {
     const cases = read('spec/cbor-strict-cases.json').cases.filter((c) => c.legacy !== false);
     const rust = rustVerdicts(cases.map((c) => Buffer.from(c.hex, 'hex')));
@@ -84,7 +85,7 @@ describe('JS and Rust strict decoders agree (#317, #325)', { skip: existsSync(BI
   });
 });
 
-describe('the two encoders write the same bytes (#325)', { skip: existsSync(CANON) ? false : `no ${CANON}: cargo build -p wsh-core --example cbor_canon` }, () => {
+describe('the two encoders write the same bytes (#325)', () => {
   const jsCanon = (b) => { try { return hex(cborEncode(cborDecode(b, BIG))); } catch (e) { return `err ${e.code ?? 'js:' + e.message}`; } };
   /** Compare the JS canonical re-encoding with the Rust one for every input; an input holding an integral float is skipped (JS writes it as an integer). */
   const agree = (inputs) => {

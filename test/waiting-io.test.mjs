@@ -16,7 +16,7 @@ import { SessionRegistry } from '../src/session-registry.mjs';
 import { attach as attachMsg, close as closeMsg, open as openMsg, ping, reverseConnect, sessionData, signal as signalMsg, MSG } from '../src/messages.gen.mjs';
 import { ptyInput, ptyOutput } from '../src/server/pty-io.mjs';
 import { FLOODED_PEER } from '../src/server/relay.mjs';
-import { INPUT_WINDOW, MAX_UNPAUSED_OUTPUT, MAX_LAGGING, MAX_LAGGING_TOTAL, MAX_WAITING_INPUT, MAX_WAITING_OUTPUT, OutputQueue, TOO_MUCH_INPUT, paceSetter } from '../src/server/flow.mjs';
+import { InputCredit, INPUT_WINDOW, MAX_UNPAUSED_OUTPUT, MAX_LAGGING, MAX_LAGGING_TOTAL, MAX_WAITING_INPUT, MAX_WAITING_OUTPUT, OutputQueue, TOO_MUCH_INPUT, paceSetter } from '../src/server/flow.mjs';
 
 const MIB = 1024 * 1024;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -686,6 +686,18 @@ describe('input waits for the program', () => {
     await until('the end', () => sent.at(-1)?.type === MSG.CLOSE, 3000);
     assert.deepEqual([wrote, sent.at(-2).code], [5, 7]);
     conn.close();
+  });
+
+  it('a client that keeps to InputCredit is given back what no longer waits, in steps (#484)', () => {
+    const c = new InputCredit();
+    c.waits(3 * MIB); c.came(3 * MIB - 128);
+    assert.equal(c.due(), 0);
+    c.waits(-1000);
+    assert.equal(c.due(), 0, 'too little to tell');
+    c.waits(-MIB);
+    assert.deepEqual([c.due(), c.due()], [MIB + 1000, 0]);
+    c.waits(-2 * MIB + 1000);
+    assert.deepEqual([c.due(), c.due()], [2 * MIB - 1000, 0]);
   });
 
   it('a client of this package is held up at its window, and all arrives', async () => {

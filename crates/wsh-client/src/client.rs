@@ -14,6 +14,7 @@ use x25519_dalek::{EphemeralSecret, PublicKey as X25519PublicKey};
 
 use wsh_core::codec::{decode_envelope, frame_encode};
 use wsh_core::error::{WshError, WshResult};
+use wsh_core::input_credit::INPUT_CREDIT_FEATURE;
 use wsh_core::messages::*;
 
 use crate::auth;
@@ -2246,6 +2247,8 @@ impl WshClient {
                     wsh_core::SHUTDOWN_REASON_FEATURE.to_string(),
                     // An error about a channel names it (wsh #439).
                     wsh_core::ERROR_CHANNEL_FEATURE.to_string(),
+                    // Input goes only where the host has room for it (wsh #484).
+                    INPUT_CREDIT_FEATURE.to_string(),
                 ]
                 .into_iter()
                 // The reason `released` on a GatewayClose (wsh #286); `lossless_close: false` does not say so.
@@ -2275,6 +2278,11 @@ impl WshClient {
                 _ => return Err(WshError::InvalidMessage("expected SERVER_HELLO".into())),
             };
         gateway_credit_on(&self.gateway, &advertised_features);
+        self.gateway.input.limit(
+            advertised_features
+                .iter()
+                .any(|f| f == INPUT_CREDIT_FEATURE),
+        );
         // Both ends must state `gateway-lossless-close` (wsh #286).
         self.gateway.set_lossless(
             config.lossless_close
@@ -2748,6 +2756,8 @@ impl WshClient {
         let mut look = time::interval(ANSWERS_LOOK);
         look.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
         let mut full = 0;
+        // Input that waits until the host has room for it. What was queued later waits behind it, signals do not.
+        let mut waits: Option<ControlAction> = None;
         // A signal on its way while `sending` waits for room.
         let mut signalling: Option<Handling<'_>> = None;
         let start = |frames: Vec<Vec<u8>>, spare: usize| -> Handling<'_> {
@@ -2809,7 +2819,15 @@ impl WshClient {
                 }
 
                 // Handle control actions from sessions (input, resize, close)
-                Some(action) = action_rx.recv(), if sending.is_none() => {
+                Some(action) = async {
+                    if waits.is_none() {
+                        waits = action_rx.recv().await;
+                    }
+                    if let Some(ControlAction::Data { data, .. }) = &waits {
+                        gateway.input.take(data.len()).await;
+                    }
+                    waits.take()
+                }, if sending.is_none() => {
                     let mut frames = Vec::new();
                     // Signals sent before a `Close` must not come after it.
                     if matches!(action, ControlAction::Close { .. }) {
@@ -3101,6 +3119,11 @@ impl WshClient {
                 return;
             }
 
+            if let Payload::InputCredit(p) = &envelope.payload {
+                gateway.input.give(p.bytes);
+                return;
+            }
+
             // Credit for an rpc channel in virtual data mode (wsh #191) is a GatewayCredit in a number space of its
             // own (`0x80000000 | channel_id`); it is never the gateway's, and for a channel that is gone it is dropped.
             if let Payload::GatewayCredit(p) = &envelope.payload {
@@ -3352,6 +3375,8 @@ fn envelope_channel_id(envelope: &Envelope) -> Option<u32> {
 }
 
 fn known_host_label(url: &str) -> WshResult<String> {
+    // The zone stays in the name: the same link-local address on another interface is another host.
+    let zoned = transport::zoned(url)?;
     let (scheme, remainder) = url
         .split_once("://")
         .ok_or_else(|| WshError::Transport(format!("invalid URL: {url}")))?;
@@ -3361,6 +3386,7 @@ fn known_host_label(url: &str) -> WshResult<String> {
         .next()
         .filter(|segment| !segment.is_empty())
         .ok_or_else(|| WshError::Transport(format!("invalid URL authority: {url}")))?;
+    let authority = zoned.as_ref().map_or(authority, |zoned| &zoned.authority);
 
     if authority_has_port(authority) {
         return Ok(authority.to_string());
@@ -3738,6 +3764,17 @@ mod tests {
         assert_eq!(
             known_host_label("wss://[2001:db8::1]:4422").unwrap(),
             "[2001:db8::1]:4422"
+        );
+    }
+
+    #[test]
+    fn known_host_label_keeps_the_zone_in_one_form() {
+        for url in ["https://[fe80::1%25en0]:4422", "wss://[fe80::1%en0]:4422/x"] {
+            assert_eq!(known_host_label(url).unwrap(), "[fe80::1%en0]:4422");
+        }
+        assert_eq!(
+            known_host_label("wss://[fe80::1%25en0]").unwrap(),
+            "[fe80::1%en0]:443"
         );
     }
 
@@ -5339,6 +5376,82 @@ mod tests {
         assert_eq!(order, [0, 1, 77, 2, 3, 4, 5]);
         assert!(*h.connected.lock().await);
         h.running.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_signal_goes_while_input_waits_for_the_room_the_host_gives() {
+        use wsh_core::input_credit::{input_cost, INPUT_CREDIT_WINDOW};
+        use wsh_core::messages::InputCreditPayload;
+        let (host, says) = mpsc::channel(16);
+        let (takes, mut taken) = mpsc::channel(64);
+        let transport = crate::transport::AnyTransport::Test(crate::transport::TestTransport {
+            says: Some(says),
+            takes: Some(takes),
+        });
+        let (_outgoing_tx, outgoing_rx) = mpsc::channel(4);
+        let (action_tx, action_rx) = mpsc::channel(64);
+        let (signal_tx, signal_rx) = mpsc::channel(1);
+        let gateway: Arc<crate::gateway::GatewayHub> = Default::default();
+        gateway.input.limit(true);
+        let running = tokio::spawn(WshClient::dispatch_loop(
+            Arc::new(Mutex::new(transport)),
+            outgoing_rx,
+            action_rx,
+            signal_rx,
+            Default::default(),
+            Default::default(),
+            Arc::new(Mutex::new(true)),
+            None,
+            None,
+            Default::default(),
+            Default::default(),
+            gateway.clone(),
+            Default::default(),
+        ));
+        let piece = INPUT_CREDIT_WINDOW / 4;
+        for _ in 0..4 {
+            let data = vec![0; piece];
+            action_tx
+                .send(ControlAction::Data {
+                    channel_id: 1,
+                    data,
+                })
+                .await
+                .unwrap();
+        }
+        action_tx
+            .send(ControlAction::Close { channel_id: 1 })
+            .await
+            .unwrap();
+        time::sleep(Duration::from_secs(1)).await;
+        let signal = "TERM".to_string();
+        signal_tx
+            .send(ControlAction::Signal {
+                channel_id: 1,
+                signal,
+            })
+            .await
+            .unwrap();
+        time::sleep(Duration::from_secs(1)).await;
+        let mut got = Vec::new();
+        while let Ok(frame) = taken.try_recv() {
+            got.push(decode_envelope(&frame[4..]).unwrap().msg_type);
+        }
+        let data = MsgType::SessionData;
+        assert_eq!(got, [data, data, data, MsgType::Signal]);
+
+        let credit = Envelope {
+            msg_type: MsgType::InputCredit,
+            payload: Payload::InputCredit(InputCreditPayload {
+                bytes: input_cost(piece) as u32,
+            }),
+        };
+        host.send(said(&credit)).await.unwrap();
+        for expected in [data, MsgType::Close] {
+            let frame = taken.recv().await.unwrap();
+            assert_eq!(decode_envelope(&frame[4..]).unwrap().msg_type, expected);
+        }
+        running.abort();
     }
 
     #[tokio::test(start_paused = true)]
