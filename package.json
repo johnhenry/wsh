@@ -90,6 +90,7 @@
     "./spec/wsh-v1.yaml": "./spec/wsh-v1.yaml"
   },
   "bin": {
+    "wsh-http-fetch": "./bin/wsh-http-fetch.mjs",
     "wsh-mcp": "./bin/wsh-mcp.mjs",
     "wsh-objects-types": "./bin/wsh-objects-types.mjs",
     "wsh-wisp": "./bin/wsh-wisp.mjs"

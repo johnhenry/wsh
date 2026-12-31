@@ -204,7 +204,8 @@ const channel = await operator.serve(client);   // a connected WshClient; channe
 
 - **Nothing is fetched without a rule.** `allow` takes the destination rules of [`spec/hostport.md`](../../spec/hostport.md), class `gateway-rule`: a host, `*.` and a domain, an address or a
   block, with a port or a range; a text that names no host (`*:443`) is an error. **A rule without a port means every port**, and `*` means every host. A host no rule names is refused (`no-grant`) before anything is looked up.
-- **Only public addresses are dialled**, whatever a rule says: `127.0.0.1` or `10.0.0.0/8` in `allow` opens nothing. A name is resolved once for each hop, a name with any address that is not
+- **Only public addresses are dialled**, with one exception: an address that a rule names as itself, when the host asks for it as an address. `127.0.0.1:8080` in `allow` opens
+  `http://127.0.0.1:8080/`; `10.0.0.0/8`, `*` and a name such as `localhost` open nothing that is not public. A name is resolved once for each hop, a name with any address that is not
   public is refused (`destination-refused`), and the connection goes to an address that was checked. Mail ports are never dialled (`port-blocked`). What is public but trusts this machine's
   address (an API that allows your office) is reachable for the host as soon as a rule names it.
 - **Every redirect is judged again**: its rule, its lookup, its address. One to a host no rule names is `redirect-refused`.
@@ -227,4 +228,15 @@ const channel = await operator.serve(client);   // a connected WshClient; channe
   unsettled count in it: such a host could show another key each time. On each channel, a request that is over also counts while the host has not
   taken what was written to it: a host that stops reading uses up its own share, and nobody else's.
 - **What you can log.** `onEvent` gets one record for each request: method, host, port, status, bytes, redirects, `unsettled`, and why it was refused or ended. Never a path, a query, a header or a body.
-- **Not there**: a command (`bin`), an operator in the Rust `wsh`, HTTP/2, a proxy, a switch for private addresses.
+- **Not there**: an operator in the Rust `wsh`, HTTP/2, a proxy, a switch for all private addresses.
+
+### The command: `wsh-http-fetch`
+
+The same operator without writing code:
+
+```sh
+npx -p @johnhenry/wsh wsh-http-fetch --sealed --allow api.example:443 --allow '*.cdn.example:443' alice@wss://relay.example/r/<id>
+```
+
+It logs in with the key of `wsh keygen` (`--identity`), answers until you stop it with Ctrl-C (exit status 0) or the connection is lost (1), and prints one line for each request: method, host, port and
+status. `--allow` is required and may be repeated; `--method POST` allows other methods, `--allow-credentials` the `authorization` header, `--host-key` pins the host. It does not reconnect. `--help` has the rest.

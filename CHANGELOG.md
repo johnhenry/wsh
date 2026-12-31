@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Upgrading
+
+- `createHttpFetchOperator({ allow })`: a rule that is itself an address which is not public, such as `127.0.0.1:8080`, now opens that address (#356). It opened nothing before. If you have such a rule and do not want that, take it out. Blocks, `*` and names are as before.
+
+### Added
+
+- The command `wsh-http-fetch` (#356): `wsh-http-fetch --allow api.example:443 wss://host` makes the HTTP requests that a host asks for over `http-fetch`, from your computer, under the rules you give. It is `createHttpFetchOperator` without writing code.
+
 ## 0.75.1 / Rust `rust-v0.42.0` (2026-12-30)
 
 This release is mostly about `wsh`, the Rust client. In the npm package only `wsh-mcp` changes; a range such as `^0.75.0` takes it in.

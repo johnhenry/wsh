@@ -139,6 +139,7 @@ Every import below is a subpath of `@johnhenry/wsh`. All of them are browser-saf
 
 | Command | What it does | Reference |
 | --- | --- | --- |
+| `wsh-http-fetch` | makes the HTTP requests a host asks for, from your computer, under rules you give | [rpc](docs/reference/rpc.md#the-command-wsh-http-fetch) |
 | `wsh-mcp` | a stdio bridge so an MCP client can reach an MCP server behind a wsh host | [mcp](docs/reference/mcp.md) |
 | `wsh-objects-types` | prints the TypeScript declarations for a host's remote objects | [objects](docs/reference/objects.md) |
 | `wsh-wisp` | a Wisp relay on your own computer | [relay](docs/reference/relay.md) |

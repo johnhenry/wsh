@@ -222,8 +222,8 @@ out explicitly below rather than left to be discovered.
   can be the one that answers (`rpc:http-fetch` for a key with a capability list, any key without options), so give the page no secret and no code to fetch this way that
   you would not hand to every such operator, or name one (`{ operator: fingerprint }`). A page host's sessions are sealed; on an unsealed relayed session the relay reads it all as well.
 - **What answering `http-fetch` (`@johnhenry/wsh/http-fetch-operator`, #356) gives the host is requests from your machine.** The host, or whoever controls the page, chooses the URL, the headers of the
-  contract's list and the body, and reads the answer. It reaches what `allow` names at public addresses and nothing else: no loopback, private, link-local or metadata address by any rule, name, redirect
-  or second DNS answer. It does reach public services that trust your address, so name hosts and ports, not `*`. With `methods` beyond `GET` and `HEAD` it can change things there; with
+  contract's list and the body, and reads the answer. It reaches what `allow` names at public addresses, and an address that is not public (loopback, private, link-local, metadata) only when a rule is that very
+  address: not by a block, `*`, a name or a second DNS answer. So write `127.0.0.1:8080` only for a service that the host may use, and with its port. It does reach public services that trust your address, so name hosts and ports, not `*`. With `methods` beyond `GET` and `HEAD` it can change things there; with
   `allowCredentials` it can sign in with credentials the host has.
 - **Objects and MCP over a transport that is not wsh (`createDuplexPeer`, `serveMcpOverDuplex`, #220) are only as authenticated as that transport.** The
   identity they hand to `authorize(who, op)`, a prompt and `onCall` is whatever the adapter gave (`who`, `permit`, `permits`): `fingerprint` and `podId`

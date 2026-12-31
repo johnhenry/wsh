@@ -78,6 +78,14 @@ export function parseGatewayRule(input) {
   return yes({ host: names ? h : null }, port);
 }
 
+/**
+ * Is one of the rules this very address (not a name or a block), at this port? `host` as it was asked for: a name never is.
+ * @param {ReadonlyArray<object>} rules what `parseGatewayRule` gave @param {string} host @param {number} port
+ */
+export function gatewayRulesNameAddress(rules, host, port) {
+  return ipOf(host) !== null && rules.some((r) => r.host !== null && portNamed(r.ports, port) && sameAddress(r.host, host));
+}
+
 const portNamed = (ports, port) => ports === null || (port >= ports[0] && port <= ports[1]);
 
 /**
