@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Added
+
+- Rust: `wsh` takes an IPv6 address with a zone, `wsh user@fe80::1%en0` (#469). A link-local address needs it to say which network interface it is on. In a URL it is `https://[fe80::1%25en0]:4422`; `%en0` works there too. The zone is only used to connect. Over WebSocket the certificate has to name the address without it. Over WebTransport the certificate has to be pinned with `--cert-hash`; without that, `wsh` uses WebSocket. In `known_hosts` the address has its zone. In `wsh-client`, `WshClient::connect` takes such URLs.
+
+### Fixed
+
+- Rust: `wsh scp` and `wsh ls` take an IPv6 address in brackets, `wsh scp file 'user@[::1]:/path'` (#470). Without brackets the error says to add them. A local file whose name begins with such an address needs `./` in front, such as `./::1:x`.
 ### Fixed
 
 - Rust: no message of `wsh` or `wsh-client` ends the program any more when stderr cannot be written, such as on a full disk or when the reader of a pipe has gone (#428). `wsh` aborted with 134 in port forwarding, `scp`, `sftp`, `objects`, `mcp`, `pipe-relay`, `connect`, with `--share`, after a usage error and with the warnings about an unchecked certificate.
