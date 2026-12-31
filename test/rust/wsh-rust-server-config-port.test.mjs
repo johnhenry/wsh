@@ -30,7 +30,7 @@ async function freePort() {
 }
 
 /** The port a server started with `config` and `args` says it listens on. */
-async function portOf(config, args = []) {
+async function portOf(config, args = [], logs = []) {
   assert.ok(existsSync(SERVER_BIN), `expected the built wsh-server at ${SERVER_BIN}`);
   const home = mkdtempSync(path.join(tmpdir(), 'wsh-port-rust-'));
   mkdirSync(path.join(home, '.wsh'));
@@ -40,7 +40,6 @@ async function portOf(config, args = []) {
     env: { PATH: process.env.PATH, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: path.join(home, '.config'), USER: 'tester' },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
-  const logs = [];
   proc.stdout.on('data', (d) => logs.push(d.toString()));
   proc.stderr.on('data', (d) => logs.push(d.toString()));
   try {
@@ -66,5 +65,15 @@ describe('wsh-server listen port', () => {
     const filePort = await freePort();
     const cliPort = await freePort();
     assert.equal(await portOf(`[server]\nport = ${filePort}\n`, ['--port', String(cliPort)]), cliPort);
+  });
+});
+
+describe('wsh-server at its start', () => {
+  it('warns of a gateway rule that can never match, and of no other (#358)', async () => {
+    const logs = [];
+    await portOf('[gateway]\nenabled = true\nallowed_destinations = ["*:443", "example.com:443"]\n', ['--port', String(await freePort())], logs);
+    const warned = logs.join('').split('\n').filter((l) => l.includes('matches nothing'));
+    assert.equal(warned.length, 1, logs.join(''));
+    assert.match(warned[0], /\*:443/);
   });
 });

@@ -132,6 +132,19 @@ impl RelayGateway {
         }
         Ok(())
     }
+
+    /// Say which rules are accepted and can never match.
+    pub fn warn_about_rules(&self) {
+        for rule in self
+            .allow
+            .iter()
+            .chain(self.operators.iter().flat_map(|g| g.allow.iter()))
+        {
+            if let Some(why) = wsh_core::gateway::policy::rule_matches_nothing(rule) {
+                say!("wsh: warning: --relay-gateway-allow {rule}: {why}");
+            }
+        }
+    }
 }
 
 /// One operator's gateway on this host.

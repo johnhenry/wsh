@@ -6,6 +6,10 @@
 
 - Rust: `wsh` takes an IPv6 address with a zone, `wsh user@fe80::1%en0` (#469). A link-local address needs it to say which network interface it is on. In a URL it is `https://[fe80::1%25en0]:4422`; `%en0` works there too. The zone is only used to connect. Over WebSocket the certificate has to name the address without it. Over WebTransport the certificate has to be pinned with `--cert-hash`; without that, `wsh` uses WebSocket. In `known_hosts` the address has its zone. In `wsh-client`, `WshClient::connect` takes such URLs.
 
+### Changed
+
+- Rust: `wsh` and `wsh-server` warn at the start about a destination rule that can never match (#358), such as `*:443` in `--relay-gateway-allow`, `--dynamic-allow` or `[gateway] allowed_destinations`. Such a rule was accepted, and still is, but every connection was refused without a word on why. `*` takes no port: name the hosts, or write `*` alone.
+
 ### Fixed
 
 - `wsh-mcp`, and Rust `wsh mcp`: requests that arrive while it ends because the host is gone are answered with `-32603` (#512). Some got no answer: those it had not looked at yet, and those whose answer still waited because the client had not read the ones before. It now goes on answering until nothing came for 50 ms, for 2 s at most, and waits up to 1 s for a client that reads slowly. A request that arrives in the instant it exits can still go without an answer; the client sees the process end.

@@ -158,6 +158,9 @@ impl DynamicRules {
         for r in rules {
             wsh_core::gateway::policy::parse_rule_check(r)
                 .map_err(|e| format!("--dynamic-allow {r}: {e}"))?;
+            if let Some(why) = wsh_core::gateway::policy::rule_matches_nothing(r) {
+                say!("wsh: warning: --dynamic-allow {r}: {why}");
+            }
         }
         let policy = GatewayPolicy {
             allowed_destinations: rules.to_vec(),

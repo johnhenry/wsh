@@ -214,4 +214,11 @@ describe('what the command line refuses', () => {
       assert.match(r.text, re, args.join(' '));
     }
   });
+
+  it('a rule that can never match (`*:443`) is accepted with a warning, one that can is not mentioned (#358)', () => {
+    const said = run([...base, '--relay-gateway-allow', '*:443', '--relay-gateway-allow', 'aaaaaaaa=a.*.example.com', '--relay-gateway-allow', '*.example.com:443']).text;
+    assert.match(said, /warning: --relay-gateway-allow \*:443: `\*` takes no port, so this rule matches nothing/);
+    assert.match(said, /warning: --relay-gateway-allow a\.\*\.example\.com: .*matches nothing/);
+    assert.equal(said.match(/warning: --relay-gateway-allow/g).length, 2, said);
+  });
 });
