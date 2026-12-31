@@ -42,6 +42,13 @@ pub(crate) async fn resolve(host: &str, port: u16) -> std::io::Result<Vec<Socket
     Ok(interleave(found))
 }
 
+/// The address of a host with a zone, such as `fe80::1%en0`.
+pub(crate) async fn resolve_zoned(address: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
+    resolve(address, port)
+        .await
+        .map_err(|e| format!("no network interface for '{address}': {e}"))
+}
+
 /// The system's order, but with the two kinds of addresses taking turns, so that one kind that does not work costs one
 /// head start and not one for each of its addresses.
 fn interleave(found: Vec<SocketAddr>) -> Vec<SocketAddr> {

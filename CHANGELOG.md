@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Rust: `wsh` takes an IPv6 address with a zone, `wsh user@fe80::1%en0` (#469). A link-local address needs it to say which network interface it is on. In a URL it is `https://[fe80::1%25en0]:4422`; `%en0` works there too. The zone is only used to connect: the host is not told it, and the certificate has to name the address without it, or be pinned with `--cert-hash`. In `known_hosts` the address has its zone. In `wsh-client`, `WshClient::connect` takes such URLs.
+
+### Fixed
+
+- Rust: `wsh scp` and `wsh ls` take an IPv6 address in brackets, `wsh scp file 'user@[::1]:/path'` (#470). Without brackets the error says to add them. A local file whose name begins with such an address needs `./` in front, such as `./::1:x`.
+
 ## 0.75.1 / Rust `rust-v0.42.0` (2026-12-30)
 
 This release is mostly about `wsh`, the Rust client. In the npm package only `wsh-mcp` changes; a range such as `^0.75.0` takes it in.

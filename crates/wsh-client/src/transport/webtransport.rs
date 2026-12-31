@@ -232,9 +232,12 @@ impl DnsResolver for ChosenAddress {
 }
 
 /// The addresses of the host in a WebTransport URL.
-async fn addresses_of(url: &str) -> Result<Vec<SocketAddr>, String> {
+async fn addresses_of(url: &str, zoned: Option<&super::Zoned>) -> Result<Vec<SocketAddr>, String> {
     let url = url::Url::parse(url).map_err(|e| format!("invalid URL: {e}"))?;
     let port = url.port_or_known_default().unwrap_or(443);
+    if let Some(zoned) = zoned {
+        return super::addresses::resolve_zoned(&zoned.address, port).await;
+    }
     match url.host() {
         Some(url::Host::Ipv4(ip)) => Ok(vec![(ip, port).into()]),
         Some(url::Host::Ipv6(ip)) => Ok(vec![(ip, port).into()]),
@@ -264,8 +267,12 @@ impl WebTransportSession {
     /// Connect to a wsh server over WebTransport under `policy`. A name with several addresses is tried on all of them,
     /// each with a short head start; the certificate is checked against the name in the URL.
     pub async fn connect_with(url: &str, policy: &CertPolicy) -> WshResult<Self> {
-        let normalized_url = normalize_webtransport_url(url)?;
-        let addresses = addresses_of(&normalized_url)
+        let mut normalized_url = normalize_webtransport_url(url)?;
+        let zoned = super::zoned(&normalized_url)?;
+        if let Some(zoned) = &zoned {
+            normalized_url.clone_from(&zoned.url);
+        }
+        let addresses = addresses_of(&normalized_url, zoned.as_ref())
             .await
             .map_err(|e| WshError::Transport(format!("WebTransport connect error: {e}")))?;
         Self::connect_at(normalized_url, policy, &addresses).await
@@ -592,6 +599,43 @@ mod tests {
         )
         .await
         .unwrap_or_else(|_| Err(WshError::Timeout))
+    }
+
+    /// The addresses of this machine that need a zone, with it.
+    #[cfg(target_os = "linux")]
+    fn link_local() -> Vec<String> {
+        let all = std::fs::read_to_string("/proc/net/if_inet6").unwrap_or_default();
+        all.lines()
+            .filter_map(|line| {
+                let fields: Vec<_> = line.split_whitespace().collect();
+                let ip = u128::from_str_radix(fields.first()?, 16).ok()?;
+                let ip = std::net::Ipv6Addr::from(ip);
+                (ip.segments()[0] == 0xfe80).then(|| format!("{ip}%{}", fields[5]))
+            })
+            .collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_address_with_a_zone_is_reached() {
+        let (server_address, hash, server) = self_signed_server_on("[::]:0").await;
+        let port = server_address.port();
+        // The loopback interface has the number 1.
+        let mut hosts = vec!["::1%1".to_string()];
+        hosts.extend(link_local().into_iter().take(1));
+        for host in hosts {
+            let url = format!("https://[{}]:{port}/wsh", host.replace('%', "%25"));
+            let session = try_connect(&url, &CertPolicy::Pinned(vec![hash])).await;
+            assert!(session.is_ok(), "{url}: {:?}", session.err());
+        }
+        let url = format!("https://[fe80::1%25nosuch0]:{port}/wsh");
+        let e = try_connect(&url, &CertPolicy::Pinned(vec![hash])).await;
+        let e = e.err().unwrap().to_string();
+        assert!(
+            e.contains("no network interface for 'fe80::1%nosuch0'"),
+            "{e}"
+        );
+        server.abort();
     }
 
     /// A name with both kinds of addresses, and a server on one of them only.
