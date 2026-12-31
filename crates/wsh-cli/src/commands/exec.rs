@@ -229,7 +229,7 @@ async fn end_unread(session: &WshSession, client: &wsh_client::WshClient) -> i32
 /// A connection that fails meanwhile is part of the answer; an error is one of ours, writing stdout.
 ///
 /// The handles are not `.lock()`ed: a lock held across an `await` blocks every other
-/// thread that prints (the client's own `eprintln!` for an exit, the tracing output),
+/// thread that prints (the client's own messages, the tracing output),
 /// and the client's dispatch loop is one of them -- it would wait for a lock that this
 /// task releases only after the dispatch loop delivers the data.
 async fn copy_output(session: &Arc<WshSession>) -> Result<Copied> {

@@ -232,9 +232,9 @@ pub async fn run(opts: PipeRelayOptions) -> Result<()> {
         opts.origins.join(", ")
     };
     // The address first, alone on its line, for scripts that start the relay on port 0 (tests do).
-    eprintln!("wsh pipe-relay: listening on ws://{local}");
-    eprintln!("  web pages allowed: {pages}; command-line clients (no Origin header): always");
-    eprintln!("  a page dials ws://{local}/r/<id>?role=host, wsh dials --via ws://{local}/r/<id>");
+    say!("wsh pipe-relay: listening on ws://{local}");
+    say!("  web pages allowed: {pages}; command-line clients (no Origin header): always");
+    say!("  a page dials ws://{local}/r/<id>?role=host, wsh dials --via ws://{local}/r/<id>");
     serve(listener, Arc::new(opts)).await
 }
 
@@ -305,7 +305,7 @@ async fn handle(stream: TcpStream, state: Arc<Mutex<State>>, opts: Arc<PipeRelay
             }
             Err((status, text)) => {
                 if !quiet {
-                    eprintln!("wsh pipe-relay: refused ({status}): {text}");
+                    say!("wsh pipe-relay: refused ({status}): {text}");
                 }
                 Err(http_error(status, &text))
             }
@@ -376,7 +376,7 @@ async fn handle(stream: TcpStream, state: Arc<Mutex<State>>, opts: Arc<PipeRelay
     match next {
         Next::Handed => {
             if !opts.quiet {
-                eprintln!("pipe {}: paired", short(&id));
+                say!("pipe {}: paired", short(&id));
             }
         }
         Next::Refuse(code, text) => {
@@ -460,7 +460,7 @@ async fn wait_then_pipe(
             _ = sleep_until(deadline) => {
                 forget(&state, &id, token);
                 if !opts.quiet {
-                    eprintln!("pipe {}: {} waited too long", short(&id), me.role.name());
+                    say!("pipe {}: {} waited too long", short(&id), me.role.name());
                 }
                 return close(&mut me.ws, 1000, reason::NO_PARTNER).await;
             }
@@ -588,7 +588,7 @@ async fn pipe(
         }
     }
     if !opts.quiet {
-        eprintln!(
+        say!(
             "pipe {} closed ({}) after {bytes} bytes",
             short(id),
             end.text

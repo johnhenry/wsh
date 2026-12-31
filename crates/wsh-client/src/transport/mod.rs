@@ -272,6 +272,12 @@ pub fn install_crypto_provider() {
     });
 }
 
+/// Print a line on stderr. One that takes nothing (closed, or on a full disk) is no reason to panic, as `eprintln!` would.
+fn say(line: &str) {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
+
 /// Connect to a wsh server, auto-selecting the transport from the URL scheme. A WebTransport
 /// server's certificate is validated against the system trust store ([`CertPolicy::SystemRoots`]).
 pub async fn auto_connect(url: &str) -> WshResult<AnyTransport> {

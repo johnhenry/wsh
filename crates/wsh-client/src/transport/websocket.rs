@@ -321,9 +321,9 @@ fn connector_for(host: &str, socket: &TcpStream) -> std::io::Result<Option<Conne
         TlsTrust::VerifyIgnored => {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| {
-                eprintln!(
+                super::say(&format!(
                     "wsh: {INSECURE_LOOPBACK_TLS_ENV} is ignored: {host} is not a loopback address, so its certificate is verified"
-                );
+                ));
             });
             None
         }

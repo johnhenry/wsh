@@ -507,7 +507,7 @@ fn remove_if_identity(path: &Path, id: (u64, u64)) -> bool {
                 if back {
                     let _ = std::fs::remove_file(&held);
                 } else {
-                    eprintln!(
+                    say!(
                         "wsh: {} was replaced while it was being removed; the replacement is kept at {}",
                         path.display(),
                         held.display()
@@ -635,7 +635,7 @@ fn remote_ended_by_host(shown: &str, reason: &str) {
     let locals = CONFIG.get().map_or(0, |c| c.locals.len());
     let done = FORWARD_ONLY.load(Ordering::SeqCst)
         && nothing_left_after_remote_end(left, locals, crate::commands::share::any());
-    eprintln!("{}", host_stopped_listening_message(shown, reason, !done));
+    say!("{}", host_stopped_listening_message(shown, reason, !done));
     if done {
         nothing_left().notify_one();
     }
@@ -679,12 +679,12 @@ async fn start_local(
                 .with_context(|| format!("-L {}: cannot listen on {bind_addr}:{port}", l.spec))?;
             let local = listener.local_addr()?;
             if !local.ip().is_loopback() {
-                eprintln!(
+                say!(
                     "wsh: warning: -L {} listens on {local}, which other machines can reach; anyone who can connect uses this forward",
                     l.spec
                 );
             }
-            eprintln!("wsh: forwarding {local} -> {what} (through the host)");
+            say!("wsh: forwarding {local} -> {what} (through the host)");
             let handle = handle.clone();
             let spec = l.spec.clone();
             let target = l.target.clone();
@@ -703,7 +703,7 @@ async fn start_local(
         LocalListen::Unix(path) => {
             let listener =
                 bind_local_unix(&path, replace).with_context(|| format!("-L {}", l.spec))?;
-            eprintln!("wsh: forwarding {path} -> {what} (through the host)");
+            say!("wsh: forwarding {path} -> {what} (through the host)");
             let handle = handle.clone();
             let spec = l.spec.clone();
             let target = l.target.clone();
@@ -768,7 +768,7 @@ fn spawn_forward<S>(
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static + WatchablePeer,
 {
     let Ok(permit) = gate.clone().try_acquire_owned() else {
-        eprintln!(
+        say!(
             "wsh: forward {spec}: more than {MAX_FORWARDED_CONNECTIONS} connections are open; refusing another"
         );
         return;
@@ -782,7 +782,7 @@ fn spawn_forward<S>(
             Ok(stream) => {
                 let _ = pump_local(stream, local).await;
             }
-            Err(e) => eprintln!("wsh: forward {spec} -> {}: {e}", describe_target(&target)),
+            Err(e) => say!("wsh: forward {spec} -> {}: {e}", describe_target(&target)),
         }
     });
 }
@@ -810,7 +810,7 @@ async fn start_remote(
             (l, shown)
         }
     };
-    eprintln!(
+    say!(
         "wsh: the host is listening on {shown} -> {} (this machine)",
         match &r.target {
             LocalTarget::Tcp { host, port } => format!("{host}:{port}"),
@@ -867,7 +867,7 @@ async fn start_remote(
                         }
                     }
                     Err(e) => {
-                        eprintln!("wsh: forward -R {spec}: cannot reach the local end: {e}");
+                        say!("wsh: forward -R {spec}: cannot reach the local end: {e}");
                         pending.reject("local end unreachable").await;
                     }
                 }
@@ -906,7 +906,7 @@ async fn serve_dynamic(pending: wsh_client::PendingInbound, spec: &str) {
                     .await;
             }
         }
-        Err(why) => eprintln!("wsh: -R {spec} (SOCKS5): {why}"),
+        Err(why) => say!("wsh: -R {spec} (SOCKS5): {why}"),
     }
 }
 
@@ -978,12 +978,12 @@ pub async fn run_forward_only(
 pub fn exit_for_lost_connection(client: &WshClient) -> ! {
     match client.shutdown_reason() {
         Some(reason) => {
-            eprintln!("{}", host_ended_message(&reason));
+            say!("{}", host_ended_message(&reason));
             cleanup();
             std::process::exit(EXIT_HOST_ENDED);
         }
         None => {
-            eprintln!("wsh: the connection to the host was lost");
+            say!("wsh: the connection to the host was lost");
             cleanup();
             std::process::exit(1);
         }
@@ -1026,7 +1026,7 @@ async fn wait_for_exit(client: &WshClient) {
             }
             // -N with nothing left: the host ended every -R and there is no -L or --share (wsh #346).
             () = nothing_left().notified() => {
-                eprintln!("wsh: nothing left to forward (the host stopped every -R); ending the session");
+                say!("wsh: nothing left to forward (the host stopped every -R); ending the session");
                 cleanup();
                 let _ = client.disconnect().await;
                 std::process::exit(EXIT_HOST_ENDED);
@@ -1046,7 +1046,7 @@ async fn wait_for_exit(client: &WshClient) {
                 }
             } => exit_for_lost_connection(client),
             () = nothing_left().notified() => {
-                eprintln!("wsh: nothing left to forward (the host stopped every -R); ending the session");
+                say!("wsh: nothing left to forward (the host stopped every -R); ending the session");
                 cleanup();
                 let _ = client.disconnect().await;
                 std::process::exit(EXIT_HOST_ENDED);

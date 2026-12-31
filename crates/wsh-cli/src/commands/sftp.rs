@@ -79,7 +79,7 @@ async fn run_interactive(session: &mut Session<'_>) -> Result<()> {
         match execute_line(session, line.trim()).await {
             Ok(ExecOutcome::Continue) => {}
             Ok(ExecOutcome::Exit) => break,
-            Err(e) => eprintln!("wsh-sftp: {e:#}"),
+            Err(e) => say!("wsh-sftp: {e:#}"),
         }
     }
     Ok(())

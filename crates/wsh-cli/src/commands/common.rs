@@ -754,8 +754,8 @@ pub async fn connect_checked(
     if let Err(wsh_client::WshError::HostKeyUnknown { fingerprint, .. }) = &result {
         let fingerprint = fingerprint.clone();
         if std::io::stdin().is_terminal() && std::io::stderr().is_terminal() {
-            eprintln!("The authenticity of host '{host}' cannot be established.");
-            eprintln!("Host key fingerprint (SHA-256, proven by the host) is {fingerprint}.");
+            say!("The authenticity of host '{host}' cannot be established.");
+            say!("Host key fingerprint (SHA-256, proven by the host) is {fingerprint}.");
             let yes = dialoguer::Confirm::new()
                 .with_prompt("Are you sure you want to continue connecting?")
                 .default(false)
@@ -783,7 +783,7 @@ pub async fn connect_checked(
             None => {
                 // A terminal gets told; a script keeps a quiet stderr (it has --require-host-key).
                 if std::io::stderr().is_terminal() {
-                    eprintln!(
+                    say!(
                         "Warning: {host} presented no host-key proof: its identity is not verified \
                          (--require-host-key refuses such a host)"
                     );
@@ -863,7 +863,7 @@ pub async fn connect_client_with(
             Ok(client) => {
                 // `-L` / `-R`: the forwards live as long as this connection does.
                 if client.session_sealed() {
-                    eprintln!("wsh: session sealed end to end (a relay in the middle carries ciphertext only)");
+                    say!("wsh: session sealed end to end (a relay in the middle carries ciphertext only)");
                 }
                 crate::commands::forward::start_configured(&client).await?;
                 // `--share`: offer the folders for the life of this connection.

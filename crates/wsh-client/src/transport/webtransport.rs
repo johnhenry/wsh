@@ -320,7 +320,7 @@ impl WebTransportSession {
             }
             CertPolicy::InsecureSkipVerification => {
                 INSECURE_WARNINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                eprintln!("{}", insecure_warning(&normalized_url));
+                super::say(&insecure_warning(&normalized_url));
                 builder.with_no_cert_validation()
             }
         };
