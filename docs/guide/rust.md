@@ -36,9 +36,11 @@ only for a loopback host.
 The host can be an IPv6 address: `wsh alice@2001:db8::7`. `scp` and `ls` need it
 in brackets, `alice@[2001:db8::7]:/path`. A link-local address also needs its
 zone, which is the network interface it is on: `wsh alice@fe80::1%en0`, or
-`https://[fe80::1%25en0]:4422` as a URL. The zone is only used to connect. The
-server's certificate has to name the address without it, or be pinned, and
-`known_hosts` keeps the address with it.
+`https://[fe80::1%25en0]:4422` as a URL. The zone is only used to connect.
+Over WebSocket the server's certificate has to name the address without it.
+WebTransport to such an address needs the certificate pinned with
+`--cert-hash`; without that, `wsh` uses WebSocket. `known_hosts` keeps the
+address with its zone.
 
 Other subcommands: `connect` (an interactive shell), `scp`, `sftp`, `ls`,
 `keygen`, `keys` (list stored keys), `copy-id`, `targets`, `sessions`, `attach`,

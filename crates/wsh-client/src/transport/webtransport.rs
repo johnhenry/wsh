@@ -231,6 +231,24 @@ impl DnsResolver for ChosenAddress {
     }
 }
 
+/// `wtransport` takes an IPv6 address from the URL itself, where a zone has no place, and asks [`ChosenAddress`] only for a name.
+/// So it gets a name. The certificate cannot be checked against that one; a pinned certificate is compared by its hash, with
+/// no name (`wsh` #469). The host is told this name.
+fn url_for_zone(url: &str, policy: &CertPolicy) -> WshResult<String> {
+    if matches!(policy, CertPolicy::SystemRoots) {
+        return Err(WshError::Transport(
+            "WebTransport to an IPv6 address with a zone needs the certificate pinned with \
+             --cert-hash <sha256>; WebSocket (-t ws) does not"
+                .into(),
+        ));
+    }
+    let mut url =
+        url::Url::parse(url).map_err(|e| WshError::Transport(format!("invalid URL: {e}")))?;
+    url.set_host(Some("address-with-zone.invalid"))
+        .map_err(|e| WshError::Transport(format!("invalid URL: {e}")))?;
+    Ok(url.into())
+}
+
 /// The addresses of the host in a WebTransport URL.
 async fn addresses_of(url: &str, zoned: Option<&super::Zoned>) -> Result<Vec<SocketAddr>, String> {
     let url = url::Url::parse(url).map_err(|e| format!("invalid URL: {e}"))?;
@@ -270,7 +288,7 @@ impl WebTransportSession {
         let mut normalized_url = normalize_webtransport_url(url)?;
         let zoned = super::zoned(&normalized_url)?;
         if let Some(zoned) = &zoned {
-            normalized_url.clone_from(&zoned.url);
+            normalized_url = url_for_zone(&zoned.url, policy)?;
         }
         let addresses = addresses_of(&normalized_url, zoned.as_ref())
             .await
@@ -628,6 +646,11 @@ mod tests {
             let session = try_connect(&url, &CertPolicy::Pinned(vec![hash])).await;
             assert!(session.is_ok(), "{url}: {:?}", session.err());
         }
+        // The name in the certificate cannot be checked, so without a pin there is no connection.
+        let url = format!("https://[::1%251]:{port}/wsh");
+        let e = try_connect(&url, &CertPolicy::SystemRoots).await;
+        let e = e.err().unwrap().to_string();
+        assert!(e.contains("--cert-hash"), "{e}");
         let url = format!("https://[fe80::1%25nosuch0]:{port}/wsh");
         let e = try_connect(&url, &CertPolicy::Pinned(vec![hash])).await;
         let e = e.err().unwrap().to_string();
