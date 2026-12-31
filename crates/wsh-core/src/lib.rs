@@ -19,6 +19,7 @@ pub mod gateway_credit;
 pub mod gateway_datagram;
 pub mod host_key;
 pub mod identity;
+pub mod input_credit;
 pub mod keys;
 pub mod messages;
 pub mod operator_proof;

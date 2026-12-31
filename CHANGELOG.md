@@ -14,6 +14,7 @@
 - Rust: when the folder of an upload is moved away meanwhile, `wsh-server` still removes the temporary file (#466). It stayed in the moved folder, and nothing was logged. The upload itself fails, as before.
 - Rust: `wsh scp` and `wsh ls` take an IPv6 address in brackets, `wsh scp file 'user@[::1]:/path'` (#470). Without brackets the error says to add them. A local file whose name begins with such an address needs `./` in front, such as `./::1:x`.
 - Rust: no message of `wsh` or `wsh-client` ends the program any more when stderr cannot be written, such as on a full disk or when the reader of a pipe has gone (#428). `wsh` aborted with 134 in port forwarding, `scp`, `sftp`, `objects`, `mcp`, `pipe-relay`, `connect`, with `--share`, after a usage error and with the warnings about an unchecked certificate.
+- Rust: one signal for `wsh host command` now also reaches a command that reads no input over WebTransport, and on a sealed connection (#484), so `timeout 5 wsh host 'sleep 300' < bigfile` ends. The host tells `wsh` how much input it has room for (new message `InputCredit`, used when both ends state the feature `input-credit`), and `wsh` sends no more than that. Both ends have to have this version; with an older one all is as before. Not through a relay to a reverse host. The JavaScript client does not use it yet.
 
 ## 0.75.1 / Rust `rust-v0.42.0` (2026-12-30)
 

@@ -166,6 +166,7 @@ export const MSG = Object.freeze({
   // Targets
   LIST_TARGETS:      0xab,
   TARGET_LIST:       0xac,
+  INPUT_CREDIT:      0xad,
 });
 
 // Reverse lookup: number → name
@@ -1032,6 +1033,13 @@ export function targetList({ targets } = {}) {
   return {
     type: MSG.TARGET_LIST,
     targets,
+  };
+}
+
+export function inputCredit({ bytes } = {}) {
+  return {
+    type: MSG.INPUT_CREDIT,
+    bytes,
   };
 }
 
