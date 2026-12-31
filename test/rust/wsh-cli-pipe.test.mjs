@@ -170,7 +170,7 @@ describe('wsh --via: through a pipe relay to a Node host', () => {
       const relay = await startRelay();
       const root = mkdtempSync(path.join(tmpdir(), 'wsh-cli-pipe-files-'));
       scratch.push(root);
-      const server = createWshServer({ auth: { authorizedKeys: h.pub }, exec: makeExec([]), hostKey: true, fs: { root }, gateway: { allow: ['127.0.0.1:1'], allowPrivate: true } });
+      const server = createWshServer({ auth: { authorizedKeys: h.pub }, exec: makeExec([]), hostKey: true, fs: { root }, gateway: { allow: ['127.0.0.1:1'], allowPrivate: ['127.0.0.1'] } });
       closers.push(() => server.close());
       const dial = async () => { const id = newRendezvousId(); await dialHost(relay.url, id, (ws) => server.accept(ws, { dataStreams: false })); return via(relay, id); };
       const forward = await quiet(['--via', await dial(), '-L', '0:127.0.0.1:1', 'alice@build.example.com', 'echo', 'done']);
@@ -192,7 +192,7 @@ describe('wsh --via: through a pipe relay to a Node host', () => {
 
     it('the warnings about a certificate', async () => {
       const wt = await quiet(['--insecure-skip-cert-verification', 'https://127.0.0.1:1', 'true'], { timeoutMs: 40_000 });
-      assert.deepEqual([wt.code, wt.signal], [255, null]);
+      assert.deepEqual([wt.code, wt.signal], [1, null]);
       // The other one is about an address that is not a loopback one.
       const address = Object.values(networkInterfaces()).flat().find((a) => a.family === 'IPv4' && !a.internal)?.address;
       if (!address) return;
@@ -200,7 +200,7 @@ describe('wsh --via: through a pipe relay to a Node host', () => {
       await new Promise((resolve) => taker.listen(0, address, resolve));
       closers.push(async () => taker.close());
       const ws = await quiet([`wss://${address}:${taker.address().port}`, 'true'], { env: { WSH_INSECURE_LOOPBACK_TLS: '1' } });
-      assert.deepEqual([ws.code, ws.signal], [255, null]);
+      assert.deepEqual([ws.code, ws.signal], [1, null]);
     });
   });
 
