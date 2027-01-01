@@ -32,7 +32,7 @@ const FLOODED_HOST: &str = "the host does not keep up with what this connection 
 const REASON_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 /// How long the clients have to take the `Shutdown` when the server stops. Long enough for a lost packet to be sent again.
 const GOODBYE: std::time::Duration = std::time::Duration::from_secs(1);
-/// More than the two output pipes of a command can hold when it ends (at most 1 MiB each on Linux without privileges).
+/// More than an output pipe of a command can hold when it ends (at most 1 MiB on Linux without privileges).
 const MAX_PIPE_BYTES: usize = 2 * 1024 * 1024;
 /// The most a peer may wrap in one `RelayForward` it writes itself (the JS relay's bound).
 const MAX_RELAY_FORWARD_BYTES: usize = 8 * 1024 * 1024;
@@ -1359,11 +1359,12 @@ impl WshServer {
     /// Output pump for an exec session on plain pipes: stdout feeds the
     /// session output (ring buffer, `seq`, every attachment), stderr goes to
     /// the opener on its own channel. Exit is reported only after both pipes
-    /// have drained (bounded wait, so a background process that inherited the
-    /// pipes cannot hold the exit hostage), so no output is lost behind it.
+    /// have drained (see `pump_pipe`), so no output is lost behind it.
     fn spawn_pipe_output_pump(&self, session_id: String) {
-        use tokio::io::AsyncReadExt;
-        let sessions = self.sessions.clone();
+        Self::pump_pipe_output(self.sessions.clone(), session_id);
+    }
+
+    fn pump_pipe_output(sessions: Arc<SessionManager>, session_id: String) {
         tokio::spawn(async move {
             let parts = sessions
                 .with_session(&session_id, |s| match &s.io {
@@ -1378,61 +1379,21 @@ impl WshServer {
                 return;
             };
 
-            // Bytes read from the pipes, and how many readers are waiting for a client to take them.
-            let read = Arc::new(AtomicUsize::new(0));
-            let delivering = Arc::new(AtomicUsize::new(0));
-
-            let out_task = {
-                let (read, delivering) = (read.clone(), delivering.clone());
-                let sessions = sessions.clone();
-                let sid = session_id.clone();
-                let mut stdout = parts.stdout;
-                tokio::spawn(async move {
-                    let mut buf = vec![0u8; 16 * 1024];
-                    loop {
-                        match stdout.read(&mut buf).await {
-                            Ok(0) | Err(_) => break,
-                            Ok(n) => {
-                                read.fetch_add(n, Ordering::Relaxed);
-                                delivering.fetch_add(1, Ordering::Relaxed);
-                                let goes_on = sessions.push_output(&sid, &buf[..n]).await;
-                                delivering.fetch_sub(1, Ordering::Relaxed);
-                                if !goes_on {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                })
+            let (over_tx, over) = tokio::sync::watch::channel(false);
+            let pipes = async {
+                tokio::join!(
+                    Self::pump_pipe(parts.stdout, over.clone(), &sessions, &session_id, false),
+                    Self::pump_pipe(parts.stderr, over.clone(), &sessions, &session_id, true),
+                )
             };
-            let err_task = {
-                let (read, delivering) = (read.clone(), delivering.clone());
-                let sessions = sessions.clone();
-                let sid = session_id.clone();
-                let mut stderr = parts.stderr;
-                tokio::spawn(async move {
-                    let mut buf = vec![0u8; 16 * 1024];
-                    loop {
-                        match stderr.read(&mut buf).await {
-                            Ok(0) | Err(_) => break,
-                            Ok(n) => {
-                                read.fetch_add(n, Ordering::Relaxed);
-                                delivering.fetch_add(1, Ordering::Relaxed);
-                                let goes_on = sessions.push_stderr(&sid, &buf[..n]).await;
-                                delivering.fetch_sub(1, Ordering::Relaxed);
-                                if !goes_on {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                })
-            };
+            tokio::pin!(pipes);
+            let mut drained = false;
 
             // Wait for the process; a kill request (or the session being
             // dropped) ends it early.
             let status = loop {
                 tokio::select! {
+                    _ = &mut pipes, if !drained => drained = true,
                     status = parts.child.wait() => break status.ok(),
                     msg = parts.kill_rx.recv() => {
                         let _ = parts.child.start_kill();
@@ -1451,26 +1412,72 @@ impl WshServer {
                 })
                 .unwrap_or(-1);
 
-            // Everything the command wrote is already in the pipes; give the
-            // readers a moment to deliver it. The time a client takes to make
-            // room for it does not count.
-            let drain = std::time::Duration::from_millis(1500);
-            let drained = async {
-                let _ = out_task.await;
-                let _ = err_task.await;
-            };
-            tokio::pin!(drained);
-            let before = read.load(Ordering::Relaxed);
-            while tokio::time::timeout(drain, &mut drained).await.is_err() {
-                let more = read.load(Ordering::Relaxed) - before;
-                if delivering.load(Ordering::Relaxed) == 0 || more > MAX_PIPE_BYTES {
-                    break;
-                }
+            let _ = over_tx.send(true);
+            if !drained {
+                pipes.await;
             }
 
             info!(session_id = %session_id, code, "pipes session ended");
             sessions.finish(&session_id, code).await;
         });
+    }
+
+    /// Deliver what comes out of one pipe of a command, until its end. Once the command is `over`, everything it wrote is in the pipe:
+    /// that is delivered, however long the client takes. A background process that inherited the pipe can keep it open, and write to
+    /// it: for that there is `AFTER_THE_END`, which runs only while the pipe is empty.
+    async fn pump_pipe<P>(
+        mut pipe: P,
+        mut over: tokio::sync::watch::Receiver<bool>,
+        sessions: &SessionManager,
+        session_id: &str,
+        is_stderr: bool,
+    ) where
+        P: tokio::io::AsyncRead + std::os::fd::AsRawFd + Unpin,
+    {
+        use tokio::io::AsyncReadExt;
+        const AFTER_THE_END: std::time::Duration = std::time::Duration::from_millis(1500);
+        let mut buf = vec![0u8; 16 * 1024];
+        let mut is_over = false;
+        let mut left = AFTER_THE_END;
+        let mut more = 0;
+        while more <= MAX_PIPE_BYTES {
+            let read = if !is_over {
+                tokio::select! {
+                    biased;
+                    _ = over.wait_for(|over| *over) => {
+                        is_over = true;
+                        continue;
+                    }
+                    read = pipe.read(&mut buf) => read,
+                }
+            } else if bytes_in(&pipe) > 0 {
+                pipe.read(&mut buf).await
+            } else {
+                let since = tokio::time::Instant::now();
+                let Ok(read) = tokio::time::timeout(left, pipe.read(&mut buf)).await else {
+                    break;
+                };
+                left = left.saturating_sub(since.elapsed());
+                read
+            };
+            let n = match read {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            if is_over {
+                more += n;
+            }
+            let goes_on = if is_stderr {
+                sessions.push_stderr(session_id, &buf[..n]).await
+            } else {
+                sessions.push_output(session_id, &buf[..n]).await
+            };
+            if !goes_on {
+                break;
+            }
+            #[cfg(test)]
+            pipe_output_tests::between_reads(session_id).await;
+        }
     }
 
     /// Forward one attachment's ordered queue to its connection's sender.
@@ -5643,6 +5650,18 @@ impl WtFrameReader {
     }
 }
 
+/// How many bytes a pipe holds now.
+fn bytes_in(pipe: &impl std::os::fd::AsRawFd) -> usize {
+    let mut n: libc::c_int = 0;
+    // SAFETY: the descriptor is open for as long as `pipe` is borrowed, and FIONREAD writes one int.
+    match unsafe { libc::ioctl(pipe.as_raw_fd(), libc::FIONREAD, &mut n) } {
+        0 => usize::try_from(n).unwrap_or(0),
+        _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod pipe_output_tests;
 #[cfg(test)]
 mod slow_viewer_tests;
 
