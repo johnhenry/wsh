@@ -35,6 +35,7 @@ pub mod rpc_credit;
 pub mod token;
 pub mod transport;
 pub mod wisp_frames;
+pub mod wisp_session;
 
 /// `ServerHello.features` of a relay that serves several operators per peer, and
 /// `ReverseAccept.features` of a peer that does: it addresses each message to one operator with

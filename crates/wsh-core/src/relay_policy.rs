@@ -5,8 +5,8 @@
 //! ports (`destinations`, `ports`, `udp`, `addresses`), and with which caps (`caps`), plus the
 //! optional `registryProxy`. This is the same reader as `src/relay-policy.mjs`
 //! (`@johnhenry/wsh/relay-policy`), and both run the vectors file, so the two agree document by
-//! document on what is valid and on the effective policy. It is the first part of `wsh wisp`
-//! (wsh #368); [`crate::relay_guard`] is the second, and no command uses either yet.
+//! document on what is valid and on the effective policy. [`crate::relay_guard`] applies it
+//! (wsh #368).
 //!
 //! - [`parse_relay_policy`] / [`parse_relay_policy_value`]: a document to a [`RelayPolicy`], or a
 //!   [`PolicyError`] naming the field. Never a partly understood policy.

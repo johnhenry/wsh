@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Rust: `wsh_core::wisp_session` (#368) serves Wisp versions 1 and 2 over any transport of messages, through `wsh_core::relay_guard`. It is a library module for the `wsh wisp` to come; no command uses it yet.
+
 ## 0.76.0 / Rust `rust-v0.43.0` (2027-01-01)
 
 A signal such as Ctrl-C no longer waits behind much input over WebTransport and on sealed connections; update both ends for it. `wsh` takes IPv6 addresses with a zone, and the npm package has a new command, `wsh-http-fetch`.

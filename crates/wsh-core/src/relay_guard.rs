@@ -3,8 +3,8 @@
 //!
 //! This is the same guard as `createRelayGuard` in `src/wisp/guard.mjs`: the same order of checks,
 //! the same refusal names and Wisp CLOSE reasons, the same caps and counters. It parses no frame,
-//! owns no socket and binds nothing. It is the second part of `wsh wisp` (#368): no command uses it
-//! yet.
+//! owns no socket and binds nothing. [`crate::wisp_session`] serves the protocol
+//! through it.
 //!
 //! - [`RelayGuard::connect`]: may this client use the relay? Gives a [`Connection`].
 //! - [`Connection::open_stream`]: the checks of one CONNECT, in the order of section 6.1, each
@@ -950,6 +950,11 @@ impl<D: Dialer> Connection<D> {
         ended(&self.ended).await
     }
 
+    /// Release the connection now, whoever else still holds it: the client is gone. Its streams are over with it.
+    pub fn release(&self) {
+        self.inner.state().release_connection(self.id);
+    }
+
     /// A frame was read: the connection is not idle.
     pub fn frame(&self) {
         let now = (self.inner.now)();
@@ -1233,6 +1238,11 @@ impl<D: Dialer> Lease<D> {
             }
         }
         true
+    }
+
+    /// Give the stream's place back now, whoever else still holds this lease. Nothing is counted for it afterwards.
+    pub fn release(&self) {
+        self.inner.state().release_stream(self.id);
     }
 
     /// Activity without bytes (a CONTINUE sent, a datagram dropped): the stream is not idle.
