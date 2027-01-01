@@ -977,6 +977,95 @@ async fn what_a_client_sent_before_its_close_arrives_also_when_it_leaves() {
     }
 }
 
+/// How many of these sockets the relay still has.
+async fn open(held: &mut [DuplexStream]) -> usize {
+    let mut n = 0;
+    for far in held {
+        let mut b = [0; 4096];
+        // A write fails once the relay has dropped its end; the end of what it sends says nothing of that.
+        let _ = timeout(Duration::ZERO, far.read(&mut b)).await;
+        let wrote = timeout(Duration::ZERO, far.write(&[0])).await;
+        n += usize::from(!matches!(wrote, Ok(Err(_))));
+    }
+    n
+}
+
+#[tokio::test]
+async fn closed_streams_that_linger_are_bounded_and_a_page_can_close_and_open() {
+    for caps in [
+        json!({ "perClient": 4, "perHost": 4 }),
+        json!({ "total": 4, "perHost": 4 }),
+    ] {
+        let mut s = setup(json!({ "caps": caps }));
+        s.far = Far::Held;
+        let r = s.start();
+        let mut held = Vec::new();
+        for again in 0..3 {
+            let mut p = r.page().await; // what a page that left had closed counts too
+            for id in 1..=20 {
+                p.connect(id, "public.test", 443);
+                p.data(id, b"hello");
+                let n = held.len();
+                eventually("the dial", || !lock(&r.net.log).held.is_empty()).await;
+                held.push(r.net.take());
+                let mut got = [0; 5];
+                held[n].read_exact(&mut got).await.unwrap();
+                assert_eq!(&got, b"hello", "{again} {id}");
+                p.send(frames::close(id, close_reason::VOLUNTARY));
+                p.settle().await;
+                assert!(!p.has_close(id), "{again} {id}");
+                let n = open(&mut held).await;
+                assert!(n <= 8, "{again} {id}: {n}");
+            }
+            p.leave();
+            p.end().await;
+        }
+        assert!(open(&mut held).await > 4, "they linger");
+        r.server.guard().kill();
+        for _ in 0..100 {
+            if open(&mut held).await == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(open(&mut held).await, 0, "after the kill");
+    }
+}
+
+#[tokio::test]
+async fn a_closed_stream_with_data_to_send_keeps_its_place() {
+    let mut s = setup(json!({ "caps": { "perClient": 2 } }));
+    s.far = Far::Held;
+    s.pipe = 4;
+    let r = s.start();
+    let mut p = r.page().await;
+    let mut held = Vec::new();
+    for id in 1..=4 {
+        p.connect(id, "public.test", 443);
+        p.data(id, b"hello");
+        eventually("the dial", || !lock(&r.net.log).held.is_empty()).await;
+        held.push(r.net.take());
+        if id <= 2 {
+            p.settle().await;
+            p.send(frames::close(id, close_reason::VOLUNTARY));
+        }
+        p.settle().await;
+    }
+    for id in [3, 4] {
+        p.send(frames::close(id, close_reason::VOLUNTARY));
+    }
+    p.connect(5, "public.test", 443);
+    assert_eq!(p.closed(5).await, close_reason::THROTTLED);
+    for far in &mut held {
+        let mut got = [0; 5];
+        far.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"hello");
+    }
+    p.settle().await;
+    p.connect(6, "public.test", 443);
+    eventually("the dial", || !lock(&r.net.log).held.is_empty()).await;
+}
+
 #[tokio::test]
 async fn a_destination_that_takes_nothing_after_the_close_is_dropped_after_a_while() {
     let r = slow(1, 32, 8 << 20);

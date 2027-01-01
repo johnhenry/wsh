@@ -156,6 +156,11 @@ address of the WebSocket (so on a loopback relay, one origin), or one peer key.
 | `perHost` | 8 | open streams of one client to one destination address (the address actually dialled) | a new stream is refused |
 | `idleTimeout` | 300 (seconds) | a stream with no byte either way; a connection with no open stream and no frame | that stream, or that connection, ends |
 
+A stream that the client has closed no longer counts, but its socket can stay open for a while, to send what the client sent before. Such sockets,
+and lookups that go on after their stream is gone, are bounded as well: together with the open streams at most twice `perClient` of one client and
+twice `total` of the relay. At that bound a new stream takes the place of the oldest such socket that has nothing left to send, and is refused
+if there is none.
+
 `perHost` counts by the dialled address rather than the name a client wrote, because names are free to invent (any number of
 names can point at one address) and the address is what is being protected. It counts the address, not its text: every spelling of
 an IPv6 address is one address, and an IPv4-mapped, NAT64 or 6to4 address is the IPv4 address it carries.

@@ -191,7 +191,16 @@ fn counters(c: &Counters, bad_path: u64) -> Value {
     })
 }
 
-/// The lines of refusals and cuts. What a client wrote is shown with every control character escaped.
+/// What a page wrote, for a line of the log: every control character escaped, and no longer than a host name can be.
+fn shown(text: &str) -> String {
+    const MOST: usize = 253;
+    match text.char_indices().nth(MOST) {
+        None => text.escape_debug().to_string(),
+        Some((at, _)) => format!("{}... ({} bytes)", text[..at].escape_debug(), text.len()),
+    }
+}
+
+/// The lines of refusals and cuts.
 fn log(event: Event<'_>) {
     let from = |c: &Client| match c {
         Client::Origin { origin, .. } => format!(" from {origin}"),
@@ -199,7 +208,7 @@ fn log(event: Event<'_>) {
     };
     let place = |t: &Target| {
         let kind = format!("{:?}", t.kind).to_lowercase();
-        format!(" {kind} {}:{}", t.host.escape_debug(), t.port)
+        format!(" {kind} {}:{}", shown(&t.host), t.port)
     };
     match event {
         Event::Refused(client, target, why) => {
@@ -298,7 +307,7 @@ fn lists(headers: &HeaderMap, name: header::HeaderName, token: &str) -> bool {
 impl<D: Dialer<Socket = Socket> + Sync + 'static> Relay<D> {
     fn refused(&self, reason: &str, origin: Option<&str>) {
         if !self.quiet {
-            let from = origin.map_or(String::new(), |o| format!(" from {}", o.escape_debug()));
+            let from = origin.map_or(String::new(), |o| format!(" from {}", shown(o)));
             note(&format!("refused ({reason}){from}"));
         }
     }

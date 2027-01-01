@@ -85,6 +85,10 @@ describe('wsh-wisp (wsh #362)', () => {
     const close = await c.closeOf(1);
     assert.equal(close.reason, 0x48);
     await waitFor(() => /refused \(address\) from https:\/\/app\.example tcp 127\.0\.0\.1:443/.test(out.stderr));
+    c.connect(21, 'a\u001b[31m\u009b\n.test', 443);
+    await waitFor(() => out.stderr.includes('tcp a\\u{1b}[31m\\u{9b}\\u{a}.test:443\n'));
+    c.connect(22, 'a'.repeat(1_000_000), 443);
+    await waitFor(() => /tcp a{253}\.\.\. \(1000000 bytes\):443\n/.test(out.stderr));
     child.kill('SIGTERM');
     const r = await exited;
     await c.closed();

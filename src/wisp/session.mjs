@@ -161,6 +161,7 @@ export function createWispServer(options = {}) {
       wait(s, -s.queuedBytes, 0);
       wait(s, 0, -s.charge / FRAME_COST);
       s.forgotten = true;
+      s.gone?.();
       clearTimeout(s.lingerTimer);
       lingering.delete(s);
     }
@@ -191,6 +192,7 @@ export function createWispServer(options = {}) {
         lingering.add(s);
         s.lingerTimer = setTimeout(() => { drop(s); queueChanged(); }, LINGER_MS);
         s.lingerTimer.unref?.();
+        s.gone = s.lease.linger({ waiting: () => s.charge > 0, cut: () => drop(s) }, reason);
         try { sock.end(); } catch { drop(s); }
       } else {
         forget(s);
@@ -267,7 +269,7 @@ export function createWispServer(options = {}) {
 
     function connect(id, frame) {
       const type = TYPES[frame.streamType] ?? `type-${frame.streamType}`;
-      const s = { id, type, state: 'opening', lease: null, socket: null, pending: [], queuedFrames: 0, queuedBytes: 0, charge: 0, forgotten: false, left: false, lingerTimer: null, consumed: 0, received: 0, limit: bufferFrames };
+      const s = { id, type, state: 'opening', lease: null, socket: null, pending: [], queuedFrames: 0, queuedBytes: 0, charge: 0, forgotten: false, left: false, lingerTimer: null, gone: null, consumed: 0, received: 0, limit: bufferFrames };
       streams.set(id, s);
       conn.openStream({ type, host: frame.host, port: frame.port }).then((lease) => {
         if (s.state === 'closed' || ended) { destroy(lease.socket); lease.release('closed'); return; }

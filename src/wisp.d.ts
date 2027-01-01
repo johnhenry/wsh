@@ -143,6 +143,11 @@ export interface StreamLease {
   /** End this stream: the client gets CLOSE `closeCode` (default 0x01). */
   end(reason?: string, closeCode?: number): void;
   release(reason?: string): void;
+  /**
+   * The client closed the stream and its socket stays open to send what came before: releases, and counts the socket until the returned
+   * function is called. `waiting()`: is there still something to send? `cut()` must close the socket.
+   */
+  linger(socket: { waiting(): boolean; cut(): void }, reason?: string): () => void;
 }
 
 export interface GuardConnection {

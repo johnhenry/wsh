@@ -215,6 +215,7 @@ before the next CONTINUE. The session:
 - writes what a client sent before its CLOSE, for up to 2 s, and counts it until it is written or the socket is gone. Where the connection would
   be over its limit because of such data, the oldest is dropped before the connection is ended. When the client has left, sockets that still
   write go on, up to eight times the limit over all clients of the server; a connection that is cut, or a guard that is killed, drops them at once.
+  How many such sockets there may be is in `spec/relay-policy.md` (`caps`);
 - UDP has no CONTINUE (as the protocol says): a datagram that arrives while the socket's queue is full is dropped and counted.
 
 So client-to-relay memory is bounded per connection whatever the client does; a client that follows the protocol usually has no more than
