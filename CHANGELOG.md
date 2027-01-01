@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Rust: `wsh http-fetch --allow api.example:443 user@host` (#356) makes the HTTP requests that a host asks for over `http-fetch`, from your computer, under the rules you give. It does what the npm command `wsh-http-fetch` does, with the same refusals, and answers the same hosts. It uses the system's certificates, and `--via` and `--sealed` work with it.
+
 ## 0.76.0 / Rust `rust-v0.43.0` (2027-01-01)
 
 A signal such as Ctrl-C no longer waits behind much input over WebTransport and on sealed connections; update both ends for it. `wsh` takes IPv6 addresses with a zone, and the npm package has a new command, `wsh-http-fetch`.

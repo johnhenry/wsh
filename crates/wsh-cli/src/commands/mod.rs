@@ -8,6 +8,7 @@ pub mod copy_id;
 pub mod exec;
 pub mod forward;
 pub mod fs_display;
+pub mod http_fetch;
 pub mod interactive;
 pub mod keygen;
 pub mod keys;

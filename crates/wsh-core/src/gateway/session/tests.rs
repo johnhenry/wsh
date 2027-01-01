@@ -317,8 +317,21 @@ async fn without_credit_a_stalled_client_stops_the_origin_by_backpressure() {
     assert!(queued > 0);
 }
 
+/// In a process of its own: the memory of this one is that of every test that runs at the same time.
+#[test]
+fn memory_stays_flat_while_a_fast_origin_meets_a_stalled_client() {
+    let name = "gateway::session::tests::memory_of_a_fast_origin_and_a_stalled_client";
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--ignored"])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && said.contains("1 passed"), "{said}");
+}
+
 #[tokio::test]
-async fn memory_stays_flat_while_a_fast_origin_meets_a_stalled_client() {
+#[ignore = "run by memory_stays_flat_while_a_fast_origin_meets_a_stalled_client"]
+async fn memory_of_a_fast_origin_and_a_stalled_client() {
     // Resident memory of this test process, sampled while the origin streams at full speed and
     // the client reads nothing for a while.
     fn rss_kib() -> Option<usize> {
