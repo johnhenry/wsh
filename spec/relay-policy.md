@@ -158,7 +158,7 @@ address of the WebSocket (so on a loopback relay, one origin), or one peer key.
 
 A stream that the client has closed no longer counts, but its socket can stay open for a while, to send what the client sent before. Such sockets
 have a limit of their own, of the same size: `perClient` for one client and `total` for the relay. No stream is refused for them. Over the limit the
-oldest is closed at once, and one that still has data to send goes last.
+oldest that has sent everything is closed at once; one that still has data to send is not closed for another.
 
 `perHost` counts by the dialled address rather than the name a client wrote, because names are free to invent (any number of
 names can point at one address) and the address is what is being protected. It counts the address, not its text: every spelling of

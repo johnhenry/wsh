@@ -200,7 +200,7 @@ describe('wsh wisp: HTTP', () => {
     await once(s, 'close');
   });
 
-  it('the limit of 1 MiB is for the whole message, in however many frames it comes', async () => {
+  it('the limit of 1 MiB is for the whole message, in however many frames it comes', { timeout: 20_000 }, async () => {
     const r = await start({});
     for (const [parts, code] of [[4, undefined], [5, 1009]]) {
       const c = await client(r);

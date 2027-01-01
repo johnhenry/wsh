@@ -538,7 +538,7 @@ struct State {
     next_id: u64,
     connections: HashMap<u64, ConnectionState>,
     streams: HashMap<u64, StreamState>,
-    /// The oldest first; never more than `perClient` of one client, and `total`. They do not count as streams.
+    /// The oldest first; at most `perClient` of one client, and `total`, of those that are written. They do not count as streams.
     lingering: Vec<Lingering>,
     /// Lookups of a client that have not settled, those of streams that are over too.
     lookups_of: HashMap<String, u64>,
@@ -664,10 +664,8 @@ impl State {
         }
     }
 
-    /// One more that lingers. Where that is too many, the oldest ends at once, and one that still has to send goes last.
-    fn linger(&mut self, socket: Lingering) {
-        let client = socket.client.clone();
-        self.lingering.push(socket);
+    /// Too many that linger? The oldest that has sent everything ends at once. One that still sends never ends for another.
+    fn trim_lingering(&mut self, client: &str) {
         let caps = self.policy.caps();
         let (per_client, total) = (caps.per_client, caps.total);
         self.trim(|l| l.client == client, per_client);
@@ -679,7 +677,7 @@ impl State {
         if those().count() as u64 <= most {
             return;
         }
-        let oldest = those().find(|(_, l)| l.written).or_else(|| those().next());
+        let oldest = those().find(|(_, l)| l.written);
         if let Some(at) = oldest.map(|(at, _)| at) {
             self.lingering.remove(at).end.notify_one();
         }
@@ -1384,12 +1382,13 @@ impl<D: Dialer> Lease<D> {
     pub fn linger(&self) {
         let mut s = self.inner.state();
         if s.release_stream(self.id).is_some() {
-            s.linger(Lingering {
+            s.lingering.push(Lingering {
                 id: self.id,
                 client: self.client.clone(),
                 end: self.end.clone(),
                 written: false,
             });
+            s.trim_lingering(&self.client);
         }
     }
 
@@ -1398,6 +1397,7 @@ impl<D: Dialer> Lease<D> {
         let mut s = self.inner.state();
         if let Some(l) = s.lingering.iter_mut().find(|l| l.id == self.id) {
             l.written = true;
+            s.trim_lingering(&self.client);
         }
     }
 

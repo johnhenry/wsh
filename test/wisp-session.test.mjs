@@ -395,8 +395,8 @@ describe('flow control', () => {
     cli.close();
   });
 
-  it('of the closed streams one with data to send goes last, and none is refused', async () => {
-    const { dial, sockets } = silent((n) => n !== 2);
+  it('a closed stream with data to send is not cut for another, and none is refused', async () => {
+    const { dial, sockets, left } = silent((n) => n !== 2);
     const { c, cli } = await dcRelay(doc({ caps: { perClient: 2 } }), { dial });
     await c.ready();
     const gone = [];
@@ -410,7 +410,10 @@ describe('flow control', () => {
       gone.push(sockets.map((s) => s.destroyed));
     };
     for (let id = 1; id <= 4; id++) await next(id);
-    assert.deepEqual(gone, [[false], [false, false], [false, true, false], [true, true, false, false]]);
+    assert.deepEqual(gone, [[false], [false, false], [false, true, false], [false, true, false, false]]);
+    for (const s of sockets) s.take?.();
+    await tick(10);
+    assert.equal(left(), 2, 'they have sent everything now');
     assert.equal(c.packets.some((p) => p.type === 0x04), false, 'none is refused');
     cli.close();
   });

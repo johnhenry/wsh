@@ -1028,14 +1028,14 @@ async fn a_page_at_its_limit_can_close_and_open_and_what_lingers_is_bounded() {
 }
 
 #[tokio::test]
-async fn of_the_closed_streams_one_with_data_to_send_goes_last_and_none_is_refused() {
+async fn a_closed_stream_with_data_to_send_does_not_end_for_another() {
     let mut s = setup(json!({ "caps": { "perClient": 2 } }));
     s.far = Far::Held;
     s.pipe = 4;
     let r = s.start();
     let mut p = r.page().await;
     let mut held = Vec::new();
-    // What is longer than the pipe waits. Of the first three the second goes, and then the first.
+    // What is longer than the pipe waits.
     for (id, data) in [(1, "hello"), (2, "hey"), (3, "hello"), (4, "hello")] {
         p.connect(id, "public.test", 443);
         p.data(id, data.as_bytes());
@@ -1051,16 +1051,19 @@ async fn of_the_closed_streams_one_with_data_to_send_goes_last_and_none_is_refus
         }
         let want: &[bool] = match id {
             3 => &[false, true, false],
-            4 => &[true, true, false, false],
+            4 => &[false, true, false, false],
             _ => &[false; 2][..id as usize],
         };
         assert_eq!(gone, want, "{id}");
     }
-    for far in &mut held[2..] {
+    held.remove(1);
+    for far in &mut held {
         let mut got = [0; 5];
         far.read_exact(&mut got).await.unwrap();
         assert_eq!(&got, b"hello");
     }
+    p.settle().await;
+    assert_eq!(open(&mut held).await, 2, "they have sent everything now");
 }
 
 #[tokio::test]

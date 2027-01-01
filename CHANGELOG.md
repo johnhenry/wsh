@@ -9,7 +9,7 @@
 
 ### Changed
 
-- Wisp relay, npm and Rust: the sockets of streams that a page has closed, which stay open for up to 2 s to send what the page sent before, have a limit of their own: as many as streams may be open, `perClient` for one page and `total` for the relay. No stream is refused for them; over the limit the oldest is closed at once. `kill()` now also closes those of pages that have left.
+- Wisp relay, npm and Rust: the sockets of streams that a page has closed, which stay open for up to 2 s to send what the page sent before, have a limit of their own: as many as streams may be open, `perClient` for one page and `total` for the relay. No stream is refused for them; over the limit the oldest that has sent everything is closed at once. `kill()` now also closes those of pages that have left.
 - Rust: a Wisp relay counts a name lookup until it has settled, also after its stream was closed. A page has at most `perClient` of them, and a new one waits for a place.
 - `wsh-wisp`: control characters in what a page sent are escaped in the log lines, as `wsh wisp` does. Both cut names that are longer than a host name can be.
 
