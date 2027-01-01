@@ -22,3 +22,7 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 # TCP keep-alive on a half-closed connection (peer_watch). Already in the dependency graph through tokio.
 socket2 = { version = "0.6", features = ["all"] }
+
+[dev-dependencies]
+# Paused time in tests; without it the tests of this crate build only together with the others.
+tokio = { version = "1", features = ["full", "test-util"] }
