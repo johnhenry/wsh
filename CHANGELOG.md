@@ -11,6 +11,11 @@
 
 - The gateway of the npm host: when a client drops a connection with `destroy()` without `close()` first, what it had sent is still written to the origin, as `wsh-server` does. Up to 256 KiB of it could be lost when the origin read slowly, and the origin saw an ordinary end. Until it is written the connection counts towards `maxConnections`. After that the origin has up to 2 s to close; at most `maxConnections` sockets that have written everything are kept for that beside the open connections, and the oldest is closed first. An origin that takes nothing is let go after `halfCloseIdleMs`. `close()` and then `destroy()` right after it still drops what is not written yet: wait for `closed` in between.
 
+### Fixed
+
+- `wsh-server`, WISP tunnels (`[relay] wisp_tunnels`): a guest that answers is no longer given up because the server itself stood still for more than 90 s, such as a virtual machine that was paused. Its tunnel was closed, and its readers were cut off.
+- `wsh-server`, WISP tunnels: when a guest goes in the middle of a transfer, a reader at `/wisp-connect/<name>` gets everything that was still waiting for it, and then the close code 1001 with the reason "output may be missing: the guest is gone". It saw a normal end. A reader that was sending at that moment could lose the end of the output, also when the guest had sent all of it.
+
 ## 0.76.0 / Rust `rust-v0.43.0` (2027-01-01)
 
 A signal such as Ctrl-C no longer waits behind much input over WebTransport and on sealed connections; update both ends for it. `wsh` takes IPv6 addresses with a zone, and the npm package has a new command, `wsh-http-fetch`.

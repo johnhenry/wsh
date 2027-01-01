@@ -37,7 +37,7 @@ const MAX_PIPE_BYTES: usize = 2 * 1024 * 1024;
 /// The most a peer may wrap in one `RelayForward` it writes itself (the JS relay's bound).
 const MAX_RELAY_FORWARD_BYTES: usize = 8 * 1024 * 1024;
 
-/// How often a WISP guest is pinged. One that is not heard for three times as long is gone, and its name is free.
+/// How often a WISP guest is pinged. One that is not heard after three pings is gone, and its name is free.
 const WISP_GUEST_PING: std::time::Duration =
     std::time::Duration::from_millis(if cfg!(test) { 200 } else { 30_000 });
 
@@ -2622,16 +2622,24 @@ impl WshServer {
 
         // A guest that is gone without a word would keep its name for good.
         let mut heard = tokio::time::Instant::now();
+        // Pings are counted, not the time: after a stall of this server much time has passed, and what the guest sent
+        // meanwhile waits to be read.
+        let (mut pinged, mut unanswered) = (heard, 0);
         let mut ping = tokio::time::interval(WISP_GUEST_PING);
         ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
             tokio::select! {
                 _ = ping.tick() => {
-                    if heard.elapsed() > WISP_GUEST_PING * 3 {
+                    if heard > pinged {
+                        unanswered = 0;
+                    }
+                    if unanswered == 3 {
                         warn!(%fingerprint, "WISP guest tunnel: no answer to pings");
                         break;
                     }
+                    pinged = tokio::time::Instant::now();
+                    unanswered += 1;
                     let write = ws_stream.send(Message::Ping(Vec::new().into()));
                     if !matches!(tokio::time::timeout(WISP_GUEST_PING, write).await, Ok(Ok(()))) {
                         warn!(%fingerprint, "WISP guest tunnel: the guest takes nothing in");
@@ -2714,12 +2722,13 @@ impl WshServer {
         let (mut to_reader, mut from_reader) = ws_stream.split();
         // Ends with the reason for the guest, when it does not know yet.
         let input = async {
+            let mut there = true;
             loop {
                 match websocket::ws_next_raw(&mut from_reader).await {
                     Ok(Some(bytes)) => {
-                        if !session.send_reverse_data(stream_id, &bytes).await {
-                            return None;
-                        }
+                        // Without the guest this goes nowhere. What the guest sent still goes to the reader, and `output` ends the
+                        // bridge.
+                        there = there && session.send_reverse_data(stream_id, &bytes).await;
                     }
                     Ok(None) => return Some(0),
                     Err(e) => {
@@ -2737,9 +2746,15 @@ impl WshServer {
                 }
             }
             // What is missing must not look like the normal end of a transfer.
-            let reason = session.was_cut(stream_id).then(|| CloseFrame {
-                code: CloseCode::Policy,
-                reason: "output is missing: too little was read for 30 s".into(),
+            let reason = session.why_cut(stream_id).map(|why| match why {
+                wisp::Cut::NotRead => CloseFrame {
+                    code: CloseCode::Policy,
+                    reason: "output is missing: too little was read for 30 s".into(),
+                },
+                wisp::Cut::GuestGone => CloseFrame {
+                    code: CloseCode::Away,
+                    reason: "output may be missing: the guest is gone".into(),
+                },
             });
             let _ = to_reader.send(Message::Close(reason)).await;
             None
@@ -2752,9 +2767,14 @@ impl WshServer {
         drop(reverse_rx);
         if let Some(reason) = untold {
             session.close_reverse(stream_id, reason).await;
+        } else {
+            // A connection that is closed with input unread is reset, and the reader can lose the end of the output by that.
+            let rest =
+                async { while let Ok(Some(_)) = websocket::ws_next_raw(&mut from_reader).await {} };
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), rest).await;
         }
 
-        session.was_cut(stream_id); // nobody asks any more
+        session.why_cut(stream_id); // nobody asks any more
         info!(%fingerprint, stream_id, "WISP reverse-connect bridge closed");
     }
 
@@ -6003,6 +6023,77 @@ mod wisp_reverse_connect_e2e_tests {
             std::mem::forget(guest(addr.port()).await); // open, and nobody reads it
             tokio::time::sleep(WISP_GUEST_PING / 2).await;
             assert!(server.wisp_registry().get("a-name").await.is_some());
+        }
+    }
+
+    /// A stall of the server, here of everything, is not the guest's silence: the answers to the pings wait to be read.
+    #[tokio::test]
+    async fn a_guest_that_answers_stays_after_a_stall_of_the_server() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (server, addr) = relay().await;
+        let mut tunnel = guest(addr.port()).await;
+        let end = tokio::spawn(async move { while let Some(Ok(_)) = tunnel.next().await {} });
+        // One stall is enough when the ping is looked at before the answer, which is a matter of chance.
+        for _ in 0..12 {
+            tokio::time::sleep(WISP_GUEST_PING * 3 / 2).await;
+            std::thread::sleep(WISP_GUEST_PING * 4);
+        }
+        tokio::time::sleep(WISP_GUEST_PING).await;
+        assert!(!end.is_finished(), "the tunnel was ended");
+        assert!(server.wisp_registry().get("a-name").await.is_some());
+    }
+
+    /// The guest goes in the middle of a transfer: the reader gets what was sent, and not a normal end.
+    #[tokio::test]
+    async fn a_reader_is_told_when_the_guest_goes_in_the_middle() {
+        use crate::relay::wisp::{decode_frame, encode_close, encode_frame, WISP_DATA};
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (server, addr) = relay().await;
+        for finished in [false, true] {
+            let mut tunnel = guest(addr.port()).await;
+            while server.wisp_registry().get("a-name").await.is_none() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            let url = format!(
+                "wss://127.0.0.1:{}/wisp-connect/a-name?port=80",
+                addr.port()
+            );
+            let (mut reader, _) =
+                connect_async_tls_with_config(url, None, false, Some(insecure_test_connector()))
+                    .await
+                    .unwrap();
+            let stream_id = loop {
+                if let WsMessage::Binary(b) = tunnel.next().await.unwrap().unwrap() {
+                    break decode_frame(&b).unwrap().stream_id;
+                }
+            };
+            let mut frames = vec![encode_frame(WISP_DATA, stream_id, &[7; 100_000]); 30];
+            if finished {
+                frames.push(encode_close(stream_id, 2));
+            }
+            for frame in frames {
+                tunnel.send(WsMessage::Binary(frame.into())).await.unwrap();
+            }
+            tunnel.close(None).await.unwrap();
+            while server.wisp_registry().get("a-name").await.is_some() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            // A reader that sends something meanwhile loses nothing by it.
+            let input = WsMessage::Binary(b"input".to_vec().into());
+            reader.send(input).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            let mut got = 0;
+            let close = loop {
+                match reader.next().await.unwrap().unwrap() {
+                    WsMessage::Binary(b) => got += b.len(),
+                    WsMessage::Close(close) => break close,
+                    _ => {}
+                }
+            };
+            assert_eq!(got, 30 * 100_000);
+            let close = close.map(|c| (u16::from(c.code), c.reason.to_string()));
+            let gone = (1001, "output may be missing: the guest is gone".to_string());
+            assert_eq!(close, (!finished).then_some(gone));
         }
     }
 
