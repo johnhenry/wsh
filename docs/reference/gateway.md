@@ -58,7 +58,8 @@ unless something ends it, so know what does and what does not:
   ends its own direction at once and sends nothing back. That holds also for a side that had ALREADY half-closed: it then
   sends a second `GatewayClose` with that reason (in the JS client and host, the Rust `wsh-client` / `wsh` CLI forwards and
   `wsh-server` alike), so a client that half-closed and is then destroyed no longer leaves the host holding the slot and
-  whatever the endpoint attached to it. Like a TCP reset, it drops what was received and not yet read.
+  whatever the endpoint attached to it. Like a TCP reset, this second close drops what was received and not yet read. A first
+  close with that reason does not: what was sent before it is still delivered, and the connection keeps its slot until then.
 - Does NOT free it: a peer that vanishes without its transport noticing (a machine that loses power, a path that
   black-holes) is bounded by the transport's own liveness (the WebSocket / WebTransport keep-alive, the TCP timers), not by
   this option. A local program or origin that half-closed (its FIN was read) and was then killed IS noticed, by the side that
