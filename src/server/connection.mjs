@@ -1027,7 +1027,7 @@ export function createConnectionFactory(cfg) {
       if (m.method !== 'password' || typeof m.password !== 'string') return refuse('expected a password AUTH', 'bad-request');
       const rl = cfg.rateLimit;
       const key = rl.key({ address: remote.address, headers: remote.headers, username: state.username });
-      const place = await rl.limiter.take(key, loginGone.signal);
+      const place = await rl.limiter.take(key, loginGone.signal, state.username);
       if (loginGone.signal.aborted) { place?.end(null); return; }
       if (!place) {
         // Not even evaluated: a locked-out caller learns nothing and costs nothing.

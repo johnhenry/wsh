@@ -362,6 +362,47 @@ describe('password auth', () => {
     (await m.take('k')).end(false); assert.equal(m.lockedFor('k'), 60_000);
   });
 
+  it('a login of one\'s own does not clear the failures for other users', async () => {
+    const rateLimit = { maxFailures: 3, lockoutMs: 60_000, failureDelayMs: 0 };
+    for (const make of [() => createWshServer({ auth: { password, rateLimit } }), () => createMemoryHost({ auth: { password, rateLimit } })]) {
+      const host = make();
+      const login = (username, pw) => {
+        const WebSocket = class { constructor() { const [c, s] = createSocketPair(); void host.accept(s, { remote: { address: '192.0.2.7' } }); return c; } };
+        return [new WshClient({ transportFactories: { ws: () => new WebSocketTransport({ WebSocket }) } }), { username, password: pw, transport: 'ws' }];
+      };
+      const wrong = async (username) => { const [c, o] = login(username, 'wrong'); return (await refusal(c.connect('ws://unused/', o))).message; };
+      const right = async () => { const [c, o] = login('alice', users.alice); await c.connect('ws://unused/', o); await c.disconnect(); };
+      try {
+        for (let i = 0; i < 3; i++) { assert.match(await wrong('bob'), /authentication failed/); if (i < 2) await right(); }
+        assert.match(await wrong('bob'), /too many failed attempts/);
+      } finally { await host.close(); }
+    }
+  });
+
+  it('FailureLimiter: a success clears the failures of its own user only', async (ctx) => {
+    ctx.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+    const l = new FailureLimiter({ maxFailures: 2, windowMs: 600_000, now: () => Date.now() });
+    const take = (user) => l.take('k', undefined, user);
+    (await take('alice')).end(false);
+    (await take('alice')).end(true);
+    (await take('bob')).end(false);
+    (await take('alice')).end(true);
+    assert.equal(l.lockedFor('k'), 0);
+    (await take('bob')).end(false);
+    assert.ok(l.lockedFor('k') > 0, 'two for bob, with a login of alice between');
+
+    // A slow check that counted as a failure, and was part of a lockout, succeeds after all: bob's failure stays.
+    const m = new FailureLimiter({ maxFailures: 2, windowMs: 600_000, now: () => Date.now() });
+    const slow = await m.take('k', undefined, 'alice');
+    ctx.mock.timers.tick(60_000);
+    (await m.take('k', undefined, 'bob')).end(false);
+    assert.ok(m.lockedFor('k') > 0);
+    slow.end(true);
+    assert.equal(m.lockedFor('k'), 0);
+    (await m.take('k', undefined, 'bob')).end(false);
+    assert.ok(m.lockedFor('k') > 0);
+  });
+
   it('FailureLimiter: a place is given back once, and one that was not used is no success', async () => {
     const l = new FailureLimiter({ maxFailures: 2 });
     (await l.take('k')).end(false);

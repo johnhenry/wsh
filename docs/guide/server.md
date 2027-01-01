@@ -267,7 +267,9 @@ Failures are throttled per peer address, or for IPv6 per `/64` network (override
 example to read `x-forwarded-for` behind a proxy). After `maxFailures` inside
 `windowMs` the caller is locked out for `lockoutMs`, and the callback is not
 even consulted during lockout, so the right password does not get through
-either. The counter lives in process memory, per server. A host configured
+either. A successful login clears the failures of that user name only, so the
+failures of several users behind one address add up. The counter lives in
+process memory, per server. A host configured
 with only `password` refuses key logins, and vice versa.
 
 ## Resumable sessions
