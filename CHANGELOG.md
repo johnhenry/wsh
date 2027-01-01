@@ -1,9 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.76.0 / Rust `rust-v0.43.0` (2027-01-01)
+
+A signal such as Ctrl-C no longer waits behind much input over WebTransport and on sealed connections; update both ends for it. `wsh` takes IPv6 addresses with a zone, and the npm package has a new command, `wsh-http-fetch`.
 
 ### Upgrading
 
+- Rust: `wsh scp` and `wsh ls` read a name that begins with an IPv6 address, such as `::1:x`, as a host. For a local file write `./` in front (#470).
 - `createHttpFetchOperator({ allow })`: a rule that is itself an address which is not public, such as `127.0.0.1:8080`, now opens that address (#356). It opened nothing before. If you have such a rule and do not want that, take it out. Blocks, `*` and names are as before.
 
 ### Added
