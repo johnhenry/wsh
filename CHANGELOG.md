@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.78.1 (2027-01-01)
+
+A security fix for npm hosts with password logins. The Rust programs are not affected and stay at `rust-v0.45.0`.
+
+### Upgrading
+
+- **Update the npm package if several people log in to your host with passwords.** Nothing has to change in your code.
+- The failed logins of several users behind one address now add up, whoever logs in between. If many users reach your host through one proxy or VPN, `auth.rateLimit.key` can count in another way, for example by the address your own proxy added to `x-forwarded-for` (a client can write the rest of that header).
+
+### Security
+
+- **A login of one's own no longer resets the limit for other users.** The limit of failed password logins of an npm host (`createWshServer` or `createMemoryHost` with `auth.password`) was reset by every successful login from the same address. Somebody with an account on the host could log in now and then, and so try any number of passwords for the accounts of others. Now a login clears the failures of its own user name only. Affected: npm 0.19.0 to 0.78.0. Hosts with a single user, or with keys only, are not affected.
+
+If you cannot update: turn `auth.password` off and use keys.
+
 ## 0.78.0 / Rust `rust-v0.45.0` (2027-01-01)
 
 Two security fixes for npm hosts with password logins. `wsh-server` can be reached over IPv6, all output of a command arrives before its exit, `wsh keys | head` no longer crashes, and `createWshServer` tells you about a misspelled option.

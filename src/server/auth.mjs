@@ -145,13 +145,14 @@ const MAX_KEYS = 10_000;
  * Failure throttle for password logins, keyed (by default) on the peer's
  * address. After `maxFailures` failures inside `windowMs` the key is locked
  * for `lockoutMs`, during which the password callback is not even called.
- * A success clears the key. In-memory and per-process, by design.
+ * A success clears the failures of that user name only: somebody with a login of their own cannot use it to go on guessing the
+ * passwords of others. In-memory and per-process, by design.
  *
  * Each check holds a place from before it starts (`take`) until its result is known, and there are only as many places as failures
  * are left: guesses made at the same moment cannot all pass before the first has failed. A login that finds no place waits for one.
  */
 export class FailureLimiter {
-  /** @type {Map<string, { failures: number[], lockedUntil: number, checking: number, waiting: Set<(ok: boolean) => void> }>} */
+  /** @type {Map<string, { failures: Array<{ at: number, user: string | undefined }>, lockedUntil: number, checking: number, waiting: Set<(ok: boolean) => void> }>} */
   #entries = new Map();
   #now;
   constructor({ maxFailures = 5, windowMs = 60_000, lockoutMs = 60_000, now = Date.now } = {}) {
@@ -171,12 +172,13 @@ export class FailureLimiter {
    * A place to check one password in. `end(ok)` gives it back, with the result: null when nothing was checked.
    * @param {string} key
    * @param {AbortSignal} [signal] - the client has gone: stop waiting
+   * @param {string} [user] - whose password is checked
    * @returns {Promise<{ end(ok: boolean | null): void } | null>} null: locked out, too many are waiting, or it took too long
    */
-  async take(key, signal) {
+  async take(key, signal, user) {
     if (signal?.aborted || this.lockedFor(key) > 0) return null;
     const e = this.#entry(key);
-    if (e.waiting.size === 0 && this.#hasPlace(e)) return this.#place(key, e);
+    if (e.waiting.size === 0 && this.#hasPlace(e)) return this.#place(key, e, user);
     if (e.waiting.size >= MAX_WAITING) return null;
     return new Promise((resolve) => {
       const leave = () => done(false);
@@ -186,7 +188,7 @@ export class FailureLimiter {
         clearTimeout(timer);
         signal?.removeEventListener('abort', leave);
         e.waiting.delete(done);
-        resolve(ok ? this.#place(key, e) : null);
+        resolve(ok ? this.#place(key, e, user) : null);
       };
       signal?.addEventListener('abort', leave, { once: true });
       e.waiting.add(done);
@@ -207,11 +209,11 @@ export class FailureLimiter {
   /** There is always one: after a lockout that is shorter than the window, one check at a time. */
   #hasPlace(e) {
     const t = this.#now();
-    while (e.failures.length && t - e.failures[0] >= this.windowMs) e.failures.shift();
+    while (e.failures.length && t - e.failures[0].at >= this.windowMs) e.failures.shift();
     return !(e.checking >= Math.max(1, this.maxFailures - e.failures.length));
   }
 
-  #place(key, e) {
+  #place(key, e, user) {
     e.checking++;
     let held = true;
     let ended = false;
@@ -220,9 +222,9 @@ export class FailureLimiter {
         held = false;
         clearTimeout(timer);
         e.checking--;
-        if (ok === false) this.#failed(e);
+        if (ok === false) this.#failed(e, user);
       }
-      if (ok) { e.failures.length = 0; e.lockedUntil = 0; }
+      if (ok) this.#succeeded(e, user);
       this.#next(key, e);
     };
     const timer = setTimeout(() => giveBack(false), CHECK_MS);
@@ -230,9 +232,16 @@ export class FailureLimiter {
     return { end: (ok) => { if (!ended) { ended = true; giveBack(ok); } } };
   }
 
-  #failed(e) {
+  #succeeded(e, user) {
+    const others = e.failures.filter((f) => f.user !== user);
+    if (others.length === e.failures.length) return; // nothing of this user's: a lockout is not theirs to end
+    e.failures = others;
+    if (others.length < this.maxFailures) e.lockedUntil = 0;
+  }
+
+  #failed(e, user) {
     const t = this.#now();
-    e.failures.push(t);
+    e.failures.push({ at: t, user });
     this.#hasPlace(e); // forgets the old ones
     if (e.failures.length >= this.maxFailures) e.lockedUntil = t + this.lockoutMs;
   }

@@ -605,7 +605,10 @@ callback is not even consulted during lockout, so the right password does not
 get through either. The limit also holds for guesses made at the same moment: no more passwords of one peer are checked at once
 than it has failures left, and further logins wait for their turn, up to 1,000 of them for up to 8 s (then `rate-limited`). So many users
 behind one address can log in at the same time. A check that throws is a failure; one that has not answered after 60 s counts as one
-until it answers. The counter is in-process memory and per server.
+until it answers. A successful login clears the failures of that user name only: those for other names still count, so an account of
+one's own does not help to guess the passwords of others. With one failure left, logins are checked one at a time. In a
+`rateLimit.key` of your own, take from `x-forwarded-for` only the part your own proxy added, because a client can write the rest; and
+bring a user name to the form your password check uses (for example lower case), or each spelling has a limit of its own. The counter is in-process memory and per server.
 
 ### Files: write and rename
 

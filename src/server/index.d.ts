@@ -48,7 +48,7 @@ export interface WshServerAuthOptions {
   password?: (username: string, password: string) => boolean | Promise<boolean>;
   /** Password-failure throttle. */
   rateLimit?: {
-    /** Failures inside `windowMs` before lockout (default 5). No more passwords than this are checked at the same time; further logins wait their turn. */
+    /** Failures inside `windowMs` before lockout (default 5). A successful login clears those of its own user name only. No more passwords than this are checked at the same time; further logins wait their turn. */
     maxFailures?: number;
     /** Failure counting window (default 60000). */
     windowMs?: number;
