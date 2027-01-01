@@ -11,6 +11,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { networkInterfaces, tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { WshClient } from '../../src/index.mjs';
 import { listeningPort } from './helpers/listening.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -97,6 +98,21 @@ describe('the addresses wsh-server listens on', () => {
     const server = await serve();
     const logins = async (address) => { let n = 0; for (let i = 0; i < 6; i++) if (await reaches(server, 'ws', address)) n++; return n; };
     assert.deepEqual([await logins('127.0.0.1'), await logins('::1')], [5, 5], server.text());
+  });
+
+  it('the limit of logins also holds for guesses at the same moment', async () => {
+    const hash = execFileSync(SERVER_BIN, ['hash-password'], { env, input: 'right\n', encoding: 'utf8' }).trim();
+    const server = await serve({ config: `[auth]\nallow_password = true\n[auth.password_hashes]\n"${user}" = '${hash}'\n` });
+    const guess = () => new WshClient().connect(`wss://127.0.0.1:${server.port}`, { username: user, password: 'wrong', transport: 'ws' }).then(() => 'ok', (e) => e.reason ?? e.message);
+    const before = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+    process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0'; // its certificate was made a moment ago
+    try {
+      const answers = await Promise.all(Array.from({ length: 30 }, guess));
+      const of = (text) => answers.filter((a) => a.includes(text)).length;
+      assert.deepEqual([of('invalid password'), of('too many auth attempts')], [5, 25], JSON.stringify(answers));
+    } finally {
+      if (before === undefined) delete process.env.NODE_TLS_REJECT_UNAUTHORIZED; else process.env.NODE_TLS_REJECT_UNAUTHORIZED = before;
+    }
   });
 
   it('a bind that is not an address is refused at the start', () => {

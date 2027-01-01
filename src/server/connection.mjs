@@ -416,6 +416,8 @@ export function createConnectionFactory(cfg) {
     let loginTimer = null;
     /** Set when the login deadline has passed: nothing the peer sends after that is handled, and a login still in flight does not complete. */
     let loginExpired = false;
+    /** The client has gone, or the login took too long: it no longer waits for its turn. */
+    const loginGone = new AbortController();
     /** Set when the login was refused: the peer is being told, and nothing more of it is handled. */
     let loginRefused = false;
     let loginBytes = 0;
@@ -549,6 +551,7 @@ export function createConnectionFactory(cfg) {
     function shutdown(why, tell) {
       if (state.closed) return;
       state.closed = true;
+      loginGone.abort();
       for (const go of roomWaiters.splice(0)) go();
       liveConnections.delete(live);
       clearTimeout(ttlTimer);
@@ -580,7 +583,7 @@ export function createConnectionFactory(cfg) {
     // first, then the connection is torn down.
     // The messages already queued are still served first (the last ones of a peer that is closing are not lost), but a gateway request the network is still working
     // on is told at once: its peer is gone, and the queue would otherwise wait for the network until its own timeout.
-    const shutdownAfterQueue = (why, tell) => { gateway?.abortPending?.(); inTurn(() => shutdown(why, tell)); };
+    const shutdownAfterQueue = (why, tell) => { gateway?.abortPending?.(); loginGone.abort(); inTurn(() => shutdown(why, tell)); };
 
     // ── Input that waits ──────────────────────────────────────────────
     // What the peer sent counts against its window until it was handled and, for input, until the program has taken it. So a program that
@@ -834,6 +837,7 @@ export function createConnectionFactory(cfg) {
       loginTimer = setTimeout(async () => {
         if (state.closed || state.authed) return;
         loginExpired = true;
+        loginGone.abort();
         log('login not completed in time');
         reportRefused('login-timeout', `the login was not completed within ${cfg.loginTimeoutMs} ms of the connection`);
         await boundedFinal(deliverRaw(authFail({ reason: 'the login was not completed in time (login-timeout)' })));
@@ -1023,19 +1027,20 @@ export function createConnectionFactory(cfg) {
       if (m.method !== 'password' || typeof m.password !== 'string') return refuse('expected a password AUTH', 'bad-request');
       const rl = cfg.rateLimit;
       const key = rl.key({ address: remote.address, headers: remote.headers, username: state.username });
-      const locked = rl.limiter.lockedFor(key);
-      if (locked > 0) {
+      const place = await rl.limiter.take(key, loginGone.signal);
+      if (loginGone.signal.aborted) { place?.end(null); return; }
+      if (!place) {
         // Not even evaluated: a locked-out caller learns nothing and costs nothing.
-        return refuse(`too many failed attempts; try again in ${Math.ceil(locked / 1000)}s`, 'rate-limited');
+        const locked = rl.limiter.lockedFor(key);
+        return refuse(locked > 0 ? `too many failed attempts; try again in ${Math.ceil(locked / 1000)}s` : 'too many attempts at the same time; try again', 'rate-limited');
       }
       let ok = false;
       try { ok = (await cfg.methods.password(state.username, m.password)) === true; } catch (e) { log(`password check threw: ${e.message}`); }
+      place.end(ok);
       if (!ok) {
-        rl.limiter.fail(key);
         if (rl.failureDelayMs > 0) await new Promise((r) => setTimeout(r, rl.failureDelayMs));
         return refuse('authentication failed', 'unauthorized');
       }
-      rl.limiter.succeed(key);
       if (loginExpired) return;
       state.authed = true;
       await grantAuth();
