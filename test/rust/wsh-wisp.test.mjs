@@ -30,7 +30,7 @@ const NAMES = { 'public.test': [PUBLIC], 'also-public.test': [PUBLIC], 'other-pu
 let dir; let echo; let udp;
 before(async () => {
   assert.ok(existsSync(WSH_BIN), `expected the built wsh at ${WSH_BIN} (cargo build -p wsh-cli, or set WSH_BIN)`);
-  assert.ok(existsSync(TEST_NET), `expected ${TEST_NET} (cargo build -p wsh-cli --examples)`);
+  assert.ok(existsSync(TEST_NET), `expected ${TEST_NET} (cargo build -p wsh-cli --example wisp_test_net --features wisp-test-net)`);
   dir = mkdtempSync(path.join(tmpdir(), 'wsh-wisp-rs-'));
   echo = net.createServer((s) => { s.on('error', () => {}); s.pipe(s); });
   await once(echo.listen(0, '127.0.0.1'), 'listening');
@@ -205,9 +205,13 @@ describe('wsh wisp: HTTP', () => {
     const text = await client(r);
     text.ws.send('hello');
     assert.equal((await text.closed()).code, 1003);
-    const large = await client(r);
-    large.ws.send(Buffer.alloc(1024 * 1024 + 1));
-    assert.equal((await large.closed()).code, 1009);
+    // Several times and with more behind it: bytes that the relay left unread would reset the connection, and the code would be lost (1006).
+    for (let i = 0; i < 10; i++) {
+      const large = await client(r);
+      large.ws.send(Buffer.alloc(1024 * 1024 + 1));
+      large.ws.send(Buffer.alloc(1024 * 1024));
+      assert.equal((await large.closed()).code, 1009, `message ${i}`);
+    }
   });
 });
 

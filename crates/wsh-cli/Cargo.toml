@@ -12,6 +12,14 @@ publish = false
 name = "wsh"
 path = "src/main.rs"
 
+[features]
+# The relay of `wsh wisp` with a table of names, for test/rust/wsh-wisp.test.mjs (#368). `wsh` itself is the same with and without it.
+wisp-test-net = []
+
+[[example]]
+name = "wisp_test_net"
+required-features = ["wisp-test-net"]
+
 [dependencies]
 wsh-core = { path = "../wsh-core" }
 wsh-client = { path = "../wsh-client" }

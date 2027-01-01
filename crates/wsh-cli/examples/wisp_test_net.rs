@@ -1,6 +1,6 @@
 //! `wsh wisp` with a network for the tests (#368): names from a table, and every address that the guard has checked is dialled at one local
 //! server, so that a destination is a public address for the relay and a loopback socket in fact. `wsh wisp` itself never dials loopback,
-//! and has no switch for this: that is why it is a program of its own. Used by `test/rust/wsh-wisp.test.mjs`.
+//! and has no switch for this: that is why it is a program of its own, and only built with the feature `wisp-test-net`. Used by `test/rust/wsh-wisp.test.mjs`.
 
 /// As in `main.rs`.
 macro_rules! say {

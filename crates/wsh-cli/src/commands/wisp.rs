@@ -21,6 +21,7 @@ use hyper::header::{self, HeaderMap, HeaderValue};
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use serde_json::{json, Map, Value};
+use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::time::{timeout, Instant, MissedTickBehavior};
@@ -376,10 +377,16 @@ impl<D: Dialer<Socket = Socket> + Sync + 'static> Relay<D> {
         self.sessions.fetch_add(1, Ordering::SeqCst);
         let _ = self.server.serve(client, version, &mut from, &mut to).await;
         self.sessions.fetch_sub(1, Ordering::SeqCst);
-        // What the client still sends is read until it has answered the close: unread, it would reset the connection and the close
-        // code would be lost.
+        // What the client still sends is read until it closes: unread, it would reset the connection and the close code would be
+        // lost. Read as bytes, because after a message that is too large the WebSocket gives no more.
         let _ = timeout(PATIENCE, async {
             while let Some(Ok(_)) = from.0.next().await {}
+            let Ok(mut ws) = from.0.reunite(to.0) else {
+                return;
+            };
+            let io = ws.get_mut();
+            let _ = io.shutdown().await;
+            let _ = tokio::io::copy(io, &mut tokio::io::sink()).await;
         })
         .await;
     }
