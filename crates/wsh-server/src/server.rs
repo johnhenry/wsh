@@ -575,11 +575,7 @@ impl WshServer {
     pub async fn run(self, tls_config: Arc<rustls::ServerConfig>) -> WshResult<()> {
         let server = Arc::new(self);
 
-        let any_addr = |port: u16| -> WshResult<SocketAddr> {
-            format!("0.0.0.0:{port}")
-                .parse()
-                .map_err(|e| WshError::Other(format!("invalid address: {e}")))
-        };
+        let bind = crate::transport::Bind::new(server.config.bind);
 
         // The port the listeners really got. `--port 0` (#320) lets the operating system choose it, so
         // a test (or a supervisor) never has to pick a number ahead of the bind: the TCP socket is bound
@@ -590,15 +586,21 @@ impl WshServer {
             let mut attempt = 0;
             loop {
                 attempt += 1;
-                let tcp = tokio::net::TcpListener::bind(any_addr(0)?)
-                    .await
-                    .map_err(|e| WshError::Transport(format!("WSS bind failed: {e}")))?;
+                let tcp = match websocket::bind_tcp(bind, 0) {
+                    Ok(tcp) => tcp,
+                    Err(e) if attempt < 32 => {
+                        debug!(error = %e, "port taken for TCP, choosing another");
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
                 let port = tcp
                     .local_addr()
                     .map_err(|e| WshError::Transport(format!("WSS local_addr failed: {e}")))?
                     .port();
                 match webtransport::start_listener(
-                    any_addr(port)?,
+                    bind,
+                    port,
                     &server.config.cert_path,
                     &server.config.key_path,
                 )
@@ -613,7 +615,8 @@ impl WshServer {
             }
         } else {
             let (endpoint, wt_rx) = webtransport::start_listener(
-                any_addr(requested_port)?,
+                bind,
+                requested_port,
                 &server.config.cert_path,
                 &server.config.key_path,
             )
@@ -638,7 +641,8 @@ impl WshServer {
             )?,
             None => {
                 websocket::start_listener(
-                    any_addr(port)?,
+                    bind,
+                    port,
                     tls_config,
                     server.login_timeout(),
                     server.config.relay_wisp_tunnels,
@@ -788,6 +792,7 @@ impl WshServer {
         });
 
         info!(
+            address = %bind.at(port).ip(),
             webtransport_port = port,
             websocket_port = port,
             relay = server.config.enable_relay,
@@ -797,7 +802,7 @@ impl WshServer {
             // For a supervisor that asked for an OS-chosen port (#320): this line, on stdout, comes
             // after both listeners are bound. Printed only for `--port 0`, so a server started on a
             // fixed port prints exactly what it always did.
-            println!("listening on 0.0.0.0:{port}");
+            println!("listening on {}", bind.at(port));
         }
 
         // Accept connections from both transports
@@ -5808,6 +5813,7 @@ mod wisp_reverse_connect_e2e_tests {
     fn test_server_config(port: u16) -> ServerConfig {
         ServerConfig {
             port,
+            bind: None,
             cert_path: PathBuf::from("/nonexistent/cert.pem"),
             key_path: PathBuf::from("/nonexistent/key.pem"),
             max_sessions: 10,
@@ -5944,9 +5950,15 @@ mod wisp_reverse_connect_e2e_tests {
             ws_rx: _ws_rx,
             mut wisp_guest_rx,
             mut wisp_connect_rx,
-        } = websocket::start_listener(bound_addr, tls_config, None, true)
-            .await
-            .unwrap();
+        } = websocket::start_listener(
+            crate::transport::Bind::new(Some(bound_addr.ip())),
+            bound_addr.port(),
+            tls_config,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
 
         let server = Arc::new(WshServer::new(test_server_config(bound_addr.port())).unwrap());
         {

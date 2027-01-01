@@ -10,8 +10,11 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 use wsh_core::{WshError, WshResult};
+use wtransport::config::Ipv6DualStackConfig;
 use wtransport::endpoint::endpoint_side;
 use wtransport::{Endpoint, Identity, ServerConfig};
+
+use super::{network, peer_address, Bind};
 
 /// A handle to an accepted WebTransport connection.
 pub struct WebTransportConnection {
@@ -165,14 +168,6 @@ impl Drop for Place {
     }
 }
 
-/// What counts as one address: an IPv4 address, or the /64 of an IPv6 address, which one machine can use as it likes.
-fn network(address: IpAddr) -> IpAddr {
-    match address.to_canonical() {
-        IpAddr::V6(v6) => IpAddr::V6((u128::from(v6) >> 64 << 64).into()),
-        v4 => v4,
-    }
-}
-
 fn before_login() -> wtransport::config::QuicTransportConfig {
     let mut config = wtransport::config::QuicTransportConfig::default();
     config.receive_window(wtransport::quinn::VarInt::from_u32(UNREAD_BEFORE_LOGIN));
@@ -188,15 +183,26 @@ pub fn logged_in(connection: &wtransport::Connection) {
 
 /// Start the WebTransport listener.
 pub async fn start_listener(
-    bind_addr: SocketAddr,
+    bind: Bind,
+    port: u16,
     cert_path: &Path,
     key_path: &Path,
 ) -> WshResult<(WebTransportEndpoint, mpsc::Receiver<WebTransportConnection>)> {
     let identity = Identity::load_pemfiles(cert_path, key_path)
         .await
         .map_err(|e| WshError::Transport(format!("failed to load WebTransport identity: {e}")))?;
-    let server_config = ServerConfig::builder()
-        .with_bind_address(bind_addr)
+    bind.ipv4_is_free(socket2::Type::DGRAM, port)
+        .map_err(|e| WshError::Transport(format!("WebTransport bind failed: {e}")))?;
+    let bind_addr = bind.at(port);
+    let builder = ServerConfig::builder();
+    let server_config = match bind_addr {
+        SocketAddr::V4(_) => builder.with_bind_address(bind_addr),
+        SocketAddr::V6(addr) if bind.both => {
+            builder.with_bind_address_v6(addr, Ipv6DualStackConfig::Allow)
+        }
+        SocketAddr::V6(addr) => builder.with_bind_address_v6(addr, Ipv6DualStackConfig::Deny),
+    };
+    let server_config = server_config
         .with_custom_transport(identity, before_login())
         .build();
     let endpoint = Arc::new(
@@ -214,7 +220,7 @@ pub async fn start_listener(
         let sessions = Arc::new(());
         loop {
             let incoming = listener_endpoint.accept().await;
-            let from = incoming.remote_address().ip();
+            let from = peer_address(incoming.remote_address()).ip();
             let unfinished = listener_endpoint
                 .open_connections()
                 .saturating_sub(Arc::strong_count(&sessions) - 1);
@@ -277,7 +283,7 @@ async fn accept(
             return None;
         }
     };
-    let remote = request.remote_address();
+    let remote = peer_address(request.remote_address());
     debug!(
         remote = %remote,
         authority = %request.authority(),
@@ -301,6 +307,10 @@ mod tests {
     use super::*;
     use wsh_core::WshError;
 
+    fn ipv4_loopback() -> Bind {
+        Bind::new(Some("127.0.0.1".parse().unwrap()))
+    }
+
     #[tokio::test]
     async fn start_listener_fails_when_identity_files_are_missing() {
         let suffix = SystemTime::now()
@@ -310,8 +320,7 @@ mod tests {
         let cert_path = PathBuf::from(format!("/tmp/wsh-missing-cert-{suffix}.pem"));
         let key_path = PathBuf::from(format!("/tmp/wsh-missing-key-{suffix}.pem"));
 
-        let err = match start_listener("127.0.0.1:0".parse().unwrap(), &cert_path, &key_path).await
-        {
+        let err = match start_listener(ipv4_loopback(), 0, &cert_path, &key_path).await {
             Ok(_) => panic!("listener startup unexpectedly succeeded"),
             Err(err) => err,
         };
@@ -382,7 +391,7 @@ mod tests {
         let (cert_path, key_path) = (dir.join("cert.pem"), dir.join("key.pem"));
         std::fs::write(&cert_path, cert.pem()).unwrap();
         std::fs::write(&key_path, key.serialize_pem()).unwrap();
-        let started = start_listener("127.0.0.1:0".parse().unwrap(), &cert_path, &key_path).await;
+        let started = start_listener(ipv4_loopback(), 0, &cert_path, &key_path).await;
         std::fs::remove_dir_all(&dir).unwrap();
         started.unwrap()
     }

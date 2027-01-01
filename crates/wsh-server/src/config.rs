@@ -115,6 +115,11 @@ pub struct McpToolSection {
 pub struct ServerSection {
     #[serde(default = "default_port")]
     pub port: u16,
+    /// The address to listen on, for both WebTransport and WebSocket. Absent = every address of this
+    /// host, IPv6 and IPv4. An address means that address only: `0.0.0.0` is every IPv4 address and
+    /// no IPv6, `::` every IPv6 address and no IPv4.
+    #[serde(default)]
+    pub bind: Option<String>,
     #[serde(default = "default_cert_path")]
     pub cert: String,
     #[serde(default = "default_key_path")]
@@ -179,6 +184,7 @@ impl Default for ServerSection {
     fn default() -> Self {
         Self {
             port: default_port(),
+            bind: None,
             cert: default_cert_path(),
             key: default_key_path(),
             max_sessions: default_max_sessions(),
@@ -668,6 +674,8 @@ fn default_true() -> bool {
 pub struct ServerConfig {
     /// Port for the QUIC (WebTransport) listener.
     pub port: u16,
+    /// Address to listen on; `None` = every address, IPv6 and IPv4.
+    pub bind: Option<std::net::IpAddr>,
     /// Path to the TLS certificate PEM file (tilde-expanded).
     pub cert_path: PathBuf,
     /// Path to the TLS private key PEM file (tilde-expanded).
@@ -764,6 +772,7 @@ impl ServerConfig {
     ///
     /// * `config_path` - Optional path to the TOML config file (tilde is expanded).
     /// * `cli_port` - Override for the QUIC listener port.
+    /// * `cli_bind` - Override for the address to listen on.
     /// * `cli_cert` - Override for the TLS certificate path.
     /// * `cli_key` - Override for the TLS key path.
     /// * `cli_max_sessions` - Override for the maximum session count.
@@ -778,6 +787,7 @@ impl ServerConfig {
     pub fn load(
         config_path: Option<&Path>,
         cli_port: Option<u16>,
+        cli_bind: Option<std::net::IpAddr>,
         cli_cert: Option<&str>,
         cli_key: Option<&str>,
         cli_max_sessions: Option<usize>,
@@ -817,6 +827,15 @@ impl ServerConfig {
 
         // Merge CLI overrides
         let port = cli_port.unwrap_or(file_config.server.port);
+        let bind = match (cli_bind, &file_config.server.bind) {
+            (Some(ip), _) => Some(ip),
+            (None, None) => None,
+            (None, Some(text)) => Some(text.parse().map_err(|_| {
+                wsh_core::WshError::Other(format!(
+                    "config: [server] bind must be an IP address, not {text:?}"
+                ))
+            })?),
+        };
         let cert_str = cli_cert
             .map(|s| s.to_string())
             .unwrap_or(file_config.server.cert);
@@ -913,6 +932,7 @@ impl ServerConfig {
 
         Ok(Self {
             port,
+            bind,
             cert_path: expand_tilde_str(&cert_str),
             key_path: expand_tilde_str(&key_str),
             max_sessions,
@@ -1097,14 +1117,46 @@ mod tests {
         let dir = scratch_dir("test");
         let path = dir.join("config.toml");
         std::fs::write(&path, toml_text).unwrap();
-        let cfg = ServerConfig::load(Some(&path), None, None, None, None, None, None, false)
+        let cfg = ServerConfig::load(Some(&path), None, None, None, None, None, None, None, false)
             .expect("config loads");
         std::fs::remove_dir_all(&dir).ok();
         cfg
     }
 
     fn load_defaults() -> ServerConfig {
-        ServerConfig::load(None, None, None, None, None, None, None, false).unwrap()
+        ServerConfig::load(None, None, None, None, None, None, None, None, false).unwrap()
+    }
+
+    #[test]
+    fn bind_is_an_address_and_the_command_line_goes_first() {
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        assert_eq!(load_defaults().bind, None);
+        assert_eq!(load("").bind, None);
+        // The exact line the CHANGELOG gives:
+        let ipv4_only = "[server]\nbind = \"0.0.0.0\"\n";
+        assert_eq!(load(ipv4_only).bind, Some(ip("0.0.0.0")));
+        assert_eq!(load("[server]\nbind = \"::1\"\n").bind, Some(ip("::1")));
+        for bad in ["localhost", "", "127.0.0.1:4422", "[::1]"] {
+            let why = load_err(&format!("[server]\nbind = {bad:?}\n"));
+            assert!(why.contains("[server] bind"), "{why}");
+        }
+        let dir = scratch_dir("bind");
+        let path = dir.join("config.toml");
+        std::fs::write(&path, ipv4_only).unwrap();
+        let chosen = Some(ip("127.0.0.1"));
+        let cfg = ServerConfig::load(
+            Some(&path),
+            None,
+            chosen,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+        );
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(cfg.unwrap().bind, chosen);
     }
 
     // ── client_env: allow-list by default (BREAKING, wsh #126 / #145) ──
@@ -1251,7 +1303,8 @@ reverse_bind_addr = "0.0.0.0"
         let dir = scratch_dir("bad");
         let path = dir.join("config.toml");
         std::fs::write(&path, "[gateway]\nreverse_bind_addr = \"all interfaces\"\n").unwrap();
-        let result = ServerConfig::load(Some(&path), None, None, None, None, None, None, false);
+        let result =
+            ServerConfig::load(Some(&path), None, None, None, None, None, None, None, false);
         std::fs::remove_dir_all(&dir).ok();
         assert!(result.is_err());
     }
@@ -1262,7 +1315,8 @@ reverse_bind_addr = "0.0.0.0"
         let dir = scratch_dir("seal");
         let path = dir.join("config.toml");
         std::fs::write(&path, toml_text).unwrap();
-        let result = ServerConfig::load(Some(&path), None, None, None, None, None, None, false);
+        let result =
+            ServerConfig::load(Some(&path), None, None, None, None, None, None, None, false);
         std::fs::remove_dir_all(&dir).ok();
         result.err().expect("config is refused").to_string()
     }

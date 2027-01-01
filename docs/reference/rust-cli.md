@@ -3164,6 +3164,7 @@ Commands:
 
 Options:
   -p, --port <PORT>                  Listen port [default: `[server] port` in the config file, else 4422]
+      --bind <IP>                    Address to listen on. Default: every address, IPv6 and IPv4. 0.0.0.0 is every IPv4 address and no IPv6
       --cert <CERT>                  TLS certificate (PEM)
       --key <KEY>                    TLS private key (PEM)
       --config <CONFIG>              Config file path [default: ~/.wsh/config.toml]

@@ -1480,7 +1480,7 @@ impl Inner {
                                 listener_id,
                                 Box::new(ReverseConn::new(stream, slot, idle)),
                                 watch,
-                                peer.ip().to_string(),
+                                peer.ip().to_canonical().to_string(),
                                 peer.port(),
                             )
                             .await;

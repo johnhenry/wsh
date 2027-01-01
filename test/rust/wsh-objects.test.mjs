@@ -13,7 +13,7 @@ import { describe, it, before, after, afterEach } from 'node:test';
 import './helpers/guard.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -142,12 +142,12 @@ async function pageHost({ expose, authorizedKeys, world = makeWorld() } = {}) {
 const base = (via, extra = []) => ['--accept-new-host-key', '--via', via, ...extra];
 
 /** `wsh --sealed --via <url> objects alice@tab.example ...args`; resolves when it exits. */
-function runWsh(h, via, args, { sealed = true, identity, timeout = 60_000, input } = {}) {
+function runWsh(h, via, args, { sealed = true, identity, timeout = 60_000, input, stdout = 'pipe', leave = false } = {}) {
   const argv = [...base(via, [...(sealed ? ['--sealed'] : []), ...(identity ? ['-i', identity] : [])]), 'objects', 'alice@tab.example', ...args];
   return new Promise((resolve, reject) => {
-    const child = spawn(WSH_BIN, argv, { env: cleanEnv(h.home), stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawn(WSH_BIN, argv, { env: cleanEnv(h.home), stdio: ['pipe', stdout, 'pipe'] });
     const out = []; const err = [];
-    child.stdout.on('data', (d) => out.push(d)); child.stderr.on('data', (d) => err.push(d));
+    child.stdout?.on('data', (d) => { out.push(d); if (leave) child.stdout.destroy(); }); child.stderr.on('data', (d) => err.push(d));
     const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error(`wsh ${args.join(' ')} did not exit: ${Buffer.concat(err)}`)); }, timeout);
     child.once('close', (code) => { clearTimeout(timer); resolve({ code, stdoutBytes: Buffer.concat(out), stdout: Buffer.concat(out).toString('utf8'), stderr: Buffer.concat(err).toString('utf8') }); });
     if (input !== undefined) child.stdin.end(input); else child.stdin.end();
@@ -330,6 +330,33 @@ describe('wsh --sealed objects watch: events from a page host', () => {
     assert.equal(got[1].data.detail, 'two');
     assert.deepEqual(got.map((e) => [e.dropped, e.dropped_here]), [[0, 0], [0, 0]]);
     await until(() => world.bus.listening('ping') === 0, 'the page to drop its listener when the watch ended');
+  });
+
+  it('ends with the first event that nobody reads any more, as in `watch ... | head -1`', async () => {
+    const { wsh, world } = await pageHost();
+    const watching = wsh(['watch', 'window.app.bus@ping', '--field', 'detail'], { leave: true, timeout: 20_000 });
+    await until(() => world.bus.listening('ping') === 1, 'the subscription on the page');
+    const events = setInterval(() => world.bus.emit('ping', 1), 200);
+    try {
+      const r = await watching;
+      assert.equal(r.code, 0, r.stderr);
+      assert.match(r.stderr, /wsh objects: subscribed\n$/);
+    } finally { clearInterval(events); }
+    await until(() => world.bus.listening('ping') === 0, 'the page to drop its listener');
+  });
+
+  it('ends, and fails, when an event cannot be written', { skip: !existsSync('/dev/full') && 'no /dev/full here' }, async () => {
+    const { wsh, world } = await pageHost();
+    const full = openSync('/dev/full', 'w');
+    try {
+      const watching = wsh(['watch', 'window.app.bus@ping', '--field', 'detail'], { stdout: full, timeout: 20_000 });
+      await until(() => world.bus.listening('ping') === 1, 'the subscription on the page');
+      world.bus.emit('ping', 1);
+      const r = await watching;
+      assert.equal(r.code, 1, r.stderr);
+      assert.match(r.stderr, /cannot write to stdout/);
+    } finally { closeSync(full); }
+    await until(() => world.bus.listening('ping') === 0, 'the page to drop its listener');
   });
 
   it('a burst past the host\'s bounded queue is dropped and counted, and the count is told with the next event', async () => {

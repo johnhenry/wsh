@@ -19,7 +19,6 @@
 //! - exit status: 0 the client closed its side, 1 the host was lost for good, 2 it could not start.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::Write;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -144,10 +143,7 @@ fn note(line: &str) {
 
 /// stdout is the protocol: one line per message, flushed.
 fn emit(message: &Value) {
-    let mut out = std::io::stdout().lock();
-    let _ = serde_json::to_writer(&mut out, message);
-    let _ = out.write_all(b"\n");
-    let _ = out.flush();
+    println!("{message}");
 }
 
 enum Input {
@@ -744,7 +740,7 @@ async fn shutdown_signal() {
 /// `wsh mcp`: never returns; the process exits with the bridge's status.
 pub async fn run(opts: Options) -> anyhow::Result<()> {
     let code = start(opts).await;
-    std::process::exit(code);
+    crate::stdout::exit(code);
 }
 
 async fn start(opts: Options) -> i32 {

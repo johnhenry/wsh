@@ -7,7 +7,7 @@
 //! Exit status: 0 stopped by a signal, 2 it could not start.
 
 use std::convert::Infallible;
-use std::io::{self, Write};
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -536,8 +536,7 @@ pub async fn relay<D: Dialer<Socket = Socket> + Sync + 'static>(
         sessions: AtomicUsize::new(0),
     });
     // A closed stdout is no reason to stop.
-    let _ = io::stdout().write_all(lines.join("\n").as_bytes());
-    let _ = io::stdout().flush();
+    print!("{}", lines.join("\n"));
 
     let guard = relay.server.guard();
     let print_counters = || {

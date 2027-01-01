@@ -37,6 +37,11 @@ restricted host with no shell. `fs.root` confines every path: `..`, absolute
 paths and symlinks pointing out of it are refused -- for `write` and `rename`
 (both paths) exactly as for `read`.
 
+An option it does not know, such as a misspelled one, has no effect, and `createWshServer` says so: one Node warning per call
+(code `WSH_UNKNOWN_OPTION`) names them all, with the option each may have been meant to be. Options inside `auth`, `exec`, `gateway` and
+the like are checked too. Only names are shown, never values. What belongs to others is not checked: `tls` (the options of `https.createServer`),
+`extensions`, and the names of your rpc protocols.
+
 **Login names (`usernamePattern`).** A host admits only names of an OS account's shape, `^[A-Za-z_][A-Za-z0-9_.-]{0,63}$`, because a name reaches
 `exec` environments, file paths and logs. A host that does not map names to accounts (a page, or a mesh peer named by a base64url identity
 hash, which may start with a digit or `-`) says what it admits: `createWshServer({ usernamePattern: /^[A-Za-z0-9_-]{1,64}$/ })`, also on

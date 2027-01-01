@@ -40,7 +40,11 @@ pub async fn run(target: &str, port: u16, identity: &str, transport: Option<&str
         .context("failed to open PTY session")?;
 
     save_last_session(&resolved, port, identity)?;
-    interactive::run_session(session, &resolved.host).await?;
+    let ended = interactive::run_session(session, &resolved.host).await;
+    if ended.is_err() {
+        interactive::leave(&client).await;
+        return ended;
+    }
     // The host ended the session on purpose (wsh #349): say so, with its reason, and exit with the
     // status that means it rather than 0.
     if let Some(reason) = client.shutdown_reason() {

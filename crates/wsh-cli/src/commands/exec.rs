@@ -61,11 +61,8 @@ struct Copied {
     stderr_lost: Option<std::io::Error>,
 }
 
-/// Somebody wanted this output and could not have it, as with a full disk. A reader that has gone (`| head`; with a socket it can be a
-/// reset, and on macOS "not connected") wants no more, and with ssh too that is no error.
 fn is_loss(e: &std::io::Error) -> bool {
-    use std::io::ErrorKind::{BrokenPipe, ConnectionReset, NotConnected};
-    !matches!(e.kind(), BrokenPipe | ConnectionReset | NotConnected)
+    crate::stdout::is_loss(e.kind())
 }
 
 /// Lost output is not a success, whatever the command says.
@@ -126,7 +123,17 @@ pub async fn run(
     if want_tty {
         // A terminal for the command: raw keys out, output and resizes handled by the
         // same loop `wsh connect` runs, without its banners.
-        interactive::run_session_with(session.clone(), None).await?;
+        match interactive::run_session_with(session.clone(), None).await {
+            Ok(interactive::Ended::Closed) => {}
+            Ok(interactive::Ended::Unread(e)) => {
+                let e = anyhow::Error::new(e).context("failed to write PTY output to stdout");
+                exit_unwritten(&e, &session, &client).await
+            }
+            Err(e) => {
+                interactive::leave(&client).await;
+                return Err(e);
+            }
+        }
     } else {
         if !stdin_is_tty {
             forward_stdin(session.clone());
@@ -139,18 +146,8 @@ pub async fn run(
                 incomplete =
                     copied.cut_short.is_some() || copied.stderr_lost.as_ref().is_some_and(is_loss);
             }
-            Err(e) => {
-                // Only our own stdout fails here, with an `io::Error`.
-                let loss = e
-                    .chain()
-                    .find_map(|c| c.downcast_ref::<std::io::Error>())
-                    .is_none_or(is_loss);
-                if loss {
-                    say!("wsh: {e:#}");
-                }
-                let code = end_unread(&session, &client).await;
-                std::process::exit(if loss { status_after_loss(code) } else { code });
-            }
+            // Only our own stdout fails here, with an `io::Error`.
+            Err(e) => exit_unwritten(&e, &session, &client).await,
         }
     }
 
@@ -197,6 +194,23 @@ pub async fn run(
     std::io::stdout().flush().ok();
     crate::commands::forward::cleanup();
     std::process::exit(code);
+}
+
+/// Our stdout cannot be written, because of `e`: end the command, and exit.
+async fn exit_unwritten(
+    e: &anyhow::Error,
+    session: &WshSession,
+    client: &wsh_client::WshClient,
+) -> ! {
+    let loss = e
+        .chain()
+        .find_map(|c| c.downcast_ref::<std::io::Error>())
+        .is_none_or(is_loss);
+    if loss {
+        say!("wsh: {e:#}");
+    }
+    let code = end_unread(session, client).await;
+    std::process::exit(if loss { status_after_loss(code) } else { code });
 }
 
 /// Nobody takes the output any more: hang up on the command, and return its exit status, or 255 without one.

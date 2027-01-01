@@ -2,7 +2,7 @@
 //
 // A test used to pick a free port and hand it to the server; the number could be taken between the pick and the server's bind. With
 // `--port 0` the server asks the operating system, binds TCP (WebSocket) and UDP (WebTransport) to the SAME number, and only then prints
-// `listening on 0.0.0.0:<port>` on stdout. A server given a fixed port prints no such line (its output is unchanged).
+// `listening on <address>:<port>` on stdout. A server given a fixed port prints no such line (its output is unchanged).
 
 import { describe, it, after } from 'node:test';
 import './helpers/guard.mjs';
