@@ -2722,13 +2722,13 @@ impl WshServer {
         let (mut to_reader, mut from_reader) = ws_stream.split();
         // Ends with the reason for the guest, when it does not know yet.
         let input = async {
+            let mut there = true;
             loop {
                 match websocket::ws_next_raw(&mut from_reader).await {
                     Ok(Some(bytes)) => {
-                        if !session.send_reverse_data(stream_id, &bytes).await {
-                            // The guest is gone. What it sent still goes to the reader, and `output` ends the bridge.
-                            return std::future::pending().await;
-                        }
+                        // Without the guest this goes nowhere. What the guest sent still goes to the reader, and `output` ends the
+                        // bridge.
+                        there = there && session.send_reverse_data(stream_id, &bytes).await;
                     }
                     Ok(None) => return Some(0),
                     Err(e) => {
@@ -2767,6 +2767,11 @@ impl WshServer {
         drop(reverse_rx);
         if let Some(reason) = untold {
             session.close_reverse(stream_id, reason).await;
+        } else {
+            // A connection that is closed with input unread is reset, and the reader can lose the end of the output by that.
+            let rest =
+                async { while let Ok(Some(_)) = websocket::ws_next_raw(&mut from_reader).await {} };
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), rest).await;
         }
 
         session.why_cut(stream_id); // nobody asks any more
