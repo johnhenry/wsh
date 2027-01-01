@@ -484,6 +484,48 @@ enum Command {
         timeout_ms: u64,
     },
 
+    /// Make the HTTP requests that a wsh host (a page, for example) asks for over its rpc channel
+    /// `http-fetch`, from this computer, under the rules given (wsh #356). Prints a line for each request.
+    ///
+    /// It LENDS THIS COMPUTER'S PLACE ON THE NETWORK TO THE HOST, within the rules. An address that is not
+    /// public (loopback, your own network) is fetched from only if a rule is that very address, such as
+    /// `--allow 127.0.0.1:8080`, and the host asks for it as an address; a block such as 10.0.0.0/8 does not
+    /// open one, unlike in the gateway rules of `wsh` and `wsh-server`. Every redirect is judged again.
+    ///
+    /// Exit status: 0 stopped (Ctrl-C, SIGTERM); 1 the connection to the host was lost; 2 it could not start.
+    ///
+    ///   wsh --sealed http-fetch --allow api.example:443 --allow '*.cdn.example:443' alice@host
+    HttpFetch {
+        /// Target in [user@]host format, or a ws://, wss:// or https:// URL
+        target: String,
+
+        /// What may be fetched: HOST:PORT, *.DOMAIN:PORT, an address or block, or * (spec/hostport.md,
+        /// gateway-rule). Without a port: every port. Repeatable; at least one is required
+        #[arg(long = "allow", value_name = "RULE", required = true)]
+        allow: Vec<String>,
+
+        /// A method to allow; repeatable, and then only these (default: GET and HEAD)
+        #[arg(long = "method", value_name = "NAME")]
+        methods: Vec<String>,
+
+        /// Send the authorization header the host gives (default: such a request is refused)
+        #[arg(long = "allow-credentials")]
+        allow_credentials: bool,
+
+        /// Pin the host: its key fingerprint (64 hex digits) or an `ssh-ed25519 AAAA...` line. The host
+        /// must prove that key, whatever known_hosts says; known_hosts is neither read nor written.
+        #[arg(long = "host-key", value_name = "KEY")]
+        host_key: Option<String>,
+
+        /// To log in and to open the channel, in milliseconds
+        #[arg(long = "timeout", value_name = "MS", default_value_t = 15000, value_parser = clap::value_parser!(u64).range(1..))]
+        timeout_ms: u64,
+
+        /// Do not print a line for each request
+        #[arg(long)]
+        quiet: bool,
+    },
+
     /// List MCP tools available on a remote host
     Tools {
         /// Target host (optional, uses config default)
@@ -776,6 +818,7 @@ async fn main() {
                 | Command::Sftp { .. }
                 | Command::Targets { .. }
                 | Command::Mcp { .. }
+                | Command::HttpFetch { .. }
                 | Command::Objects { .. },
             ) => true,
             Some(_) => false,
@@ -1074,6 +1117,44 @@ async fn main() {
                 timeout: std::time::Duration::from_millis(timeout_ms),
             })
             .await
+        }
+        Some(Command::HttpFetch {
+            target,
+            allow,
+            methods,
+            allow_credentials,
+            host_key,
+            timeout_ms,
+            quiet,
+        }) => {
+            let host_key = match host_key.as_deref().map(commands::mcp::normalize_host_key) {
+                None => None,
+                Some(Ok(fp)) => Some(fp),
+                Some(Err(e)) => {
+                    say!("wsh http-fetch: {e}");
+                    std::process::exit(2);
+                }
+            };
+            let mut fetch = wsh_client::http_fetch::FetchOptions {
+                allow,
+                allow_credentials,
+                ..Default::default()
+            };
+            if !methods.is_empty() {
+                fetch.methods = methods.iter().map(|m| m.to_ascii_uppercase()).collect();
+            }
+            let code = commands::http_fetch::run(commands::http_fetch::Options {
+                target,
+                port,
+                transport: transport.clone(),
+                identity: identity.clone(),
+                host_key,
+                timeout: std::time::Duration::from_millis(timeout_ms),
+                quiet,
+                fetch,
+            })
+            .await;
+            std::process::exit(code);
         }
         Some(Command::Objects {
             target,

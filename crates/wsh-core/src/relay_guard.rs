@@ -89,6 +89,41 @@ pub trait Resolver: Send + Sync {
     fn lookup<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<Vec<IpAddr>, LookupError>>;
 }
 
+/// The resolver of the operating system.
+pub struct SystemResolver;
+
+impl Resolver for SystemResolver {
+    fn lookup<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<Vec<IpAddr>, LookupError>> {
+        Box::pin(async move {
+            let found = tokio::net::lookup_host((name, 0)).await;
+            let found = found.map_err(|e| lookup_error(&e.to_string()))?;
+            let mut all: Vec<IpAddr> = Vec::new();
+            for ip in found.map(|a| a.ip()) {
+                if !all.contains(&ip) {
+                    all.push(ip);
+                }
+            }
+            Ok(all)
+        })
+    }
+}
+
+/// The system says why only in words: those of glibc, musl, macOS and Windows for a name that does not exist.
+fn lookup_error(text: &str) -> LookupError {
+    let absent = [
+        "not known",
+        "does not resolve",
+        "No address associated",
+        "has no usable address",
+        "No such host is known",
+    ];
+    if absent.iter().any(|t| text.contains(t)) {
+        LookupError::NotFound
+    } else {
+        LookupError::Failed(text.to_string())
+    }
+}
+
 /// Connects sockets, to addresses only: there is no way to hand it a name.
 pub trait Dialer: Send + Sync {
     /// An open connection to a destination.
@@ -1374,6 +1409,27 @@ mod tests {
         dials: Mutex<Vec<(StreamKind, SocketAddr)>>,
         open: AtomicUsize,
         clock_ms: AtomicU64,
+    }
+
+    /// A name that ends in `.invalid` never exists. Where no resolver answers at all, that is a failure, not an absent name.
+    #[tokio::test]
+    async fn the_system_resolver() {
+        let local = SystemResolver.lookup("localhost").await.unwrap();
+        assert!(!local.is_empty() && local.iter().all(|ip| ip.is_loopback()));
+        assert!(SystemResolver.lookup("nothing.invalid").await.is_err());
+        for text in [
+            "failed to lookup address information: Name or service not known",
+            "failed to lookup address information: Name does not resolve",
+            "failed to lookup address information: nodename nor servname provided, or not known",
+            "No such host is known. (os error 11001)",
+        ] {
+            assert!(
+                matches!(lookup_error(text), LookupError::NotFound),
+                "{text}"
+            );
+        }
+        let text = "failed to lookup address information: Temporary failure in name resolution";
+        assert!(matches!(lookup_error(text), LookupError::Failed(_)));
     }
 
     struct Socket(Arc<Net>);
