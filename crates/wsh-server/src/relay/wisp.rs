@@ -30,7 +30,7 @@
 //! same fail-closed posture as the PoC.
 
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::{mpsc, Mutex, RwLock};
 use tracing::{debug, warn};
@@ -178,6 +178,15 @@ pub enum ReverseEvent {
     Closed,
 }
 
+/// Why a reverse stream ended before the guest ended it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cut {
+    /// Its reader took nothing for `READER_GRACE`: some of what the guest sent is lost.
+    NotRead,
+    /// The guest's tunnel is gone.
+    GuestGone,
+}
+
 /// One connected guest's live outbound `/wisp/<fingerprint>` WISP session.
 ///
 /// Owns raw-frame delivery to the guest (`to_guest`) and the bookkeeping for
@@ -187,8 +196,10 @@ pub struct WispGuestSession {
     to_guest: mpsc::Sender<Vec<u8>>,
     alloc: Mutex<ReverseStreamAllocator>,
     reverse_streams: Arc<RwLock<HashMap<u32, mpsc::Sender<ReverseEvent>>>>,
-    /// Streams that ended because their reader took nothing. Their queue is full, so it cannot say so.
-    cut: std::sync::Mutex<HashSet<u32>>,
+    /// Streams that ended before the guest ended them, for their reader: their queue only ends.
+    cut: std::sync::Mutex<HashMap<u32, Cut>>,
+    /// The guest's tunnel is gone. Changes under the lock of `reverse_streams`.
+    gone: std::sync::atomic::AtomicBool,
 }
 
 impl WispGuestSession {
@@ -199,6 +210,7 @@ impl WispGuestSession {
             alloc: Mutex::new(ReverseStreamAllocator::new()),
             reverse_streams: Arc::new(RwLock::new(HashMap::new())),
             cut: Default::default(),
+            gone: Default::default(),
         })
     }
 
@@ -216,7 +228,15 @@ impl WispGuestSession {
             alloc.allocate()
         };
         let (tx, rx) = mpsc::channel(64);
-        self.reverse_streams.write().await.insert(stream_id, tx);
+        {
+            let mut streams = self.reverse_streams.write().await;
+            // Without this, a stream opened while the guest leaves would never end.
+            if self.gone.load(std::sync::atomic::Ordering::Relaxed) {
+                self.cut.lock().unwrap().insert(stream_id, Cut::GuestGone);
+                return (stream_id, rx);
+            }
+            streams.insert(stream_id, tx);
+        }
         let _ = self
             .to_guest
             .send(encode_reverse_open(stream_id, local_port))
@@ -239,8 +259,8 @@ impl WispGuestSession {
         self.reverse_streams.write().await.remove(&stream_id);
     }
 
-    /// Whether the stream ended because its reader took nothing: some of what the guest sent is lost. Forgets the stream.
-    pub fn was_cut(&self, stream_id: u32) -> bool {
+    /// Why the stream ended before the guest ended it, if it did. Forgets the stream.
+    pub fn why_cut(&self, stream_id: u32) -> Option<Cut> {
         self.cut.lock().unwrap().remove(&stream_id)
     }
 
@@ -263,7 +283,7 @@ impl WispGuestSession {
                                     "ended a reverse stream: its reader takes nothing"
                                 );
                                 // Before the queue ends, so that whoever sees its end finds this.
-                                self.cut.lock().unwrap().insert(stream_id);
+                                self.cut.lock().unwrap().insert(stream_id, Cut::NotRead);
                             }
                             self.reverse_streams.write().await.remove(&stream_id);
                             // Not awaited: the guest's loop, which runs this, is what empties that queue.
@@ -313,7 +333,12 @@ impl WispGuestSession {
     /// Close every open reverse stream (called when the guest's WebSocket
     /// itself disconnects). A reader still gets what waits for it, and then the end of the queue.
     pub async fn close_all(&self) {
-        self.reverse_streams.write().await.clear();
+        let mut streams = self.reverse_streams.write().await;
+        self.gone.store(true, std::sync::atomic::Ordering::Relaxed);
+        // Before the queues end, so that whoever sees the end finds this.
+        let ids = streams.keys().map(|id| (*id, Cut::GuestGone));
+        self.cut.lock().unwrap().extend(ids);
+        streams.clear();
     }
 }
 
@@ -543,8 +568,8 @@ mod tests {
             frames.recv().await.unwrap(),
             encode_close(stuck_id, CLOSE_TRANSFER_TIMEOUT)
         );
-        assert!(session.was_cut(stuck_id));
-        assert!(!session.was_cut(live_id));
+        assert_eq!(session.why_cut(stuck_id), Some(Cut::NotRead));
+        assert_eq!(session.why_cut(live_id), None);
     }
 
     #[tokio::test(start_paused = true)]
@@ -595,6 +620,12 @@ mod tests {
             .await
             .expect("still leaving")
             .unwrap();
+
+        assert_eq!(session.why_cut(stream_id), Some(Cut::GuestGone));
+        // One that is opened too late ends at once.
+        let (late_id, mut late) = session.open_reverse(80).await;
+        assert!(late.recv().await.is_none());
+        assert_eq!(session.why_cut(late_id), Some(Cut::GuestGone));
 
         // All of it is there for a reader that comes late, and then the end.
         for _ in 0..64 {
