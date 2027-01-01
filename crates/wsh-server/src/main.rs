@@ -35,6 +35,10 @@ struct Cli {
     #[arg(short, long)]
     port: Option<u16>,
 
+    /// Address to listen on. Default: every address, IPv6 and IPv4. 0.0.0.0 is every IPv4 address and no IPv6
+    #[arg(long, value_name = "IP")]
+    bind: Option<std::net::IpAddr>,
+
     /// TLS certificate (PEM)
     #[arg(long)]
     cert: Option<String>,
@@ -185,6 +189,7 @@ async fn serve() {
     let server_config = match ServerConfig::load(
         Some(&config_path),
         cli.port,
+        cli.bind,
         cert_path.as_ref().and_then(|p| p.to_str()),
         key_path.as_ref().and_then(|p| p.to_str()),
         cli.max_sessions,

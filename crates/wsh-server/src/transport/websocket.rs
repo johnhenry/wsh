@@ -18,6 +18,8 @@ use tokio_tungstenite::WebSocketStream;
 use tracing::{debug, error, info, warn};
 use wsh_core::{WshError, WshResult};
 
+use super::{peer_address, Bind};
+
 pub(crate) trait WsIo: AsyncRead + AsyncWrite + Unpin + Send {
     /// The TCP socket below, for its options.
     fn socket(&self) -> Option<socket2::SockRef<'_>> {
@@ -181,15 +183,19 @@ async fn within_login<T, E: From<std::io::Error>>(
 ///
 /// `wisp_tunnels` (`[relay] wisp_tunnels`): without it the two WISP paths are answered with 404.
 pub async fn start_listener(
-    bind_addr: SocketAddr,
+    bind: Bind,
+    port: u16,
     tls_config: Arc<rustls::ServerConfig>,
     login_timeout: Option<std::time::Duration>,
     wisp_tunnels: bool,
 ) -> WshResult<ListenerChannels> {
-    let tcp_listener = TcpListener::bind(bind_addr)
-        .await
-        .map_err(|e| WshError::Transport(format!("WSS bind failed: {e}")))?;
+    let tcp_listener = bind_tcp(bind, port)?;
     start_listener_on(tcp_listener, tls_config, login_timeout, wisp_tunnels)
+}
+
+pub fn bind_tcp(bind: Bind, port: u16) -> WshResult<TcpListener> {
+    bind.tcp(port)
+        .map_err(|e| WshError::Transport(format!("WSS bind failed: {e}")))
 }
 
 /// [`start_listener`] on a socket the caller already bound. `--port 0` needs the TCP port before the
@@ -215,6 +221,7 @@ pub fn start_listener_on(
         loop {
             match tcp_listener.accept().await {
                 Ok((stream, addr)) => {
+                    let addr = peer_address(addr);
                     // As sshd: a client that is gone without a word is noticed in the end, on the system's schedule (2 hours by default).
                     if let Err(e) = socket2::SockRef::from(&stream).set_keepalive(true) {
                         debug!(remote = %addr, error = %e, "no TCP keepalive");

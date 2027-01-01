@@ -20,12 +20,12 @@ allow_pubkey = true
 enabled = false
 ```
 
-Command-line options override the file for the six `[server]` keys they name: `--port`, `--cert`, `--key`,
+Command-line options override the file for the seven `[server]` keys they name: `--port`, `--bind`, `--cert`, `--key`,
 `--max-sessions`, `--session-ttl` and `--idle-timeout`. `--enable-relay` has no key in the file. The listen port is
 `--port` when given, else `[server] port`, else 4422 (up to `rust-v0.33.0` the file's `port` was never used).
 
 Values the server checks at start-up (it refuses to start, naming the key): `[server] require_channel_binding` and
-`seal_session` other than `"off"` need `host_key`; `[gateway] reverse_bind_addr` must be an IP address;
+`seal_session` other than `"off"` need `host_key`; `[server] bind` and `[gateway] reverse_bind_addr` must each be an IP address;
 `max_buffered_bytes` at least 262144 and `max_client_buffered_bytes` at least `max_buffered_bytes`; `udp_idle_secs`,
 `reverse_max_connections_per_listener` and `reverse_backlog` at least 1; `udp_oversize` one of `"reliable"` and `"drop"`;
 `[relay] max_operators_per_peer` between 1 and 64.
@@ -37,6 +37,7 @@ Unknown keys are ignored, so a misspelled key leaves the default in force.
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `port` | integer | `4422` | Listen port. `--port` overrides it. |
+| `bind` | string (IP address) | unset: every address, IPv6 and IPv4 | The address to listen on, for WebSocket (TCP) and WebTransport (UDP). See [the address to listen on](#the-address-to-listen-on). `--bind` overrides it. |
 | `cert` | string (path) | `"~/.wsh/cert.pem"` | TLS certificate, PEM. `--cert` overrides when given. |
 | `key` | string (path) | `"~/.wsh/key.pem"` | TLS private key, PEM. `--key` overrides when given. |
 | `max_sessions` | integer | `100` | Concurrent authenticated sessions. `--max-sessions` overrides. |
@@ -48,6 +49,22 @@ Unknown keys are ignored, so a misspelled key leaves the default in force.
 | `seal_session` | `"off"`, `"offer"` or `"require"` | `"off"` | Seal a WebSocket session end to end. `"offer"`: a client that asks (`wsh --sealed`, `connect({ sealSession: true })`) gets a sealed session, any other is served as before. `"require"`: nothing is served on a session that is not sealed (no password login, no WebTransport, no relay tunnels). Needs `host_key`. Typed rpc channels are not offered while this is on. |
 | `seal_timeout_secs` | integer (seconds) | `30` | With `seal_session = "require"`: how long after a login the session may stay unsealed. At the deadline the server sends an `Error` and closes the connection. `0`: no deadline. No effect where sealing is not required. |
 | `login_timeout_secs` | integer (seconds) | `60` | How long a connection may take, from accept, to complete its login (TLS and WebSocket handshakes, `Hello`, `Auth`). At the deadline the server sends an `AuthFail` and closes. `0`: no deadline. |
+
+### The address to listen on
+
+| `bind` | Clients come in over |
+|---|---|
+| unset | IPv6 and IPv4, on every address of the host. IPv4 only where the system has no IPv6; the log says so. |
+| `"0.0.0.0"` | IPv4 only, on every address |
+| `"::"` | IPv6 only, on every address |
+| `"127.0.0.1"`, `"::1"`, `"192.0.2.7"`, ... | that address only |
+
+An address is never widened. A host behind NAT can often be reached directly over IPv6, without a port forward: keep the port closed in its
+firewall, or set `bind`, if it is not meant to be reached from outside. Up to `rust-v0.44.0` the server listened on IPv4 only, as with `"0.0.0.0"`.
+
+An IPv4 client is shown and counted by its IPv4 address. The limit of logins, 5 in a minute, is for one IPv4 address, or for one IPv6
+network (`/64`), because a single machine can use every address in that. The listeners that clients ask for (`-R`) are not affected:
+they have `[gateway] reverse_bind_addr`.
 
 ## `[auth]`
 

@@ -80,7 +80,7 @@ impl RateLimiter {
 /// Pre-configured rate limiters for the wsh server.
 #[derive(Debug)]
 pub struct ServerRateLimits {
-    /// Auth attempts: max 5 per minute per IP address.
+    /// Auth attempts: max 5 per minute per IPv4 address, or per /64 of IPv6 addresses.
     pub auth: RateLimiter,
     /// Attach attempts: max 10 per minute per principal (fingerprint).
     pub attach: RateLimiter,
@@ -97,9 +97,11 @@ impl Default for ServerRateLimits {
 
 impl ServerRateLimits {
     /// Check if an auth attempt from the given IP is allowed. An IPv4-mapped IPv6 address (what a
-    /// dual-stack listener reports for an IPv4 peer) counts as the IPv4 address it wraps.
+    /// dual-stack listener reports for an IPv4 peer) counts as the IPv4 address it wraps, and the IPv6
+    /// addresses of one /64 as one: a single machine can use as many of them as it likes.
     pub fn check_auth(&mut self, ip: &IpAddr) -> bool {
-        self.auth.check_and_record(&ip.to_canonical().to_string())
+        self.auth
+            .check_and_record(&crate::transport::network(*ip).to_string())
     }
 
     /// Check if an attach attempt from the given principal is allowed.
@@ -130,5 +132,10 @@ mod tests {
         assert!(!limits.check_auth(&ip("192.0.2.7")));
         assert!(!limits.check_auth(&ip("::ffff:192.0.2.7")));
         assert!(limits.check_auth(&ip("192.0.2.8")));
+        // A new address for each guess does not help within one /64.
+        assert!(limits.check_auth(&ip("2001:db8:0:1::1")));
+        assert!(limits.check_auth(&ip("2001:db8:0:1::2")));
+        assert!(!limits.check_auth(&ip("2001:db8:0:1:ffff::3")));
+        assert!(limits.check_auth(&ip("2001:db8:0:2::1")));
     }
 }

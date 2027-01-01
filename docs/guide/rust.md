@@ -115,7 +115,9 @@ A server with WebTransport and WebSocket listeners, real PTY sessions, a
 relay, and a gateway. It reads `~/.wsh/authorized_keys` with the same
 [options, capabilities and expiry](server.md#authorized-key-options-capabilities-and-expiry)
 as the Node server, from shared test vectors. `--port 0` binds first and
-prints the port it got.
+prints the address and port it got. It listens on every address, IPv6 and
+IPv4; `--bind` or `[server] bind` names one
+([what each means](../reference/wsh-server-config.md#the-address-to-listen-on)).
 
 Off until you turn it on, in its `config.toml`:
 

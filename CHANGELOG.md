@@ -2,8 +2,30 @@
 
 ## Unreleased
 
+`wsh-server` can be reached over IPv6, and `wsh keys | head` no longer crashes.
+
+### Upgrading
+
+- `wsh-server` now listens on IPv6 as well as IPv4. It listened on IPv4 only. A host behind NAT often has an IPv6 address that the whole internet can reach without a port forward: if yours is not meant to be reached that way, close the port (4422) for IPv6 in the firewall, or keep IPv4 only with this in `~/.wsh/config.toml`, or with `--bind 0.0.0.0`:
+
+  ```toml
+  [server]
+  bind = "0.0.0.0"
+  ```
+
+- `wsh-server --port 0` prints `listening on [::]:PORT`, and not `listening on 0.0.0.0:PORT`, where it listens on both. A program that reads this line should take what is after the last colon.
+
+### Added
+
+- `wsh-server`: `[server] bind` and `--bind` choose the address to listen on, for WebSocket and WebTransport. An address means that address only: `127.0.0.1` is this computer over IPv4, `0.0.0.0` every IPv4 address and no IPv6, `::` every IPv6 address and no IPv4. Without it: every address.
+
+### Changed
+
+- `wsh-server`: the limit of 5 logins in a minute counts the IPv6 addresses of one network (`/64`) as one, because a single machine can use them all. IPv4 addresses are counted one by one, as before.
+
 ### Fixed
 
+- `wsh-server` can be reached over IPv6. A client that only had an IPv6 address for the host could not connect.
 - Rust: `wsh keys | head -1` no longer aborts. Every command of `wsh` that prints now ends quietly when nobody reads its output any more, with its work done and its connection closed. When the output cannot be written for another reason, such as a full disk, `wsh` says so and exits with 1; `wsh objects` and `wsh mcp` said nothing and exited with 0.
 - Rust: `wsh objects ... watch | head -1` ends with the first event that nobody reads. It went on for ever.
 - Rust: `wsh connect`, and `wsh --tty host command`, leave the connection in order when their output cannot be written. `wsh --tty` then also ends the command on the host, as `wsh host command` does.
