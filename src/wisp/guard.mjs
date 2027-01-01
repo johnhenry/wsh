@@ -266,18 +266,16 @@ export function createRelayGuard(policy, options = {}) {
     if (!onEvent) return;
     try { onEvent(Object.freeze(event)); } catch { /* an observer's error is not the guard's */ }
   };
-  // Sockets of streams that the client closed, which still send what came before: { key, waiting(), cut() }, the oldest first. With the
-  // streams that are open never more than twice `perClient` of one client, and twice `total`.
+  // Sockets of streams that the client closed, which still send what came before: { key, waiting(), cut() }, the oldest first. They do not count
+  // as streams, so nobody is refused for them; there are never more than `perClient` of one client, and `total`.
   const lingering = new Set();
-  /** Room for one more stream beside those? Cuts the oldest that has nothing left to send, if that is needed. */
-  const room = (open, cap, of) => {
+  /** Too many of those? The oldest is cut at once, and one that still has to send goes last. */
+  const trim = (most, of) => {
     const those = [...lingering].filter(of);
-    if (open + those.length < 2 * cap) return true;
-    const done = those.find((l) => !l.waiting());
-    if (!done) return false;
-    lingering.delete(done);
-    done.cut();
-    return true;
+    if (those.length <= most) return;
+    const oldest = those.find((l) => !l.waiting()) ?? those[0];
+    lingering.delete(oldest);
+    oldest.cut();
   };
   const cutLingering = () => { for (const l of [...lingering]) { lingering.delete(l); l.cut(); } };
   const statsOf = (key) => {
@@ -444,8 +442,6 @@ export function createRelayGuard(policy, options = {}) {
     if (c.streams.size + c.opening >= caps.streamsPerConnection) refuse('cap-per-connection');
     if ((streamsOf.get(c.key) ?? 0) >= caps.perClient) refuse('cap-per-client');
     if (reserved >= caps.total) refuse('cap-total');
-    if (!room(streamsOf.get(c.key) ?? 0, caps.perClient, (l) => l.key === c.key)) refuse('cap-per-client', 'streams that were closed are not done');
-    if (!room(reserved, caps.total, () => true)) refuse('cap-total', 'streams that were closed are not done');
     let reservation = null;
     if (reserve) {
       let r;
@@ -603,14 +599,16 @@ export function createRelayGuard(policy, options = {}) {
         lease.release(reason);
       },
       /**
-       * The client closed the stream, and its socket stays open to send what came before: release, and count the socket until the
-       * function that this returns is called. `waiting()` says whether there is still something to send; `cut()` has to close the socket.
+       * The client closed the stream, and its socket stays open to send what came before: release, and count the socket on its own until
+       * the function that this returns is called. `waiting()` says whether there is still something to send; `cut()` has to close the socket.
        */
       linger({ waiting, cut }, reason = 'client-closed') {
         if (released) { cut(); return () => {}; }
         const entry = { key: c.key, waiting, cut };
         lingering.add(entry);
         lease.release(reason);
+        trim(current.caps.perClient, (l) => l.key === c.key);
+        trim(current.caps.total, () => true);
         return () => { lingering.delete(entry); };
       },
       /** The stream is over (either side closed it, or the guard ended it). Idempotent. */

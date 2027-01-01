@@ -977,50 +977,45 @@ async fn what_a_client_sent_before_its_close_arrives_also_when_it_leaves() {
     }
 }
 
-/// How many of these sockets the relay still has.
+/// Has the relay dropped its end of this socket? (That it sends no more says nothing of that.)
+async fn dropped(far: &mut DuplexStream) -> bool {
+    let wrote = timeout(Duration::ZERO, far.write(&[0])).await;
+    matches!(wrote, Ok(Err(_)))
+}
+
 async fn open(held: &mut [DuplexStream]) -> usize {
     let mut n = 0;
     for far in held {
-        let mut b = [0; 4096];
-        // A write fails once the relay has dropped its end; the end of what it sends says nothing of that.
-        let _ = timeout(Duration::ZERO, far.read(&mut b)).await;
-        let wrote = timeout(Duration::ZERO, far.write(&[0])).await;
-        n += usize::from(!matches!(wrote, Ok(Err(_))));
+        n += usize::from(!dropped(far).await);
     }
     n
 }
 
 #[tokio::test]
-async fn closed_streams_that_linger_are_bounded_and_a_page_can_close_and_open() {
-    for caps in [
-        json!({ "perClient": 4, "perHost": 4 }),
-        json!({ "total": 4, "perHost": 4 }),
-    ] {
+async fn a_page_at_its_limit_can_close_and_open_and_what_lingers_is_bounded() {
+    for caps in [json!({ "perClient": 8 }), json!({ "total": 8 })] {
         let mut s = setup(json!({ "caps": caps }));
-        s.far = Far::Held;
+        s.far = Far::Held; // none of them closes
         let r = s.start();
         let mut held = Vec::new();
         for again in 0..3 {
             let mut p = r.page().await; // what a page that left had closed counts too
-            for id in 1..=20 {
+            for id in 1..=100 {
+                if id > 8 {
+                    p.send(frames::close(id - 8, close_reason::VOLUNTARY));
+                }
                 p.connect(id, "public.test", 443);
-                p.data(id, b"hello");
-                let n = held.len();
                 eventually("the dial", || !lock(&r.net.log).held.is_empty()).await;
                 held.push(r.net.take());
-                let mut got = [0; 5];
-                held[n].read_exact(&mut got).await.unwrap();
-                assert_eq!(&got, b"hello", "{again} {id}");
-                p.send(frames::close(id, close_reason::VOLUNTARY));
-                p.settle().await;
-                assert!(!p.has_close(id), "{again} {id}");
-                let n = open(&mut held).await;
-                assert!(n <= 8, "{again} {id}: {n}");
             }
+            p.settle().await;
+            assert!((1..=100).all(|id| !p.has_close(id)), "{again}: refused");
+            let n = open(&mut held).await;
+            assert!((9..=16).contains(&n), "{again}: {n}");
             p.leave();
             p.end().await;
         }
-        assert!(open(&mut held).await > 4, "they linger");
+        assert!(open(&mut held).await > 1, "they linger");
         r.server.guard().kill();
         for _ in 0..100 {
             if open(&mut held).await == 0 {
@@ -1033,37 +1028,61 @@ async fn closed_streams_that_linger_are_bounded_and_a_page_can_close_and_open() 
 }
 
 #[tokio::test]
-async fn a_closed_stream_with_data_to_send_keeps_its_place() {
+async fn of_the_closed_streams_one_with_data_to_send_goes_last_and_none_is_refused() {
     let mut s = setup(json!({ "caps": { "perClient": 2 } }));
     s.far = Far::Held;
     s.pipe = 4;
     let r = s.start();
     let mut p = r.page().await;
     let mut held = Vec::new();
-    for id in 1..=4 {
+    // What is longer than the pipe waits. Of the first three the second goes, and then the first.
+    for (id, data) in [(1, "hello"), (2, "hey"), (3, "hello"), (4, "hello")] {
         p.connect(id, "public.test", 443);
-        p.data(id, b"hello");
+        p.data(id, data.as_bytes());
         eventually("the dial", || !lock(&r.net.log).held.is_empty()).await;
         held.push(r.net.take());
-        if id <= 2 {
-            p.settle().await;
-            p.send(frames::close(id, close_reason::VOLUNTARY));
-        }
         p.settle().await;
-    }
-    for id in [3, 4] {
         p.send(frames::close(id, close_reason::VOLUNTARY));
+        p.settle().await;
+        assert!(!p.has_close(id));
+        let mut gone = Vec::new();
+        for far in &mut held {
+            gone.push(dropped(far).await);
+        }
+        let want: &[bool] = match id {
+            3 => &[false, true, false],
+            4 => &[true, true, false, false],
+            _ => &[false; 2][..id as usize],
+        };
+        assert_eq!(gone, want, "{id}");
     }
-    p.connect(5, "public.test", 443);
-    assert_eq!(p.closed(5).await, close_reason::THROTTLED);
-    for far in &mut held {
+    for far in &mut held[2..] {
         let mut got = [0; 5];
         far.read_exact(&mut got).await.unwrap();
         assert_eq!(&got, b"hello");
     }
-    p.settle().await;
-    p.connect(6, "public.test", 443);
-    eventually("the dial", || !lock(&r.net.log).held.is_empty()).await;
+}
+
+#[tokio::test]
+async fn a_closed_stream_whose_destination_closed_makes_room() {
+    let mut s = setup(json!({ "caps": { "perClient": 2 } }));
+    s.far = Far::Held;
+    let r = s.start();
+    let mut p = r.page().await;
+    let mut first = None;
+    for id in 1..=10 {
+        p.connect(id, "public.test", 443);
+        eventually("the dial", || !lock(&r.net.log).held.is_empty()).await;
+        let far = r.net.take();
+        p.send(frames::close(id, close_reason::VOLUNTARY));
+        if id == 1 {
+            first = Some(far);
+        } else {
+            drop(far);
+        }
+        p.settle().await;
+    }
+    assert!(!dropped(&mut first.unwrap()).await);
 }
 
 #[tokio::test]
