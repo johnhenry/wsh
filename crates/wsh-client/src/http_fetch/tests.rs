@@ -541,6 +541,9 @@ async fn a_rule_that_is_the_address_opens_it_at_its_port_and_only_as_an_address(
         let got = h.get(&format!("http://{host}:{}/", s.port)).await;
         assert_eq!(got.body, b"mine", "{host}");
     }
+    let asked = s.seen.lock().unwrap().last().unwrap().clone();
+    let host = format!("\r\nhost: [::ffff:7f00:1]:{}\r\n", s.port);
+    assert!(asked.contains(&host), "{asked}");
     let mut other = vec![format!("http://127.0.0.1:{}/", s.port ^ 1)];
     other.push(format!("http://mixed.example:{}/", s.port));
     for url in other {
@@ -549,6 +552,62 @@ async fn a_rule_that_is_the_address_opens_it_at_its_port_and_only_as_an_address(
     }
     let inside = h.get("http://inside.example/").await;
     assert_eq!(inside.refused(), "destination-refused private");
+}
+
+/// On Windows an IPv6 socket does not reach `::ffff:a.b.c.d`, so the IPv4 address is what is dialled.
+#[test]
+fn an_ipv4_address_in_its_ipv6_form_is_dialled_as_ipv4() {
+    for (asked, dialled, host) in [
+        (
+            "http://[::ffff:127.0.0.1]:81/p?q",
+            "http://127.0.0.1:81/p?q",
+            Some("[::ffff:7f00:1]:81"),
+        ),
+        (
+            "https://[::ffff:5db8:d822]/",
+            "https://93.184.216.34/",
+            Some("[::ffff:5db8:d822]"),
+        ),
+        ("http://[2606:4700::1]/", "http://[2606:4700::1]/", None),
+        ("http://127.0.0.1/", "http://127.0.0.1/", None),
+        ("http://a.example/", "http://a.example/", None),
+    ] {
+        let (url, header) = to_dial(&asked.parse().unwrap());
+        assert_eq!(url.as_str(), dialled);
+        let header = header.as_ref().map(|h| h.to_str().unwrap());
+        assert_eq!(header, host, "{asked}");
+    }
+}
+
+#[tokio::test]
+async fn an_empty_body_has_a_length() {
+    let s = site(|_| ok("ok"), None).await;
+    let options = FetchOptions {
+        methods: list(&["GET", "POST", "PUT", "PATCH", "DELETE"]),
+        ..allow(&["*.example"])
+    };
+    let mut h = setup(options, &[(&format!("{A}:80"), s.port)]);
+    for (method, body, lengths) in [
+        ("POST", Some(""), 1),
+        ("PUT", Some(""), 1),
+        ("PATCH", Some(""), 1),
+        ("DELETE", Some(""), 1),
+        ("POST", None, 1),
+        ("DELETE", None, 0),
+        ("GET", None, 0),
+    ] {
+        let mut over = vec![("method", method.into())];
+        if let Some(body) = body {
+            over.push(("body", Cbor::Bytes(body.into())));
+        }
+        assert_eq!(h.fetch(params("http://a.example/", over)).await.body, b"ok");
+        let asked = s.seen.lock().unwrap().last().unwrap().clone();
+        assert_eq!(
+            asked.matches("content-length: 0\r\n").count(),
+            lengths,
+            "{method} {body:?}: {asked}"
+        );
+    }
 }
 
 #[tokio::test]

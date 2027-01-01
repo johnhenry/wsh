@@ -1398,7 +1398,10 @@ messages:
         was reset, a dropped stream, an origin that is gone) sends
         GatewayClose with reason "discarded": it reads nothing more, so the
         receiver ends its own direction too at once instead of waiting for
-        the idle bound, and sends nothing back.  A reason is optional text,
+        the idle bound, and sends nothing back.  What the sender had sent
+        before this first GatewayClose is still delivered, in order, and
+        then the end; the idle bound applies to a reader that takes none of
+        it.  A reason is optional text,
         so no field or feature string is added: a peer that does not know
         "discarded" treats it as a half-close, and the idle bound ends the
         connection.
@@ -1472,7 +1475,8 @@ messages:
         application in order, fails its own writes, sends nothing back,
         and finishes once the application has taken the last of it (the
         half-closed idle bound applies to an application that never
-        reads).  Unlike "discarded" it drops nothing the receiver has, so
+        reads).  Unlike a second close "discarded" it drops nothing the
+        receiver has, so
         a server that sent its whole answer, half-closed and closed
         completely (HTTP/1.0, "Connection: close") loses no byte of it.
         Nothing is sent to a peer that did not list the feature; to a

@@ -60,7 +60,7 @@ test.describe('built Rust CLI --sealed -L -> named endpoint of a sealing host in
     const id = await startHost(page, 'require');
     const sock = path.join(sockDir, 'echo.sock');
     const child = await forward(['--sealed'], sock);
-    expect(child.err).toMatch(/forwarding/);
+    await expect.poll(() => child.err).toMatch(/forwarding/); // the line after the one about sealing, where `forward` stops waiting
     const marker = 'PLANTED-MARKER-QUOKKA-7731';
     expect((await roundTrip(sock, marker)).toString()).toBe(marker);
     const big = randomBytes(12 * 1024 * 1024);
@@ -80,7 +80,7 @@ test.describe('built Rust CLI --sealed -L -> named endpoint of a sealing host in
     const id = await startHost(page, undefined);
     const sock = path.join(sockDir, 'plain.sock');
     const child = await forward([], sock);
-    expect(child.err).toMatch(/forwarding/);
+    await expect.poll(() => child.err).toMatch(/forwarding/); // the line after the one about sealing, where `forward` stops waiting
     const marker = 'PLANTED-MARKER-QUOKKA-7731';
     expect((await roundTrip(sock, marker)).toString()).toBe(marker);
     expect(recorded(marker)).toBe(true);

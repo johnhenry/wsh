@@ -7,6 +7,10 @@
 - Rust: `wsh http-fetch --allow api.example:443 user@host` (#356) makes the HTTP requests that a host asks for over `http-fetch`, from your computer, under the rules you give. It does what the npm command `wsh-http-fetch` does, with the same refusals, and answers the same hosts. It uses the system's certificates, and `--via` and `--sealed` work with it.
 - Rust: `wsh wisp --policy FILE` (#368), a Wisp relay on your own computer for the web pages you name. It takes the policy file and the options of `wsh-wisp` from the npm package, refuses the same, and prints the same lines and counters. The protocol is in the library as `wsh_core::wisp_session`, for any transport of messages.
 
+### Changed
+
+- The gateway of the npm host: when a client drops a connection with `destroy()` without `close()` first, what it had sent is still written to the origin, as `wsh-server` does. Up to 256 KiB of it could be lost when the origin read slowly, and the origin saw an ordinary end. Until it is written the connection counts towards `maxConnections`. After that the origin has up to 2 s to close; at most `maxConnections` sockets that have written everything are kept for that beside the open connections, and the oldest is closed first. An origin that takes nothing is let go after `halfCloseIdleMs`. `close()` and then `destroy()` right after it still drops what is not written yet: wait for `closed` in between.
+
 ## 0.76.0 / Rust `rust-v0.43.0` (2027-01-01)
 
 A signal such as Ctrl-C no longer waits behind much input over WebTransport and on sealed connections; update both ends for it. `wsh` takes IPv6 addresses with a zone, and the npm package has a new command, `wsh-http-fetch`.

@@ -39,10 +39,10 @@ describe('GatewayChannel onClose(reason, graceful)', () => {
     assert.equal(c.closes[0].graceful, true);
   });
 
-  it('a first close "discarded" is not graceful', () => {
+  it('a first close "discarded" is graceful: what the peer had sent is still to be delivered', () => {
     const { channel, closes } = make();
     channel.remoteClosed(GATEWAY_DISCARDED);
-    assert.deepEqual(closes, [{ reason: GATEWAY_DISCARDED, graceful: false }]);
+    assert.deepEqual(closes, [{ reason: GATEWAY_DISCARDED, graceful: true }]);
   });
 });
 

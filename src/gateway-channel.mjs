@@ -107,7 +107,8 @@ export const GATEWAY_MAX_FRAME = 65536;
  * @property {(bytes: Uint8Array) => void} [onData] sink mode: receive() calls this instead of queueing for `streams().readable`
  * @property {(reason?: string) => void} [onRemoteClose] the peer sent GatewayClose (it will send no more data)
  * @property {(reason?: string, graceful?: boolean) => void} [onClose] called once, when the connection is over; `graceful` is true when
- *   both sides finished by themselves (each sent its GatewayClose, no discard, no error, no idle bound, no destroy)
+ *   both sides finished by themselves (each sent its GatewayClose), or the peer's FIRST close was a discard and what it had sent has been
+ *   consumed. Not for a second close that is a discard, an error, the idle bound or a destroy
  */
 
 export class GatewayChannel {
@@ -122,7 +123,7 @@ export class GatewayChannel {
   #creditWaiters = [];
   #sentClose = false;
   #gotClose = false;
-  /** The peer's FIRST close was a discard: it reads nothing more, so nothing queued for it is worth delivering. */
+  /** The peer's FIRST close was a discard: it reads nothing more, so nothing goes back; what it had sent is still delivered. */
   #discarded = false;
   /** The peer released the connection (#286): it reads nothing more, but what it already sent is still delivered. */
   #released = false;
@@ -204,14 +205,15 @@ export class GatewayChannel {
       return;
     }
     this.#gotClose = true;
-    // The peer discarded the connection (it reads nothing more): our direction is over too. Anything already received can
-    // still be read; our writers fail; no GatewayClose goes back.
+    // The peer discarded the connection (it reads nothing more): our direction is over too. Anything already received is
+    // still delivered; our writers fail; no GatewayClose goes back.
     if (reason === GATEWAY_DISCARDED && !this.#sentClose) { this.#sentClose = true; this.#discarded = true; this.#wakeWriters(); }
     this.#waiter?.();
     try { this.#o.onRemoteClose?.(reason); } catch { /* the application's problem */ }
     if (!this.#o.writeAfterRemoteClose) this.#wakeWriters();
     if (released) { this.#peerReleased(); return; }
-    if (this.#sentClose) { if (this.#queue.length === 0) this.#finish(reason, !this.#discarded); return; }
+    if (this.#discarded && this.#sinkWrites && this.#queued > 0) { this.#watchIdle(); return; } // the sink still writes what the peer had sent: `consumed()` ends it, or the idle rule
+    if (this.#sentClose) { if (this.#queue.length === 0) this.#finish(reason, true); return; }
     this.#watchIdle();
   }
 
@@ -231,6 +233,9 @@ export class GatewayChannel {
 
   /** The peer released the connection (#286): it reads nothing more, and what it sent is still being delivered. */
   get peerReleased() { return this.#released; }
+
+  /** The peer's first close was a discard: it reads nothing more, and what it had sent is still being delivered. */
+  get peerDiscarded() { return this.#discarded; }
 
   /** Does this connection use the lossless close (both ends stated `gateway-lossless-close`)? Only then may it be released. */
   get lossless() { return this.#o.lossless; }
@@ -311,6 +316,7 @@ export class GatewayChannel {
     this.#queued -= taken;
     this.#lastActive = Date.now();
     if (this.#o.budget) this.#o.budget.used -= taken;
+    if (this.#discarded && this.#sinkWrites && this.#queued === 0) { this.#finish(GATEWAY_DISCARDED, true); return; }
     if (this.#o.credit && !this.#finished && !this.#gotClose) {
       this.#unacked += taken;
       if (this.#unacked >= this.#o.window / 2) {
@@ -386,13 +392,16 @@ export class GatewayChannel {
 
   // ── internals ──────────────────────────────────────────────────────
 
+  /** Is what arrives written to a byte stream that says when it has taken it (the host's socket)? A UDP flow is not: nothing of it waits. */
+  get #sinkWrites() { return !!this.#o.onData && this.#o.writeAfterRemoteClose; }
+
   #violate(reason) { this.destroy(reason); }
 
   #wakeWriters() {
     for (const w of this.#creditWaiters.splice(0)) w(); // write() re-checks and throws or continues
   }
 
-  /** @param {boolean} [graceful] both sides finished by themselves: nothing was discarded, so what was handed to a sink is still to be delivered */
+  /** @param {boolean} [graceful] what was handed to a sink is still to be delivered: both sides finished by themselves, or the peer's first close was a discard */
   #finish(reason, graceful = false) {
     if (this.#finished) return;
     this.#finished = true;
