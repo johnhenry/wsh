@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- Rust: `wsh http-fetch --allow api.example:443 user@host` (#356) makes the HTTP requests that a host asks for over `http-fetch`, from your computer, under the rules you give. It does what the npm command `wsh-http-fetch` does, with the same refusals, and answers the same hosts. It uses the system's certificates, and `--via` and `--sealed` work with it.
+
 ### Changed
 
 - The gateway of the npm host: when a client drops a connection with `destroy()` without `close()` first, what it had sent is still written to the origin, as `wsh-server` does. Up to 256 KiB of it could be lost when the origin read slowly, and the origin saw an ordinary end. Until it is written the connection counts towards `maxConnections`; an origin that takes nothing is let go after `halfCloseIdleMs`. `close()` and then `destroy()` right after it still drops what is not written yet: wait for `closed` in between.

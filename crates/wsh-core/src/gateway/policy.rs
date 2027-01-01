@@ -459,30 +459,7 @@ impl GatewayPolicyEnforcer {
     /// the wildcard, a host rule for that name, or -- since which addresses a name has
     /// is not known yet -- any address range.
     fn rules_for_name(&self, host: &str, port: Option<u16>) -> Vec<&Rule> {
-        let host = normalize_host(host);
-        let ip = parse_ip(&host);
-        self.rules
-            .iter()
-            .filter(|rule| match rule {
-                Rule::Any => true,
-                Rule::Host {
-                    host: h,
-                    ip: rip,
-                    port: rp,
-                } => (h == &host || (ip.is_some() && ip == *rip)) && port_matches(*rp, port),
-                Rule::Suffix { dotted, port: rp } => {
-                    below(&host, dotted) && port_matches(*rp, port)
-                }
-                Rule::Cidr {
-                    network,
-                    prefix,
-                    port: rp,
-                } => {
-                    port_matches(*rp, port)
-                        && ip.is_none_or(|ip| block_names(ip, *network, *prefix))
-                }
-            })
-            .collect()
+        matching(&self.rules, host, port)
     }
 
     /// Of the addresses `host` resolved to, those the policy lets a client reach.
@@ -621,6 +598,93 @@ impl GatewayPolicyEnforcer {
     /// Returns the current number of active gateway connections.
     pub fn active_connections(&self) -> usize {
         self.active_connections.load(Ordering::Relaxed)
+    }
+}
+
+/// The rules that could apply to a request for `host` (and `port`, when it has one).
+fn matching<'a>(rules: &'a [Rule], host: &str, port: Option<u16>) -> Vec<&'a Rule> {
+    let host = normalize_host(host);
+    let ip = parse_ip(&host);
+    rules
+        .iter()
+        .filter(|rule| match rule {
+            Rule::Any => true,
+            Rule::Host {
+                host: h,
+                ip: rip,
+                port: rp,
+            } => (h == &host || (ip.is_some() && ip == *rip)) && port_matches(*rp, port),
+            Rule::Suffix { dotted, port: rp } => below(&host, dotted) && port_matches(*rp, port),
+            Rule::Cidr {
+                network,
+                prefix,
+                port: rp,
+            } => port_matches(*rp, port) && ip.is_none_or(|ip| block_names(ip, *network, *prefix)),
+        })
+        .collect()
+}
+
+/// Destination rules for a client that dials what a peer asks for, without a [`GatewayPolicyEnforcer`]: the operator of `http-fetch`
+/// (wsh #356). A rule says which host and port may be asked for; it is never the last word on the address, which the caller judges
+/// more strictly than the gateway does: only [`names_address`](Self::names_address) opens one that is not public.
+pub struct DestinationRules(Vec<Rule>);
+
+impl DestinationRules {
+    /// Read the rules. A text that is no rule, or that can match nothing, is an error.
+    pub fn parse<S: AsRef<str>>(texts: &[S]) -> Result<Self, String> {
+        texts
+            .iter()
+            .map(|t| {
+                let t = t.as_ref();
+                let rule = Rule::parse(t).map_err(|why| format!("{t:?}: {why}"))?;
+                match rule_matches_nothing(t) {
+                    Some(why) => Err(format!("{t:?}: {why}")),
+                    None => Ok(rule),
+                }
+            })
+            .collect::<Result<_, _>>()
+            .map(Self)
+    }
+
+    /// Before any lookup: do the rules name this host and port? `None` when they do not. Otherwise the blocks one of which must hold
+    /// the address that is dialled; none, when a rule names the host itself or every host.
+    pub fn covers(&self, host: &str, port: u16) -> Option<Covered> {
+        let found = matching(&self.0, host, Some(port));
+        if found.is_empty() {
+            return None;
+        }
+        let mut blocks = Vec::new();
+        for rule in found {
+            match rule {
+                Rule::Cidr {
+                    network, prefix, ..
+                } if parse_ip(&normalize_host(host)).is_none() => blocks.push((*network, *prefix)),
+                _ => return Some(Covered(Vec::new())),
+            }
+        }
+        Some(Covered(blocks))
+    }
+
+    /// Is one of the rules this very address (not a name, a block or `*`), at this port?
+    pub fn names_address(&self, ip: IpAddr, port: u16) -> bool {
+        self.0.iter().any(|r| {
+            matches!(r, Rule::Host { ip: Some(rip), port: rp, .. } if *rip == ip.to_canonical() && port_matches(*rp, Some(port)))
+        })
+    }
+}
+
+/// What [`DestinationRules::covers`] found.
+pub struct Covered(Vec<(IpAddr, u8)>);
+
+impl Covered {
+    /// Do the rules let the host be dialled at this address?
+    pub fn holds(&self, ip: IpAddr) -> bool {
+        let ip = ip.to_canonical();
+        self.0.is_empty()
+            || self
+                .0
+                .iter()
+                .any(|(net, prefix)| block_names(ip, *net, *prefix))
     }
 }
 
@@ -924,9 +988,51 @@ mod tests {
                 want,
                 "{pattern:?} against {host}:{port}"
             );
+            // The operator of `http-fetch` reads the same notation; there a rule that matches nothing is an error.
+            let covered = DestinationRules::parse(&[pattern]).map(|r| r.covers(host, port));
+            assert_eq!(matches!(covered, Ok(Some(_))), want, "{pattern:?} covers");
             count += 1;
         }
         assert!(count > 80, "{count} cases");
+    }
+
+    #[test]
+    fn destination_rules_say_which_block_must_hold_and_which_address_is_named() {
+        let rules = |t: &[&str]| DestinationRules::parse(t).unwrap();
+        let ip = |t: &str| t.parse::<IpAddr>().unwrap();
+        // A name that only blocks could cover: one of them must hold its address, at the port of that block.
+        let r = rules(&["203.0.113.0/24:80", "198.51.100.0/24"]);
+        let at_80 = r.covers("a.example", 80).unwrap();
+        assert!(at_80.holds(ip("203.0.113.9")) && at_80.holds(ip("198.51.100.9")));
+        assert!(!at_80.holds(ip("192.0.2.1")));
+        let at_81 = r.covers("a.example", 81).unwrap();
+        assert!(!at_81.holds(ip("203.0.113.9")) && at_81.holds(ip("198.51.100.9")));
+        // A rule for the host itself: any address of it.
+        for rule in ["a.example", "*", "*.example"] {
+            let r = rules(&["203.0.113.0/24", rule]);
+            assert!(r.covers("a.example", 80).unwrap().holds(ip("192.0.2.1")));
+        }
+        assert!(rules(&[]).covers("a.example", 80).is_none());
+
+        let r = rules(&["127.0.0.1:80", "::1", "10.0.0.5/32", "*", "localhost"]);
+        for (address, port, named) in [
+            ("127.0.0.1", 80, true),
+            ("::ffff:127.0.0.1", 80, true),
+            ("127.0.0.1", 81, false),
+            ("127.0.0.2", 80, false),
+            ("::1", 9, true),
+            ("10.0.0.5", 80, false), // a block, of one address
+        ] {
+            assert_eq!(
+                r.names_address(ip(address), port),
+                named,
+                "{address}:{port}"
+            );
+        }
+        for bad in ["*:443", "", "10.0.0.0/33", "host:x"] {
+            let why = DestinationRules::parse(&["a.example", bad]).err().unwrap();
+            assert!(why.starts_with(&format!("{bad:?}: ")), "{why}");
+        }
     }
 
     #[test]

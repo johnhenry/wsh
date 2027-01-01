@@ -35,6 +35,7 @@ pub mod e2e;
 pub mod e2e_frame;
 pub mod file_transfer;
 pub mod gateway;
+pub mod http_fetch;
 pub mod keystore;
 pub mod known_hosts;
 pub mod mcp;

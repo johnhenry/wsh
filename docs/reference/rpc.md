@@ -228,7 +228,7 @@ const channel = await operator.serve(client);   // a connected WshClient; channe
   unsettled count in it: such a host could show another key each time. On each channel, a request that is over also counts while the host has not
   taken what was written to it: a host that stops reading uses up its own share, and nobody else's.
 - **What you can log.** `onEvent` gets one record for each request: method, host, port, status, bytes, redirects, `unsettled`, and why it was refused or ended. Never a path, a query, a header or a body.
-- **Not there**: an operator in the Rust `wsh`, HTTP/2, a proxy, a switch for all private addresses.
+- **Not there**: HTTP/2, a proxy, a switch for all private addresses.
 
 ### The command: `wsh-http-fetch`
 
@@ -240,3 +240,15 @@ npx -p @johnhenry/wsh wsh-http-fetch --sealed --allow api.example:443 --allow '*
 
 It logs in with the key of `wsh keygen` (`--identity`), answers until you stop it with Ctrl-C (exit status 0) or the connection is lost (1), and prints one line for each request: method, host, port and
 status. `--allow` is required and may be repeated; `--method POST` allows other methods, `--allow-credentials` the `authorization` header, `--host-key` pins the host. It does not reconnect. `--help` has the rest.
+
+### The Rust command: `wsh http-fetch`
+
+```sh
+wsh --sealed http-fetch --allow api.example:443 --allow '*.cdn.example:443' alice@wss://relay.example/r/<id>
+```
+
+The same contract, rules, refusals, limits, lines and exit statuses, without Node; exit status 2 means that it could not start. In a program it is `wsh_client::http_fetch::FetchOperator`. What differs:
+
+- It answers one host, with 8 requests at once.
+- It trusts the certificates of the system (`SSL_CERT_FILE` is read), where Node brings its own list.
+- Without an `accept` from the host it sends `accept: */*`. A response with more than 100 header lines is `bad-response`.
