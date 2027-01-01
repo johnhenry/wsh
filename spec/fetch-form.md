@@ -8,8 +8,8 @@ body. This document is the contract between them: what may be asked, what is sen
 of the refusals. It has two users:
 
 - `http-fetch`, an rpc protocol of wsh: a host (a page) asks its operator over the session that is already open. Its wire shape is
-  [below](#over-a-wsh-session-http-fetch). **Status: both sides exist in JavaScript (`@johnhenry/wsh/http-fetch` asks,
-  `@johnhenry/wsh/http-fetch-operator` answers); the Rust client has neither** (#356).
+  [below](#over-a-wsh-session-http-fetch). **Status: a host asks with `@johnhenry/wsh/http-fetch` (JavaScript); an operator answers with
+  `@johnhenry/wsh/http-fetch-operator` (Node, and the command `wsh-http-fetch`) or with Rust `wsh http-fetch` (`wsh_client::http_fetch`)** (#356).
 - the fetch form of `@johnhenry/browsermesh-egress`, from which the rules were lifted. It has its own wire and its own grants.
 
 **The fetcher is the HTTP client, so it reads everything**: the URL, the headers, both bodies, also for `https:`. The asker cannot check a
@@ -48,7 +48,7 @@ The request headers are an **allow-list**; everything else the asker sent is dro
 A name given more than once is sent once, its values joined with `, `; of `authorization` and `content-length` the last one counts.
 `content-length` is sent only when it is 1 to 15 digits, and a fetcher that has the whole body sends the
 length of that body instead. The fetcher sets `host` from the URL, `accept-encoding: identity`, `connection: close` and a
-`user-agent` of its own. It adds no cookie, no `origin`, no `referer` and no credential of its own.
+`user-agent` of its own. When the asker gives no `accept` it may add `accept: */*`, which means the same as none. It adds no cookie, no `origin`, no `referer` and no credential of its own.
 
 **The address is checked, then dialled.** The name is resolved once per hop, the answers are judged by the address classes
 ([`address-class.vectors.json`](address-class.vectors.json)), and the connection goes to an address that passed: a second DNS answer changes
@@ -81,7 +81,7 @@ never decompressed:
 `x-ratelimit-remaining`, `x-ratelimit-reset`
 
 Repeated headers stay separate pairs. A malformed value is dropped, the rest kept; at most 100 are handed on; a block over the fetcher's limit is
-`bad-response`. So no cookie, hop-by-hop or proxy header ever comes back. **The asker applies the same list to what it is told**, so a fetcher
+`bad-response`. A fetcher may also refuse a head of more than 100 header lines (`bad-response`). So no cookie, hop-by-hop or proxy header ever comes back. **The asker applies the same list to what it is told**, so a fetcher
 cannot add to it. A header that carries a URL (`location`, `link`, the realm of `www-authenticate`) is the destination's word: a request
 to it is a new request.
 
@@ -160,6 +160,7 @@ An [rpc channel](../docs/reference/rpc.md) with the protocol name `http-fetch`. 
 The allow rules take the `gateway-rule` notation of [`hostport.md`](hostport.md), with two points of its own. A name that only an address block could cover is looked up, and is
 `no-grant` when no address of it is in the block. And an address that is not public is opened only by a rule that is this address (`127.0.0.1:8080`), for a request
 that has it as an address in its URL. A block, `*` or a name opens public addresses only, and a name is refused when any of its addresses is not public (`destination-refused`).
+This is stricter than the gateway of `wsh-server`, where a block opens the private addresses in it.
 
 ## The vectors
 
