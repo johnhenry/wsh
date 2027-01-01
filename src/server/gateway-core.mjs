@@ -76,9 +76,7 @@ export function createGatewayCore(cfg, send, log = () => {}, ctx = {}) {
 
   const reply = (m) => { try { return Promise.resolve(send(m)).catch(() => {}); } catch { return Promise.resolve(); } };
   const fail = (gatewayId, code, message) => reply(gatewayFail({ gatewayId, code, message }));
-  /** Sockets of connections that are over and that still have something to write, or wait for their peer to end: each counts until it is closed. */
-  const settling = new Set();
-  const active = () => conns.size + pending.size + settling.size;
+  const active = () => conns.size + pending.size;
   const idInUse = (id) => conns.has(id) || pending.has(id);
 
   /** A channel wired to the wire; `extra` adds the sink (a socket's writer) and the close hooks. */
@@ -146,7 +144,7 @@ export function createGatewayCore(cfg, send, log = () => {}, ctx = {}) {
   }
 
   return {
-    conns, pending, settling, budget, reply, fail, active, idInUse, makeChannel,
+    conns, pending, budget, reply, fail, active, idInUse, makeChannel,
     get closed() { return closed; },
     /** Credit is used on this connection only when the client listed "gateway-credit" in its Hello. */
     setPeerFeatures(features) {
