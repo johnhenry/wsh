@@ -1036,7 +1036,13 @@ async fn a_closed_stream_with_data_to_send_does_not_end_for_another() {
     let mut p = r.page().await;
     let mut held = Vec::new();
     // What is longer than the pipe waits.
-    for (id, data) in [(1, "hello"), (2, "hey"), (3, "hey"), (4, "hey"), (5, "hello")] {
+    for (id, data) in [
+        (1, "hello"),
+        (2, "hey"),
+        (3, "hey"),
+        (4, "hey"),
+        (5, "hello"),
+    ] {
         p.connect(id, "public.test", 443);
         p.data(id, data.as_bytes());
         eventually("the dial", || !lock(&r.net.log).held.is_empty()).await;
@@ -1095,7 +1101,11 @@ async fn a_closed_stream_whose_destination_sends_is_not_closed_for_another() {
         }
         let silent = &mut held.split_off(5);
         assert_eq!(open(&mut held).await, 5, "{early}");
-        assert_eq!(open(silent).await, 2, "{early}: the others have their limit");
+        assert_eq!(
+            open(silent).await,
+            2,
+            "{early}: the others have their limit"
+        );
         tokio::time::sleep(LINGER).await;
         assert_eq!(open(&mut held).await, 0, "{early}: no longer than that");
     }
