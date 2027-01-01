@@ -22,7 +22,7 @@
 
 ### Changed
 
-- `wsh-server`: the limit of 5 logins in a minute counts the IPv6 addresses of one network (`/64`) as one, because a single machine can use them all. IPv4 addresses are counted one by one, as before.
+- `wsh-server`: the limit of 5 logins in a minute counts the IPv6 addresses of one network (`/64`) as one, because a single machine can use them all. IPv4 addresses are counted one by one, as before, also when they arrive in a NAT64 or 6to4 address.
 - The npm host (`createWshServer`, `createMemoryHost`): the limit of failed password logins counts the IPv6 addresses of one network (`/64`) as one, for the same reason. An IPv4 address that arrives in a NAT64 or 6to4 address is counted as that IPv4 address. `auth.rateLimit.key` still decides where you give it.
 - The npm host: the limit of failed password logins also holds for logins that arrive at the same moment. No more passwords of one peer are checked at once than it has failures left (5 by default); further logins wait for their turn, for up to 8 s, so many users behind one address can still log in together.
 

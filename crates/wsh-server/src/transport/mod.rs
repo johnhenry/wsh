@@ -100,10 +100,21 @@ pub fn peer_address(reported: SocketAddr) -> SocketAddr {
 }
 
 /// What counts as one peer for a limit: an IPv4 address, or the /64 of an IPv6 address, which one machine can use as it likes.
+/// A NAT64 (`64:ff9b::/96`) or 6to4 (`2002::/16`) address counts as the IPv4 address it carries: all clients behind a translator
+/// share its /64.
 pub fn network(address: IpAddr) -> IpAddr {
-    match address.to_canonical() {
-        IpAddr::V6(v6) => IpAddr::V6((u128::from(v6) >> 64 << 64).into()),
-        v4 => v4,
+    let v6 = match address.to_canonical() {
+        IpAddr::V6(v6) => v6,
+        v4 => return v4,
+    };
+    let bits = u128::from(v6);
+    let v4 = |bits: u128| IpAddr::V4((bits as u32).into());
+    if bits >> 32 == 0x0064_ff9b << 64 {
+        v4(bits)
+    } else if bits >> 112 == 0x2002 {
+        v4(bits >> 80)
+    } else {
+        IpAddr::V6((bits >> 64 << 64).into())
     }
 }
 
