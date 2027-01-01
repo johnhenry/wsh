@@ -525,6 +525,8 @@ struct Lingering {
     end: Arc<Notify>,
     /// Nothing waits for the destination any more.
     written: bool,
+    /// The destination has sent something since.
+    heard: bool,
 }
 
 struct Tracked {
@@ -538,7 +540,7 @@ struct State {
     next_id: u64,
     connections: HashMap<u64, ConnectionState>,
     streams: HashMap<u64, StreamState>,
-    /// The oldest first; at most `perClient` of one client, and `total`, of those that are written. They do not count as streams.
+    /// The oldest first; at most `perClient` of one client, and `total`, of those that are written and not heard. They do not count as streams.
     lingering: Vec<Lingering>,
     /// Lookups of a client that have not settled, those of streams that are over too.
     lookups_of: HashMap<String, u64>,
@@ -664,7 +666,7 @@ impl State {
         }
     }
 
-    /// Too many that linger? The oldest that has sent everything ends at once. One that still sends never ends for another.
+    /// Too many that have sent everything and whose destination is silent? The oldest ends at once. No other ends for another one.
     fn trim_lingering(&mut self, client: &str) {
         let caps = self.policy.caps();
         let (per_client, total) = (caps.per_client, caps.total);
@@ -673,12 +675,11 @@ impl State {
     }
 
     fn trim(&mut self, of: impl Fn(&Lingering) -> bool, most: u64) {
-        let those = || self.lingering.iter().enumerate().filter(|(_, l)| of(l));
-        if those().count() as u64 <= most {
+        let may_end = |l: &Lingering| l.written && !l.heard && of(l);
+        if self.lingering.iter().filter(|l| may_end(l)).count() as u64 <= most {
             return;
         }
-        let oldest = those().find(|(_, l)| l.written);
-        if let Some(at) = oldest.map(|(at, _)| at) {
+        if let Some(at) = self.lingering.iter().position(may_end) {
             self.lingering.remove(at).end.notify_one();
         }
     }
@@ -1387,8 +1388,8 @@ impl<D: Dialer> Lease<D> {
                 client: self.client.clone(),
                 end: self.end.clone(),
                 written: false,
+                heard: false,
             });
-            s.trim_lingering(&self.client);
         }
     }
 
@@ -1398,6 +1399,15 @@ impl<D: Dialer> Lease<D> {
         if let Some(l) = s.lingering.iter_mut().find(|l| l.id == self.id) {
             l.written = true;
             s.trim_lingering(&self.client);
+        }
+    }
+
+    /// The destination of the lingering socket has sent something since the client closed the stream. It does not end for another any
+    /// more.
+    pub fn heard(&self) {
+        let mut s = self.inner.state();
+        if let Some(l) = s.lingering.iter_mut().find(|l| l.id == self.id) {
+            l.heard = true;
         }
     }
 

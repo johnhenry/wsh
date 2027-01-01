@@ -266,20 +266,19 @@ export function createRelayGuard(policy, options = {}) {
     if (!onEvent) return;
     try { onEvent(Object.freeze(event)); } catch { /* an observer's error is not the guard's */ }
   };
-  // Sockets of streams that the client closed, which still send what came before: { key, waiting(), cut() }, the oldest first. They do not count
+  // Sockets of streams that the client closed, which still send what came before: { key, keep(), cut() }, the oldest first. They do not count
   // as streams, so nobody is refused for them; there are at most `perClient` of one client, and `total`, of those that
-  // have sent everything. One that still sends is never cut for another.
+  // have sent everything and whose destination is silent. No other is cut for another one.
   const lingering = new Set();
   const trimTo = (most, of) => {
-    const those = [...lingering].filter(of);
+    const those = [...lingering].filter((l) => of(l) && !l.keep());
     if (those.length <= most) return;
-    const oldest = those.find((l) => !l.waiting());
-    if (!oldest) return;
+    const [oldest] = those;
     lingering.delete(oldest);
     oldest.cut();
   };
-  /** Too many of those? The oldest that has sent everything is cut at once. */
-  const trim = (key) => { trimTo(current.caps.perClient, (l) => l.key === key); trimTo(current.caps.total, () => true); };
+  /** Too many of those? The oldest is cut, once what has already arrived from the destinations is read: a whole turn of the event loop. */
+  const trim = (key) => setImmediate(() => setImmediate(() => { trimTo(current.caps.perClient, (l) => l.key === key); trimTo(current.caps.total, () => true); }));
   const cutLingering = () => { for (const l of [...lingering]) { lingering.delete(l); l.cut(); } };
   const statsOf = (key) => {
     let s = perClient.get(key);
@@ -603,12 +602,13 @@ export function createRelayGuard(policy, options = {}) {
       },
       /**
        * The client closed the stream, and its socket stays open to send what came before: release, and count the socket on its own.
-       * `waiting()` says whether there is still something to send; `cut()` has to close the socket. Returns what to call when
-       * everything is sent (`written`) and when the socket is closed (`gone`).
+       * `keep()` says whether it must not be closed for another: there is still something to send, or the destination has sent
+       * something since. `cut()` has to close the socket. Returns what to call when everything is sent (`written`) and when the
+       * socket is closed (`gone`).
        */
-      linger({ waiting, cut }, reason = 'client-closed') {
+      linger({ keep, cut }, reason = 'client-closed') {
         if (released) { cut(); return { written() {}, gone() {} }; }
-        const entry = { key: c.key, waiting, cut };
+        const entry = { key: c.key, keep, cut };
         lingering.add(entry);
         lease.release(reason);
         trim(c.key);

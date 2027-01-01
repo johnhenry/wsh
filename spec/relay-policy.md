@@ -157,8 +157,10 @@ address of the WebSocket (so on a loopback relay, one origin), or one peer key.
 | `idleTimeout` | 300 (seconds) | a stream with no byte either way; a connection with no open stream and no frame | that stream, or that connection, ends |
 
 A stream that the client has closed no longer counts, but its socket can stay open for a while, to send what the client sent before. Such sockets
-have a limit of their own, of the same size: `perClient` for one client and `total` for the relay. No stream is refused for them. Over the limit the
-oldest that has sent everything is closed at once; one that still has data to send is not closed for another.
+have a limit of their own, of the same size: `perClient` for one client and `total` for the relay. No stream is refused for them. It counts those
+that have sent everything and whose destination has sent nothing since: over the limit the oldest of them is closed at once. The
+others are not closed for another one. So over the limit, a destination that starts to send only after its socket was closed can
+miss bytes that it had not taken yet.
 
 `perHost` counts by the dialled address rather than the name a client wrote, because names are free to invent (any number of
 names can point at one address) and the address is what is being protected. It counts the address, not its text: every spelling of

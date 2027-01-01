@@ -200,9 +200,9 @@ describe('flow control', () => {
   }
   const frame = (n = 0) => encodeWispData(1, new Uint8Array(n));
   /** A session over a carrier of the test's own, which can pause its input or not, and may go on sending while it is paused. */
-  async function direct(sock, options, pauses, onSocket) {
+  async function direct(sock, options, pauses, onSocket, perClient = 1024) {
     const dialHost = typeof sock === 'function' ? sock : async () => ({ socket: sock, address: PUBLIC, class: 'public' });
-    const caps = { streamsPerConnection: 256, perClient: 1024, total: 4096, perHost: 256 };
+    const caps = { streamsPerConnection: 256, perClient, total: 4096, perHost: 256 };
     const guard = createRelayGuard(doc({ caps }), { dialHost: async (o) => { const d = await dialHost(o); onSocket?.(d.socket); return d; } });
     const t = { sent: [], paused: 0, resumed: 0, client: { kind: 'key', fingerprint: KEY }, maxMessageBytes: 65536, bufferedAmount: 0, send(b) { this.sent.push(parseWispFrame(b)); }, onMessage(cb) { this.receive = cb; }, onClose(cb) { this.end = cb; }, onDrain() {}, close(info) { this.closed = info; } };
     if (pauses) Object.assign(t, { pauseReceive() { this.paused++; }, resumeReceive() { this.resumed++; } });
@@ -365,6 +365,7 @@ describe('flow control', () => {
           if (id > 8) cli.send(encodeWispClose(id - 8, 2));
           cli.send(encodeWispConnect(id, WISP_STREAM.TCP, 443, 'public.test'));
           for (let i = 0; i < 200 && net.sockets.length < again * 100 + id; i++) await tick(0);
+          await tick(2);
           assert.ok(net.left() <= 16, `${net.left()} sockets`);
         }
         await tick(5);
@@ -396,7 +397,7 @@ describe('flow control', () => {
   });
 
   it('a closed stream with data to send is not cut for another, and none is refused', async () => {
-    const { dial, sockets, left } = silent((n) => n !== 2);
+    const { dial, sockets, left } = silent((n) => n === 1 || n === 5);
     const { c, cli } = await dcRelay(doc({ caps: { perClient: 2 } }), { dial });
     await c.ready();
     const gone = [];
@@ -409,13 +410,50 @@ describe('flow control', () => {
       await tick(5);
       gone.push(sockets.map((s) => s.destroyed));
     };
-    for (let id = 1; id <= 4; id++) await next(id);
-    assert.deepEqual(gone, [[false], [false, false], [false, true, false], [false, true, false, false]]);
+    for (let id = 1; id <= 5; id++) await next(id);
+    const no = false;
+    assert.deepEqual(gone, [[no], [no, no], [no, no, no], [no, true, no, no], [no, true, no, no, no]]);
     for (const s of sockets) s.take?.();
     await tick(10);
     assert.equal(left(), 2, 'they have sent everything now');
     assert.equal(c.packets.some((p) => p.type === 0x04), false, 'none is refused');
     cli.close();
+  });
+
+  it('a closed stream whose destination sends is not cut for another, and has its 2 s', async () => {
+    // `early`: what it sent waits for the page, which does not read, when the page closes the stream.
+    for (const early of [false, true]) {
+      const { dial, sockets, left } = silent();
+      const { t } = await direct(async () => ({ socket: await dial(), address: PUBLIC, class: 'public' }), {}, true, null, 2);
+      t.bufferedAmount = 1 << 30;
+      for (let id = 1; id <= 10; id++) {
+        if (id > 1) t.receive(encodeWispConnect(id, WISP_STREAM.TCP, 443, 'a.test'));
+        await tick(5);
+        const s = sockets[id - 1];
+        if (early && id <= 5) { s.push('first'); await tick(5); s.push('then'); await tick(5); }
+        t.receive(encodeWispClose(id, 2));
+        await tick(5);
+        if (!early && id <= 5) { s.push('more'); await tick(5); }
+      }
+      assert.deepEqual(sockets.map((s) => s.destroyed), [false, false, false, false, false, true, true, true, false, false], `early ${early}`);
+      for (let i = 0; i < 300 && left(); i++) await tick(10);
+      assert.equal(left(), 0, 'no longer than that');
+    }
+  });
+
+  it('what has arrived from a destination is read before a closed stream is cut for another', async () => {
+    const { dial, sockets } = silent();
+    const { t } = await direct(async () => ({ socket: await dial(), address: PUBLIC, class: 'public' }), {}, true, null, 3);
+    for (const id of [2, 3]) t.receive(encodeWispConnect(id, WISP_STREAM.TCP, 443, 'a.test'));
+    await tick(10);
+    t.receive(encodeWispClose(1, 2));
+    await tick(5);
+    t.receive(encodeWispConnect(4, WISP_STREAM.TCP, 443, 'a.test'));
+    await tick(10);
+    for (const id of [2, 3, 4]) t.receive(encodeWispClose(id, 2)); // one more than may linger
+    sockets[0].push('more');
+    await tick(10);
+    assert.deepEqual(sockets.map((s) => s.destroyed), [false, false, false, false]);
   });
 
   it('a relay that is killed drops what closed streams still had to send', async (ctx) => {

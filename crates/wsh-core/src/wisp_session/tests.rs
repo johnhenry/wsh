@@ -979,7 +979,7 @@ async fn what_a_client_sent_before_its_close_arrives_also_when_it_leaves() {
 
 /// Has the relay dropped its end of this socket? (That it sends no more says nothing of that.)
 async fn dropped(far: &mut DuplexStream) -> bool {
-    let wrote = timeout(Duration::ZERO, far.write(&[0])).await;
+    let wrote = timeout(Duration::ZERO, far.write(&[])).await; // nothing: it stays silent
     matches!(wrote, Ok(Err(_)))
 }
 
@@ -1036,7 +1036,7 @@ async fn a_closed_stream_with_data_to_send_does_not_end_for_another() {
     let mut p = r.page().await;
     let mut held = Vec::new();
     // What is longer than the pipe waits.
-    for (id, data) in [(1, "hello"), (2, "hey"), (3, "hello"), (4, "hello")] {
+    for (id, data) in [(1, "hello"), (2, "hey"), (3, "hey"), (4, "hey"), (5, "hello")] {
         p.connect(id, "public.test", 443);
         p.data(id, data.as_bytes());
         eventually("the dial", || !lock(&r.net.log).held.is_empty()).await;
@@ -1050,20 +1050,55 @@ async fn a_closed_stream_with_data_to_send_does_not_end_for_another() {
             gone.push(dropped(far).await);
         }
         let want: &[bool] = match id {
-            3 => &[false, true, false],
             4 => &[false, true, false, false],
-            _ => &[false; 2][..id as usize],
+            5 => &[false, true, false, false, false],
+            _ => &[false; 3][..id as usize],
         };
         assert_eq!(gone, want, "{id}");
     }
     held.remove(1);
     for far in &mut held {
-        let mut got = [0; 5];
+        let mut got = [0; 3];
         far.read_exact(&mut got).await.unwrap();
-        assert_eq!(&got, b"hello");
+        assert_eq!(&got[..2], b"he");
     }
     p.settle().await;
     assert_eq!(open(&mut held).await, 2, "they have sent everything now");
+}
+
+#[tokio::test]
+async fn a_closed_stream_whose_destination_sends_is_not_closed_for_another() {
+    // `early`: what it sent waits for the page, which does not read, when the page closes the stream.
+    for early in [false, true] {
+        let mut s = setup(json!({ "caps": { "perClient": 2 } }));
+        s.far = Far::Held;
+        s.options.high_water = 64 * 1024;
+        let r = s.start();
+        let mut p = r.join(Version::V1, ORIGIN, 1);
+        p.grant(0).await;
+        let mut held = Vec::new();
+        for id in 1..=10 {
+            p.connect(id, "public.test", 443);
+            eventually("the dial", || !lock(&r.net.log).held.is_empty()).await;
+            let mut far = r.net.take();
+            if early && id <= 5 {
+                far.write_all(&[7; 200 * 1024]).await.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            p.send(frames::close(id, close_reason::VOLUNTARY));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            if !early && id <= 5 {
+                far.write_all(&[7]).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            held.push(far);
+        }
+        let silent = &mut held.split_off(5);
+        assert_eq!(open(&mut held).await, 5, "{early}");
+        assert_eq!(open(silent).await, 2, "{early}: the others have their limit");
+        tokio::time::sleep(LINGER).await;
+        assert_eq!(open(&mut held).await, 0, "{early}: no longer than that");
+    }
 }
 
 #[tokio::test]

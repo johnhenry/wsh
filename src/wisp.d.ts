@@ -145,10 +145,10 @@ export interface StreamLease {
   release(reason?: string): void;
   /**
    * The client closed the stream and its socket stays open to send what came before: releases, and counts the socket on its own.
-   * `waiting()`: is there still something to send? `cut()` must close the socket. Call `written()` when everything is sent, and `gone()` when
-   * the socket is closed.
+   * `keep()`: must it not be closed for another, because there is still something to send or the destination has sent something since?
+   * `cut()` must close the socket. Call `written()` when everything is sent, and `gone()` when the socket is closed.
    */
-  linger(socket: { waiting(): boolean; cut(): void }, reason?: string): { written(): void; gone(): void };
+  linger(socket: { keep(): boolean; cut(): void }, reason?: string): { written(): void; gone(): void };
 }
 
 export interface GuardConnection {
