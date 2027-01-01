@@ -420,7 +420,8 @@ export function createGatewaySession(cfg, send, log = () => {}, ctx = {}) {
   const { conns, pending, reply, fail, active, idInUse, makeChannel } = core;
   /**
    * Sockets of connections that are over, until they are closed, the oldest first: they still write, or wait for their peer to end. They do
-   * not count as connections, so a client that closes one and opens the next is never refused for them; there are at most as many again.
+   * not count as connections, so a client that closes one and opens the next is never refused for them; there are at most as many again of those that have
+   * written everything. One that still writes is never cut off for another: it ends when it has written, or at the half-close idle bound.
    */
   const settling = new Set();
   const settle = (sock, lingerMs) => {
@@ -430,7 +431,8 @@ export function createGatewaySession(cfg, send, log = () => {}, ctx = {}) {
     sock.once('close', () => { settling.delete(sock); });
     if (settling.size <= cfg.maxConnections) return;
     const all = [...settling];
-    const oldest = all.find((s) => s.writableFinished) ?? all[0]; // one that still has to write goes last
+    const oldest = all.find((s) => s.writableFinished);
+    if (!oldest) return; // all still write
     settling.delete(oldest);
     oldest.destroy();
   };

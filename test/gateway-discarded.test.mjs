@@ -132,7 +132,25 @@ describe('the Node host: a first close "discarded" drops nothing the client had 
     assert.ok(o.open.size > 1, 'they linger');
   });
 
-  it('of those that are over, one that still has data to write goes last', async () => {
+  it('more of them than the limit, which all still have data to write: each origin gets every byte', async () => {
+    const origins = [];
+    for (let i = 0; i < 5; i++) origins.push(await slowOrigin());
+    const { client } = await fx.setup({ allow: origins.map((o) => `127.0.0.1:${o.port}`), maxConnections: 2 });
+    for (const o of origins) {
+      const duplex = await client.openTcp('127.0.0.1', o.port);
+      o.sent = await fill(duplex);
+      o.sock.end();
+      duplex.close();
+      await sleep(50);
+    }
+    for (const o of origins) o.read();
+    for (const o of origins) {
+      await until(() => o.ended || o.closed, 'the end at the origin', 20_000);
+      assert.equal(sha(Buffer.concat(o.got)), sha(o.sent));
+    }
+  });
+
+  it('of those that are over, one that still has data to write is not closed for others', async () => {
     const slow = await slowOrigin();
     const o = await answers(false);
     const { client } = await fx.setup({ allow: [`127.0.0.1:${o.port}`, `127.0.0.1:${slow.port}`], maxConnections: 2 });
