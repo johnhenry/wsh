@@ -562,7 +562,8 @@ impl Inner {
                 HeaderValue::from_bytes(&value).map_err(|_| bad())?,
             );
         }
-        if body.is_none() && matches!(method, "POST" | "PUT" | "PATCH") {
+        let empty = body.map_or(matches!(method, "POST" | "PUT" | "PATCH"), <[u8]>::is_empty);
+        if empty {
             map.insert("content-length", HeaderValue::from_static("0")); // the client leaves it out
         }
         // A client for each hop: its resolver knows the addresses that were checked and nothing else.
@@ -582,11 +583,36 @@ impl Inner {
             .build()
             .map_err(|_| connect_failed("failed"))?;
         let method = reqwest::Method::from_bytes(method.as_bytes()).map_err(|_| bad())?;
-        let mut request = client.request(method, target.url.clone()).headers(map);
+        let (url, host) = to_dial(&target.url);
+        if let Some(host) = host {
+            map.insert("host", host);
+        }
+        let mut request = client.request(method, url).headers(map);
         if let Some(b) = body {
             request = request.body(b.to_vec());
         }
         request.send().await.map_err(|e| why_not(&e))
+    }
+}
+
+/// The URL to give to the client. An address in it is dialled as it is, without the resolver, and an IPv4 address in its IPv6 form
+/// (`[::ffff:a.b.c.d]`) cannot be dialled on every system (Windows). It becomes the IPv4 address, and `Host` stays what was asked for.
+fn to_dial(asked: &url::Url) -> (url::Url, Option<HeaderValue>) {
+    let mut url = asked.clone();
+    let Some(url::Host::Ipv6(ip)) = asked.host() else {
+        return (url, None);
+    };
+    let Some(v4) = ip.to_ipv4_mapped() else {
+        return (url, None);
+    };
+    let name = asked.host_str().unwrap_or_default();
+    let host = match asked.port() {
+        Some(port) => format!("{name}:{port}"),
+        None => name.to_string(),
+    };
+    match (url.set_ip_host(v4.into()), HeaderValue::from_str(&host)) {
+        (Ok(()), Ok(host)) => (url, Some(host)),
+        _ => (asked.clone(), None),
     }
 }
 
