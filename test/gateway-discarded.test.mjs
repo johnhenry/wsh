@@ -45,6 +45,9 @@ describe('the Node host: a first close "discarded" drops nothing the client had 
     }
   }
 
+  /** The slot is free, at once or in a moment. */
+  const opens = (client, port) => until(() => client.openTcp('127.0.0.1', port).catch((e) => { assert.match(e.message, /too many/); }), 'the slot to be free', 5000);
+
   for (const talks of [false, true]) {
     it(`the origin gets every byte, then the end${talks ? ', also when it sends meanwhile' : ''}`, async () => {
       const o = await slowOrigin({ talks });
@@ -83,7 +86,45 @@ describe('the Node host: a first close "discarded" drops nothing the client had 
     await assert.rejects(client.openTcp('127.0.0.1', o.port), /too many/);
     o.read();
     await until(() => o.ended, 'the end at the origin', 20_000);
-    (await client.openTcp('127.0.0.1', o.port)).destroy();
+    await opens(client, o.port);
+  });
+
+  it('and also while the origin goes on sending after it got all', async () => {
+    const o = await slowOrigin({ talks: true, endless: true });
+    const { client } = await fx.setup({ allow: [`127.0.0.1:${o.port}`], maxConnections: 1 });
+    const duplex = await client.openTcp('127.0.0.1', o.port);
+    await fill(duplex);
+    duplex.destroy();
+    o.read();
+    await until(() => o.ended, 'the end at the origin', 20_000);
+    assert.equal(o.closed, false);
+    await assert.rejects(client.openTcp('127.0.0.1', o.port), /too many/);
+    await until(() => o.closed, 'the host to close', 10_000);
+    await opens(client, o.port);
+  });
+
+  it('a client at the limit that drops one and opens one at once is served, or told that there are too many, and served a moment later', async () => {
+    const o = await slowOrigin();
+    const { client } = await fx.setup({ allow: [`127.0.0.1:${o.port}`], maxConnections: 1 });
+    for (let i = 0; i < 20; i++) {
+      const duplex = await opens(client, o.port);
+      o.read();
+      duplex.destroy();
+      await client.openTcp('127.0.0.1', o.port).then((d) => { o.read(); d.destroy(); }, (e) => assert.match(e.message, /too many gateway connections/));
+    }
+  });
+
+  it('a connection that ended by itself counts while the host still writes to a slow peer', async () => {
+    const o = await slowOrigin();
+    const { client } = await fx.setup({ allow: [`127.0.0.1:${o.port}`], maxConnections: 1 });
+    const duplex = await client.openTcp('127.0.0.1', o.port);
+    await fill(duplex);
+    o.sock.end(); // the origin has nothing to say, and has not read yet
+    duplex.close();
+    await sleep(200);
+    await assert.rejects(client.openTcp('127.0.0.1', o.port), /too many/);
+    o.read();
+    await opens(client, o.port);
   });
 
   it('an origin that takes nothing is let go after the half-close idle bound', async () => {

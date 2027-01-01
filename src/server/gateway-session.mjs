@@ -417,7 +417,7 @@ export function settleSocket(sock, idleMs, lingerMs = 0) {
 export function createGatewaySession(cfg, send, log = () => {}, ctx = {}) {
   // The connection table, credit negotiation, the per-client budget and the endpoint opcodes are the browser-safe core.
   const core = createGatewayCore(cfg, send, log, ctx);
-  const { conns, pending, reply, fail, active, idInUse, makeChannel } = core;
+  const { conns, pending, settling, reply, fail, active, idInUse, makeChannel } = core;
   const network = cfg.network ?? null;
   /** Controllers of the connects and listens in flight on an injected network: aborted when the session ends, so the network is told. */
   const aborts = new Set();
@@ -490,7 +490,14 @@ export function createGatewaySession(cfg, send, log = () => {}, ctx = {}) {
       // Both sides finished by themselves: what this side already handed to the socket still has to reach its peer (a caller that
       // half-closed first and reads slowly), so the socket is ended and closed once it has taken it. The same when the client's first
       // close is a discard. Anything else (an error, a discard after a half-close, the idle bound) is the end of the connection, as it was.
-      onClose: (_reason, graceful) => { if (graceful) settleSocket(sock, cfg.halfCloseIdleMs, channel.peerDiscarded && !sock.isStreamSocket ? DISCARD_LINGER_MS : 0); else sock.destroy(); },
+      // It counts as a connection of the client until the socket is closed.
+      onClose: (_reason, graceful) => {
+        if (!graceful) { sock.destroy(); return; }
+        settleSocket(sock, cfg.halfCloseIdleMs, channel.peerDiscarded && !sock.isStreamSocket ? DISCARD_LINGER_MS : 0);
+        if (sock.destroyed) return;
+        settling.add(sock);
+        sock.once('close', () => { settling.delete(sock); });
+      },
     });
     conns.set(id, { channel, sock });
     // Origin -> client: one chunk at a time. The socket is paused until the channel has taken the chunk (it waits for
