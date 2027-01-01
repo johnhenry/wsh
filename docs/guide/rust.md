@@ -153,7 +153,7 @@ lists every row. The differences that most often matter:
 | Pipe relay | Both sides, and the relay | Operator side (`--via`) and the relay (`wsh pipe-relay`); not the host side |
 | Session over a duplex | `@johnhenry/wsh/duplex` | None |
 | Channel binding kinds | `host`, `cert-hash`, `tls-exporter` | `host`, and `cert-hash` in the client; no `tls-exporter` |
-| Loopback Wisp relay for named page origins | `wsh-wisp` | Not built in the CLI |
+| Loopback Wisp relay for named page origins | `wsh-wisp` | `wsh wisp` |
 | Reverse dynamic forward (`-R PORT`) | Not built | CLI only |
 | Session recording | `SessionRecorder` / `SessionPlayer` | None |
 | Interactive shell UI | None: pair the client with a terminal widget | `wsh connect`, `wsh sftp` |

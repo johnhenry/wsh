@@ -1,7 +1,7 @@
 # The loopback Wisp relay and its policy (wsh #362)
 
 Status: implemented in JS (`@johnhenry/wsh/wisp`, `wsh-wisp`), on the Wisp core of #363 (`spec/wisp-core.md`: one guard,
-one session, the transports). The Rust relay (`wsh wisp`) is a follow-up and reads the same policy file. The policy is the
+one session, the transports), and in Rust (`wsh wisp`, #368, on `wsh_core::wisp_session`), with the same policy file. The policy is the
 relay policy format, version 1 (#364, `spec/relay-policy.md`, `src/relay-policy.mjs`); this relay reads all of it, and
 where this file and that one differ, that one wins.
 
@@ -23,7 +23,7 @@ allowed origins, within the policy**.
 
 The relay policy format, version 1: `spec/relay-policy.md` and `spec/relay-policy.schema.json`. In short: `version: 1` is
 required and unknown fields are refused; a document that is **missing, unreadable, not JSON, of an unknown version or
-invalid by any rule refuses everything**: the relay does not start (`wsh-wisp` exits 2), and a relay given such a policy in
+invalid by any rule refuses everything**: the relay does not start (`wsh-wisp` and `wsh wisp` exit 2), and a relay given such a policy in
 code answers every upgrade with 403. No rule ever turns a mistake into "allow".
 
 This relay admits by `allowedOrigins` (a WebSocket from a page carries an `Origin`); `allowedKeys` admits nobody here,
@@ -65,12 +65,12 @@ Failures after the policy passed are not refusals: no such name `0x42`, connecti
 
 ## 6. Kill switch and counters
 
-The kill switch (`kill()`; `wsh-wisp`: SIGINT, SIGTERM, SIGHUP) refuses everything from then on, destroys every
+The kill switch (`kill()`; `wsh-wisp` and `wsh wisp`: SIGINT, SIGTERM, SIGHUP) refuses everything from then on, destroys every
 destination socket, terminates every WebSocket and closes the listening socket. Counters: open connections, open streams,
 streams opened, bytes up (page to destination) and down, failed connects, refusals by reason (`policy`, `origin`, `path`,
 `per-client`, `killed`, `udp`, `port`, `mail-port`, `invalid-host`, `address`, `streams-per-connection`, `total`,
 `destination`, `per-host`) and cuts by reason (`idle`, `bytes-per-connection`, `killed`, `policy-invalid`), plus the core
-guard's own counters in `guard`. `wsh-wisp` prints them on SIGUSR2 and on exit.
+guard's own counters in `guard`. Both commands print them on SIGUSR2 and on exit.
 
 ## 7. On start
 
