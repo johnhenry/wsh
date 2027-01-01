@@ -16,13 +16,13 @@ describe('the Node host: a first close "discarded" drops nothing the client had 
   const fx = fixture();
   afterEach(() => fx.teardown());
 
-  /** An origin that reads nothing until `read()`. `talks`: it sends all the time. */
-  async function slowOrigin({ talks = false } = {}) {
+  /** An origin that reads nothing until `read()`. `talks`: it sends all the time; `endless`: also after the end of what it reads. */
+  async function slowOrigin({ talks = false, endless = false } = {}) {
     const o = { got: [], ended: false, closed: false };
     const server = net.createServer({ allowHalfOpen: true }, (s) => {
       o.sock = s;
       s.on('error', () => {});
-      s.on('end', () => { o.ended = true; s.end(); });
+      s.on('end', () => { o.ended = true; if (!endless) s.end(); });
       const talk = talks && setInterval(() => { if (s.writable && s.writableLength < 65536) s.write(Buffer.alloc(16384, 7)); }, 1);
       s.on('close', () => { o.closed = true; clearInterval(talk); });
     });
@@ -62,6 +62,17 @@ describe('the Node host: a first close "discarded" drops nothing the client had 
       assert.equal(o.ended, true, 'an orderly end, not a reset');
     });
   }
+
+  it('an origin that never stops sending is let go 2 s after all is written', async () => {
+    const o = await slowOrigin({ talks: true, endless: true });
+    const { client } = await fx.setup({ allow: [`127.0.0.1:${o.port}`] });
+    const duplex = await client.openTcp('127.0.0.1', o.port);
+    const sent = await fill(duplex);
+    duplex.destroy();
+    o.read();
+    await until(() => o.closed, 'the host to close', 10_000);
+    assert.equal(sha(Buffer.concat(o.got)), sha(sent));
+  });
 
   it('until then it counts as a connection of the client', async () => {
     const o = await slowOrigin();

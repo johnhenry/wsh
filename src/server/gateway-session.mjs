@@ -365,17 +365,30 @@ function normalizeUnixShape(u) {
   return { connect: list(u.connect, 'connect'), listen: list(u.listen, 'listen'), replaceStale: u.replaceStale === true, maxListeners };
 }
 
+/** How long an origin may go on sending after it was given all that a client had sent before it dropped the connection. */
+const DISCARD_LINGER_MS = 2000;
+
 /**
  * A connection both sides have finished, or that the client discarded as its first close: end the socket's write side and close it once everything handed to it
  * has been taken by its peer, instead of destroying it with that still queued. A peer that stops taking what is queued (it
  * reads nothing, or too slowly to matter) is not waited for beyond `idleMs` without a single byte accepted (the half-close idle
  * bound; 0 = never), after which the socket is destroyed as it always was.
+ *
+ * `lingerMs`: the peer may still be sending. A socket closed with bytes unread is reset, and a reset drops what the kernel has not delivered yet, so
+ * once all is written what the peer sends is read (and dropped by the caller's 'data' handler) until it ends, for this long at most.
  */
-export function settleSocket(sock, idleMs) {
+export function settleSocket(sock, idleMs, lingerMs = 0) {
   if (sock.destroyed) return;
+  const written = () => {
+    if (!(lingerMs > 0) || sock.readableEnded || sock.destroyed) { sock.destroy(); return; }
+    const enough = setTimeout(() => sock.destroy(), lingerMs);
+    enough.unref?.();
+    sock.once('end', () => { sock.destroy(); });
+    sock.once('close', () => { clearTimeout(enough); });
+  };
   sock.end();
-  if (sock.writableFinished) { sock.destroy(); return; }
-  sock.once('finish', () => { sock.destroy(); });
+  if (sock.writableFinished) { written(); return; }
+  sock.once('finish', written);
   if (!(idleMs > 0)) return;
   // Progress is what the socket has let go of: the bytes still queued on this side, in the stream and in the handle (the stream
   // hands a batch of writes to libuv as one request, so its own count moves only when the whole batch is out). `bytesWritten` counts
@@ -477,7 +490,7 @@ export function createGatewaySession(cfg, send, log = () => {}, ctx = {}) {
       // Both sides finished by themselves: what this side already handed to the socket still has to reach its peer (a caller that
       // half-closed first and reads slowly), so the socket is ended and closed once it has taken it. The same when the client's first
       // close is a discard. Anything else (an error, a discard after a half-close, the idle bound) is the end of the connection, as it was.
-      onClose: (_reason, graceful) => { if (graceful) settleSocket(sock, cfg.halfCloseIdleMs); else sock.destroy(); },
+      onClose: (_reason, graceful) => { if (graceful) settleSocket(sock, cfg.halfCloseIdleMs, channel.peerDiscarded && !sock.isStreamSocket ? DISCARD_LINGER_MS : 0); else sock.destroy(); },
     });
     conns.set(id, { channel, sock });
     // Origin -> client: one chunk at a time. The socket is paused until the channel has taken the chunk (it waits for
