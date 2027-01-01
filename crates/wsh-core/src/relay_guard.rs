@@ -19,8 +19,9 @@
 //! reach no network.
 //!
 //! Dropping is releasing: a dropped [`Stream`] or [`Connection`] gives back what it held, and
-//! dropping the future of `open_stream` abandons the lookup or the dial and gives back the caps it
-//! had reserved. So there is no `aborted` refusal here, which the Node host has for its
+//! dropping the future of `open_stream` abandons the dial and gives back the caps it had reserved.
+//! What outlives its stream is bounded too: a lookup, which the system cannot cancel, and the socket
+//! of a stream that the client closed ([`Lease::linger`]). So there is no `aborted` refusal here, which the Node host has for its
 //! `AbortSignal`. Three more things of the Node guard are not here: what it offers an embedder
 //! (`authorizeDestination`, step 6; `reserve`, step 7b, with its refusal `not-reserved`; `dialHost`),
 //! ending one stream or one connection for the embedder's own reason, and `onEvent`.
@@ -33,7 +34,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 
 use crate::gateway::address_class::{classify_address, destination_key, AddressClass};
 use crate::relay_policy::{
@@ -517,6 +518,17 @@ struct StreamState {
     ended: watch::Sender<Option<EndReason>>,
 }
 
+/// The socket of a stream that the client closed, which still sends what came before.
+struct Lingering {
+    id: u64,
+    client: String,
+    end: Arc<Notify>,
+    /// Nothing waits for the destination any more.
+    written: bool,
+    /// The destination has sent something since.
+    heard: bool,
+}
+
 struct Tracked {
     since: u64,
     counters: ClientCounters,
@@ -528,6 +540,10 @@ struct State {
     next_id: u64,
     connections: HashMap<u64, ConnectionState>,
     streams: HashMap<u64, StreamState>,
+    /// The oldest first; at most `perClient` of one client, and `total`, of those that are written and not heard. They do not count as streams.
+    lingering: Vec<Lingering>,
+    /// Lookups of a client that have not settled, those of streams that are over too.
+    lookups_of: HashMap<String, u64>,
     /// Streams of a client, opening and open (`perClient`).
     streams_of: HashMap<String, u64>,
     /// Streams of a client to an address ([`destination_key`]), dialling and open (`perHost`).
@@ -650,7 +666,28 @@ impl State {
         }
     }
 
+    /// Too many that have sent everything and whose destination is silent? The oldest ends at once. No other ends for another one.
+    fn trim_lingering(&mut self, client: &str) {
+        let caps = self.policy.caps();
+        let (per_client, total) = (caps.per_client, caps.total);
+        self.trim(|l| l.client == client, per_client);
+        self.trim(|_| true, total);
+    }
+
+    fn trim(&mut self, of: impl Fn(&Lingering) -> bool, most: u64) {
+        let may_end = |l: &Lingering| l.written && !l.heard && of(l);
+        if self.lingering.iter().filter(|l| may_end(l)).count() as u64 <= most {
+            return;
+        }
+        if let Some(at) = self.lingering.iter().position(may_end) {
+            self.lingering.remove(at).end.notify_one();
+        }
+    }
+
     fn end_everything(&mut self, reason: EndReason) {
+        for l in self.lingering.drain(..) {
+            l.end.notify_one();
+        }
         for id in self.connections.keys().copied().collect::<Vec<_>>() {
             self.end_connection(id, reason);
         }
@@ -658,18 +695,38 @@ impl State {
 }
 
 struct Inner<D: Dialer> {
-    resolver: Box<dyn Resolver>,
+    resolver: Arc<dyn Resolver>,
+    /// A lookup has settled.
+    settled: Arc<Notify>,
     dialer: D,
     connect_timeout: Duration,
     now: Box<dyn Fn() -> Duration + Send + Sync>,
-    state: Mutex<State>,
+    state: Arc<Mutex<State>>,
 }
 
 impl<D: Dialer> Inner<D> {
     /// The state is changed only in the short sections of this module and none of them can leave it half
     /// changed by a panic of someone else's code, so a poisoned lock is still good.
     fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+        locked(&self.state)
+    }
+}
+
+fn locked(state: &Mutex<State>) -> MutexGuard<'_, State> {
+    state.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The place of a lookup, until it has settled.
+struct Lookup {
+    state: Arc<Mutex<State>>,
+    settled: Arc<Notify>,
+    client: String,
+}
+
+impl Drop for Lookup {
+    fn drop(&mut self) {
+        decrement(&mut locked(&self.state).lookups_of, &self.client);
+        self.settled.notify_waiters();
     }
 }
 
@@ -711,16 +768,19 @@ impl<D: Dialer> RelayGuard<D> {
     ) -> Self {
         RelayGuard {
             inner: Arc::new(Inner {
-                resolver: Box::new(resolver),
+                resolver: Arc::new(resolver),
+                settled: Arc::default(),
                 dialer,
                 connect_timeout,
                 now: Box::new(now),
-                state: Mutex::new(State {
+                state: Arc::new(Mutex::new(State {
                     policy: Arc::new(policy),
                     killed: false,
                     next_id: 0,
                     connections: HashMap::new(),
                     streams: HashMap::new(),
+                    lingering: Vec::new(),
+                    lookups_of: HashMap::new(),
                     streams_of: HashMap::new(),
                     hosts_of: HashMap::new(),
                     reserved: 0,
@@ -733,7 +793,7 @@ impl<D: Dialer> RelayGuard<D> {
                     refused: BTreeMap::new(),
                     streams_ended: BTreeMap::new(),
                     connections_ended: BTreeMap::new(),
-                }),
+                })),
             }),
         }
     }
@@ -1078,6 +1138,38 @@ impl<D: Dialer> Connection<D> {
         ))
     }
 
+    /// In a task of its own, because the system's lookup cannot be cancelled: it keeps its place until it has settled, also when its
+    /// stream is over. A client has as many places as streams, and waits for one.
+    async fn lookup(&self, name: String) -> Result<Vec<IpAddr>, LookupError> {
+        let place = loop {
+            let mut settled = std::pin::pin!(self.inner.settled.notified());
+            settled.as_mut().enable();
+            {
+                let mut s = self.inner.state();
+                let caps = s.policy.caps();
+                let (per_client, total) = (caps.per_client, caps.total);
+                let all: u64 = s.lookups_of.values().sum();
+                let of_client = s.lookups_of.get(&self.key).copied().unwrap_or(0);
+                if of_client < per_client && all < total {
+                    *s.lookups_of.entry(self.key.clone()).or_default() += 1;
+                    break Lookup {
+                        state: self.inner.state.clone(),
+                        settled: self.inner.settled.clone(),
+                        client: self.key.clone(),
+                    };
+                }
+            }
+            settled.await;
+        };
+        let resolver = self.inner.resolver.clone();
+        let work = tokio::spawn(async move {
+            let _place = place;
+            resolver.lookup(&name).await
+        });
+        work.await
+            .unwrap_or_else(|e| Err(LookupError::Failed(e.to_string())))
+    }
+
     /// Check 8: one lookup, and every answer must be public.
     async fn resolve(
         &self,
@@ -1087,7 +1179,7 @@ impl<D: Dialer> Connection<D> {
         let addresses = match host.address {
             Some(ip) => vec![ip],
             None => {
-                let lookup = self.inner.resolver.lookup(&host.text);
+                let lookup = self.lookup(host.text.clone());
                 match tokio::time::timeout_at(deadline, lookup).await {
                     Ok(Ok(a)) if a.is_empty() => return Err(refused(StreamRefusal::NameNotFound)),
                     Ok(Ok(a)) => a,
@@ -1212,6 +1304,7 @@ impl<D: Dialer> Connection<D> {
                 client: self.key.clone(),
                 id,
                 ended: rx,
+                end: Arc::default(),
             },
             kind,
             host,
@@ -1229,11 +1322,15 @@ pub struct Lease<D: Dialer> {
     client: String,
     id: u64,
     ended: watch::Receiver<Option<EndReason>>,
+    /// The guard wants the lingering socket closed.
+    end: Arc<Notify>,
 }
 
 impl<D: Dialer> Drop for Lease<D> {
     fn drop(&mut self) {
-        self.inner.state().release_stream(self.id);
+        let mut s = self.inner.state();
+        s.release_stream(self.id);
+        s.lingering.retain(|l| l.id != self.id);
     }
 }
 
@@ -1278,6 +1375,45 @@ impl<D: Dialer> Lease<D> {
     /// Give the stream's place back now, whoever else still holds this lease. Nothing is counted for it afterwards.
     pub fn release(&self) {
         self.inner.state().release_stream(self.id);
+    }
+
+    /// The client has closed the stream, and its socket stays open to send what came before: gives the place back like
+    /// [`Lease::release`], and counts the socket on its own until this lease is dropped. Drop the socket when
+    /// [`Lease::linger_over`] resolves.
+    pub fn linger(&self) {
+        let mut s = self.inner.state();
+        if s.release_stream(self.id).is_some() {
+            s.lingering.push(Lingering {
+                id: self.id,
+                client: self.client.clone(),
+                end: self.end.clone(),
+                written: false,
+                heard: false,
+            });
+        }
+    }
+
+    /// The destination of the lingering socket has all that the client sent.
+    pub fn written(&self) {
+        let mut s = self.inner.state();
+        if let Some(l) = s.lingering.iter_mut().find(|l| l.id == self.id) {
+            l.written = true;
+            s.trim_lingering(&self.client);
+        }
+    }
+
+    /// The destination of the lingering socket has sent something since the client closed the stream. It does not end for another any
+    /// more.
+    pub fn heard(&self) {
+        let mut s = self.inner.state();
+        if let Some(l) = s.lingering.iter_mut().find(|l| l.id == self.id) {
+            l.heard = true;
+        }
+    }
+
+    /// Resolves when the lingering socket has to go: there are too many, or the guard was killed.
+    pub async fn linger_over(&self) {
+        self.end.notified().await;
     }
 
     /// Activity without bytes (a CONTINUE sent, a datagram dropped): the stream is not idle.
@@ -1922,6 +2058,57 @@ mod tests {
         assert_eq!(from("Host.Example.").key(), from("host.example").key());
         assert_ne!(from("127.0.0.2").key(), from("127.0.0.1").key());
         assert_eq!(from(" ").key(), page().key());
+    }
+
+    #[tokio::test]
+    async fn lookups_that_nobody_waits_for_are_bounded_until_they_settle() {
+        struct Asked(Arc<tokio::sync::Semaphore>, Arc<AtomicUsize>);
+        impl Resolver for Asked {
+            fn lookup<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Vec<IpAddr>, LookupError>> {
+                self.1.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async {
+                    self.0.acquire().await.unwrap().forget();
+                    self.1.fetch_sub(1, Ordering::SeqCst);
+                    Ok(vec![PUBLIC.parse().unwrap()])
+                })
+            }
+        }
+        let (answer, running) = (
+            Arc::new(tokio::sync::Semaphore::new(0)),
+            Arc::<AtomicUsize>::default(),
+        );
+        let g = RelayGuard::new(
+            policy(json!({ "caps": { "perClient": 3 } })),
+            Asked(answer.clone(), running.clone()),
+            TestDialer {
+                net: Arc::default(),
+                udp: false,
+            },
+        );
+        let c = g.connect(page()).unwrap();
+        for _ in 0..20 {
+            let opening = c.open_stream(StreamKind::Tcp, "public.test", 443);
+            let short = tokio::time::timeout(Duration::from_millis(5), opening).await;
+            assert!(short.is_err(), "neither an answer nor a refusal");
+        }
+        assert_eq!(running.load(Ordering::SeqCst), 3);
+        let other = Client::Origin {
+            origin: ORIGIN.into(),
+            remote_address: Some("192.0.2.1".into()),
+        };
+        let other = g.connect(other).unwrap();
+        let others = other.open_stream(StreamKind::Tcp, "public.test", 443);
+        let (opened, ()) = tokio::join!(others, async {
+            while running.load(Ordering::SeqCst) < 4 {
+                tokio::task::yield_now().await; // it need not wait for those of the first
+            }
+            answer.add_permits(4);
+        });
+        assert!(opened.is_ok());
+        answer.add_permits(1);
+        let again = c.open_stream(StreamKind::Tcp, "public.test", 443).await;
+        assert!(again.is_ok(), "once the others have settled");
+        assert!(g.inner.state().lookups_of.is_empty());
     }
 
     #[tokio::test]

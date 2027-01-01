@@ -23,7 +23,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -503,17 +503,18 @@ struct Entry<D: Dialer> {
 impl<D: Dialer> Entry<D> {
     /// End it, once: true for the one who did.
     fn close(&self) -> bool {
+        self.end(Lease::release)
+    }
+
+    fn end(&self, give_back: impl FnOnce(&Lease<D>)) -> bool {
         let mut flow = lock(&self.flow);
+        let was = std::mem::replace(&mut flow.state, State::Closed);
+        if let State::Open(lease) = &was {
+            give_back(lease); // first: what follows lets its task go on
+        }
         self.gone.notify_one();
         flow.frames = None;
-        match std::mem::replace(&mut flow.state, State::Closed) {
-            State::Closed => false,
-            State::Opening(_) => true,
-            State::Open(lease) => {
-                lease.release();
-                true
-            }
-        }
+        !matches!(was, State::Closed)
     }
 }
 
@@ -724,7 +725,7 @@ impl<D: Dialer<Socket = Socket> + 'static> Session<D> {
             return;
         };
         let open = matches!(lock(&entry.flow).state, State::Open(_));
-        entry.close();
+        entry.end(Lease::linger);
         if open {
             self.closing.retain(|t| !t.is_finished());
             self.closing.push(task); // it sends what it has, for a while
@@ -876,6 +877,8 @@ impl<D: Dialer<Socket = Socket> + 'static> Carrier<D> {
             }
             to.shutdown().await
         });
+        // Something of the destination waits for the client to read.
+        let holds = AtomicBool::new(false);
         let mut down = std::pin::pin!(async {
             let mut buf = vec![0u8; READ_SIZE];
             loop {
@@ -884,22 +887,39 @@ impl<D: Dialer<Socket = Socket> + 'static> Carrier<D> {
                     return Ok::<_, io::Error>(());
                 }
                 // Once the client has closed it, what still comes is read and dropped: unread, it would reset the connection.
-                if self.is_open() && self.outbox.take(n).await {
+                if !self.is_open() {
+                    lease.heard();
+                    continue;
+                }
+                holds.store(true, Ordering::Relaxed);
+                if self.outbox.take(n).await {
                     self.deliver(lease, &buf[..n]);
                 }
+                holds.store(false, Ordering::Relaxed);
             }
         });
         tokio::select! {
             biased;
             why = lease.ended() => Some(Err(why)),
             () = self.entry.gone.notified() => {
-                let _ = timeout(LINGER, async { tokio::join!(up, down) }).await;
+                if holds.load(Ordering::Relaxed) {
+                    lease.heard(); // and there may be more that is not read
+                }
+                let up = async {
+                    let _ = up.await;
+                    lease.written();
+                };
+                self.linger(lease, async { tokio::join!(up, down) }).await;
                 None
             }
             r = &mut up => match r {
                 Err(_) => Some(Ok(close_reason::NETWORK_ERROR)),
                 Ok(()) => {
-                    let _ = timeout(LINGER, down).await;
+                    if holds.load(Ordering::Relaxed) {
+                        lease.heard();
+                    }
+                    lease.written();
+                    self.linger(lease, down).await;
                     None
                 }
             },
@@ -958,11 +978,19 @@ impl<D: Dialer<Socket = Socket> + 'static> Carrier<D> {
             biased;
             why = lease.ended() => Some(Err(why)),
             () = self.entry.gone.notified() => {
-                let _ = timeout(LINGER, up).await;
+                self.linger(lease, up).await;
                 None
             }
             () = &mut up => None,
             () = down => Some(Ok(close_reason::NETWORK_ERROR)),
+        }
+    }
+
+    /// Let a stream that the client has closed finish, for a while.
+    async fn linger(&self, lease: &Lease<D>, rest: impl Future) {
+        tokio::select! {
+            _ = timeout(LINGER, rest) => {}
+            () = lease.linger_over() => {}
         }
     }
 

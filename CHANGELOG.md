@@ -9,6 +9,9 @@
 
 ### Changed
 
+- Wisp relay, npm and Rust: the sockets of streams that a page has closed, which stay open for up to 2 s to send what the page sent before, have a limit of their own: as many as streams may be open, `perClient` for one page and `total` for the relay. No stream is refused for them; over the limit the oldest that has sent everything, and whose destination has sent nothing since, is closed at once. A destination that sends just before or after that can miss bytes that it had not taken yet. `kill()` now also closes those of pages that have left.
+- Rust: a Wisp relay counts a name lookup until it has settled, also after its stream was closed. A page has at most `perClient` of them, and a new one waits for a place.
+- `wsh-wisp`: control characters in what a page sent are escaped in the log lines, as `wsh wisp` does. Both cut names that are longer than a host name can be.
 - The gateway of the npm host: when a client drops a connection with `destroy()` without `close()` first, what it had sent is still written to the origin, as `wsh-server` does. Up to 256 KiB of it could be lost when the origin read slowly, and the origin saw an ordinary end. Until it is written the connection counts towards `maxConnections`. After that the origin has up to 2 s to close; at most `maxConnections` sockets that have written everything are kept for that beside the open connections, and the oldest is closed first. An origin that takes nothing is let go after `halfCloseIdleMs`. `close()` and then `destroy()` right after it still drops what is not written yet: wait for `closed` in between.
 
 ### Fixed

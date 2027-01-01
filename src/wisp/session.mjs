@@ -161,6 +161,7 @@ export function createWispServer(options = {}) {
       wait(s, -s.queuedBytes, 0);
       wait(s, 0, -s.charge / FRAME_COST);
       s.forgotten = true;
+      s.over?.gone();
       clearTimeout(s.lingerTimer);
       lingering.delete(s);
     }
@@ -191,7 +192,8 @@ export function createWispServer(options = {}) {
         lingering.add(s);
         s.lingerTimer = setTimeout(() => { drop(s); queueChanged(); }, LINGER_MS);
         s.lingerTimer.unref?.();
-        try { sock.end(); } catch { drop(s); }
+        s.over = s.lease.linger({ keep: () => s.charge > 0 || s.heard, cut: () => drop(s) }, reason);
+        try { sock.end(); sock.resume?.(); } catch { drop(s); } // what it sends is dropped now, so a page that does not read holds nothing up
       } else {
         forget(s);
         if (s.type === 'tcp') destroy(sock);
@@ -212,7 +214,7 @@ export function createWispServer(options = {}) {
       s.socket.write(bytes, () => {
         if (s.forgotten) return;
         wait(s, -n, -1);
-        if (s.state === 'closed') { queueChanged(); return; }
+        if (s.state === 'closed') { if (s.charge === 0) s.over?.written(); queueChanged(); return; }
         s.queuedFrames--;
         s.consumed++;
         if (s.consumed >= bufferFrames / 2) {
@@ -239,7 +241,7 @@ export function createWispServer(options = {}) {
       const sock = s.socket;
       if (s.type === 'tcp') {
         sock.on('data', (chunk) => {
-          if (s.state !== 'open') return;
+          if (s.state !== 'open') { s.heard = true; return; } // it is not closed for another any more
           const bytes = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
           if (!lease.account('down', bytes.byteLength)) return;
           sendData(s.id, bytes);
@@ -267,7 +269,7 @@ export function createWispServer(options = {}) {
 
     function connect(id, frame) {
       const type = TYPES[frame.streamType] ?? `type-${frame.streamType}`;
-      const s = { id, type, state: 'opening', lease: null, socket: null, pending: [], queuedFrames: 0, queuedBytes: 0, charge: 0, forgotten: false, left: false, lingerTimer: null, consumed: 0, received: 0, limit: bufferFrames };
+      const s = { id, type, state: 'opening', lease: null, socket: null, pending: [], queuedFrames: 0, queuedBytes: 0, charge: 0, forgotten: false, left: false, lingerTimer: null, over: null, heard: false, consumed: 0, received: 0, limit: bufferFrames };
       streams.set(id, s);
       conn.openStream({ type, host: frame.host, port: frame.port }).then((lease) => {
         if (s.state === 'closed' || ended) { destroy(lease.socket); lease.release('closed'); return; }

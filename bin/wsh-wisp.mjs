@@ -65,6 +65,14 @@ if (!loaded.ok) {
   process.exit(2);
 }
 
+/** What a page wrote, for a line of the log: every control character escaped, and no longer than a host name can be. */
+function shown(text) {
+  const MOST = 253;
+  const t = String(text);
+  const safe = t.slice(0, MOST).replace(/[\p{C}\p{Zl}\p{Zp}\\]/gu, (c) => (c === '\\' ? '\\\\' : `\\u{${c.codePointAt(0).toString(16)}}`));
+  return t.length > MOST ? `${safe}... (${Buffer.byteLength(t)} bytes)` : safe;
+}
+
 let relay;
 try {
   relay = createWispRelay({
@@ -76,8 +84,8 @@ try {
     wispLogLevel: 'none',
     onEvent: values.quiet ? undefined : (e) => {
       if (e.type === 'refused' || e.type === 'cut') {
-        const where = e.host !== undefined ? ` ${e.stream ?? 'tcp'} ${e.host}:${e.port}` : '';
-        process.stderr.write(`wsh-wisp: ${e.type} (${e.reason})${e.origin ? ` from ${e.origin}` : ''}${where}${e.why ? `: ${e.why}` : ''}\n`);
+        const where = e.host !== undefined ? ` ${shown(e.stream ?? 'tcp')} ${shown(e.host)}:${shown(e.port)}` : '';
+        process.stderr.write(`wsh-wisp: ${e.type} (${e.reason})${e.origin ? ` from ${shown(e.origin)}` : ''}${where}${e.why ? `: ${shown(e.why)}` : ''}\n`);
       }
     },
   });

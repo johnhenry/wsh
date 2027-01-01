@@ -200,6 +200,20 @@ describe('wsh wisp: HTTP', () => {
     await once(s, 'close');
   });
 
+  it('the limit of 1 MiB is for the whole message, in however many frames it comes', { timeout: 20_000 }, async () => {
+    const r = await start({});
+    for (const [parts, code] of [[4, undefined], [5, 1009]]) {
+      const c = await client(r);
+      for (let i = 0; i < parts; i++) {
+        const part = Buffer.alloc(256 * 1024);
+        if (i === 0) { part[0] = T.DATA; part[1] = 9; } // no such stream: ignored
+        c.ws.send(part, { fin: i === parts - 1, binary: true });
+      }
+      if (code) assert.equal((await c.closed()).code, code);
+      else await echoes(c, 1, 'public.test');
+    }
+  });
+
   it('a text message, and one over 1 MiB, end the connection', async () => {
     const r = await listening(run(WSH_BIN, ['wisp', '--policy', policyFile()]));
     const text = await client(r);
@@ -244,6 +258,9 @@ describe('wsh wisp: streams, as the Node relay has them', { skip: process.platfo
     await c.closeOf(1);
     await until(() => /refused \(invalid-host\)/.test(r.out.stderr), 'the line');
     assert.ok(!r.out.stderr.includes('\u001b'));
+    c.connect(2, 'a'.repeat(1_000_000), 443);
+    await c.closeOf(2);
+    await until(() => /tcp a{253}\.\.\. \(1000000 bytes\):443\n/.test(r.out.stderr), 'the short line');
   });
 
   it('UDP: refused and not offered by default; with "udp": true offered, and datagrams go both ways', async () => {
