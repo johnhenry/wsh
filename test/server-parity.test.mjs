@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm, writeFile, readFile, mkdir, symlink, stat, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { createWshServer } from '@johnhenry/wsh/server';
+import { createWshServer, hashPassword, passwordVerifier } from '@johnhenry/wsh/server';
 import { createMemoryHost, createSocketPair } from '@johnhenry/wsh/memory';
 import { FailureLimiter } from '../src/server/auth.mjs';
 import {
@@ -444,23 +444,32 @@ describe('password auth', () => {
         } finally { await host.close(); }
       });
 
-      it(`${name}: a client that goes during its check has used its guess; no more than 100 wait`, async () => {
+      it(`${name}: a client that goes during its check has used its guess; no more than 1000 wait`, async () => {
         const open = [];
         const host = make({ auth: { password: () => new Promise((r) => open.push(r)), rateLimit: { maxFailures: 2, failureDelayMs: 0 } } });
         try {
           const dial = dialler(host);
           const two = [dial('a'), dial('b')]; while (open.length < 2) await wait(5);
           for (const d of two) d.drop();
-          const rest = Array.from({ length: 103 }, () => dial('c').result);
+          const rest = Array.from({ length: 1003 }, () => dial('c').result);
           const early = await Promise.race(rest);
           assert.equal(early, 'AUTH_RATE_LIMITED');
           await wait(50); assert.equal(open.length, 2);
           for (const answer of open) answer(false);
-          assert.deepEqual(count(await Promise.all(rest)), { AUTH_RATE_LIMITED: 103 });
+          assert.deepEqual(count(await Promise.all(rest)), { AUTH_RATE_LIMITED: 1003 });
           assert.equal(open.length, 2);
         } finally { await host.close(); }
       });
     }
+
+    it('200 right passwords with scrypt all get in', async () => {
+      const verify = passwordVerifier({ alice: await hashPassword('right', { ln: 14 }) });
+      const host = createMemoryHost({ auth: { password: verify } });
+      try {
+        const dial = dialler(host);
+        assert.deepEqual(count(await Promise.all(Array.from({ length: 200 }, () => dial('right').result))), { ok: 200 });
+      } finally { await host.close(); }
+    });
 
     it('over real sockets, with a key of your own', async () => {
       let calls = 0;

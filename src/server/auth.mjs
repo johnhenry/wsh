@@ -131,8 +131,11 @@ export function authMethods(auth) {
   };
 }
 
-/** Logins of one key that may wait for a place, and how long: less than the 10 s that a client gives the answer. */
-const MAX_WAITING = 100;
+/**
+ * Logins of one key that may wait for a place, and how long: less than the 10 s that a client gives the answer. There is no bound over
+ * all keys: each that waits is an open connection, which takes far more memory than its place in the queue.
+ */
+const MAX_WAITING = 1000;
 const WAIT_MS = 8_000;
 /** A password check that has not answered after this long counts as a failure, until it does answer. */
 const CHECK_MS = 60_000;
@@ -237,7 +240,7 @@ export class FailureLimiter {
   /** Let those in that now have a place; nobody waits for the end of a lockout. */
   #next(key, e) {
     const locked = e.lockedUntil > this.#now();
-    for (const done of [...e.waiting]) {
+    for (const done of e.waiting) {
       if (locked) done(false);
       else if (this.#hasPlace(e)) done(true);
       else break;
