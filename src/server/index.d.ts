@@ -56,7 +56,7 @@ export interface WshServerAuthOptions {
     lockoutMs?: number;
     /** Pause before answering a failed attempt (default 250). */
     failureDelayMs?: number;
-    /** Throttle bucket; default the peer address. Use this behind a proxy (e.g. read `x-forwarded-for` from `headers`). */
+    /** Throttle bucket; default the peer address, or for IPv6 its /64. Use this behind a proxy (e.g. read `x-forwarded-for` from `headers`). */
     key?: (info: { address: string | undefined; headers: Record<string, string | string[] | undefined>; username: string }) => string;
   };
 }

@@ -595,8 +595,9 @@ see the Security model); `scrypt` is not available to a host that lives in a pag
 hash is yours to choose (WebCrypto offers PBKDF2, not scrypt or Argon2; use a high iteration count and a per-user salt); and the
 throttle's counters are per process.
 
-Failures are throttled per peer address (without the port, on both transports; an IPv4-mapped IPv6 address counts as
-the IPv4 address it wraps; override with `rateLimit.key`, e.g.
+Failures are throttled per peer address (without the port, on both transports; an IPv4-mapped, NAT64
+(`64:ff9b::/96`) or 6to4 address counts as the IPv4 address it carries, and the other IPv6 addresses of one `/64` count as one peer,
+because a single machine can use them all; override with `rateLimit.key`, e.g.
 read `x-forwarded-for` from `headers` behind a proxy): each connection gets one
 guess, a failed one is answered after `failureDelayMs`, and after
 `maxFailures` in `windowMs` the caller is locked out for `lockoutMs` -- the

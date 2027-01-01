@@ -291,6 +291,33 @@ describe('password auth', () => {
     }
   });
 
+  it('the throttle counts the IPv6 addresses of one /64 as one peer, and no IPv4 address or other network with them', async () => {
+    let calls = 0;
+    const password = async () => { calls++; return false; };
+    const rateLimit = { maxFailures: 5, lockoutMs: 60_000, failureDelayMs: 0 };
+    for (const make of [() => createWshServer({ auth: { password, rateLimit } }), () => createMemoryHost({ auth: { password, rateLimit } })]) {
+      calls = 0;
+      const host = make();
+      const guess = async (address) => {
+        const WebSocket = class { constructor() { const [c, s] = createSocketPair(); void host.accept(s, { remote: { address } }); return c; } };
+        const client = new WshClient({ transportFactories: { ws: () => new WebSocketTransport({ WebSocket }) } });
+        const err = await refusal(client.connect('ws://unused/', { username: 'alice', password: 'wrong', transport: 'ws' }));
+        return !/too many failed attempts/.test(err.message);
+      };
+      const guesses = async (addresses) => { let n = 0; for (const a of addresses) if (await guess(a)) n++; return n; };
+      const twenty = Array.from({ length: 20 }, (_, i) => i + 1);
+      try {
+        assert.equal(await guesses(twenty.map((i) => `2001:db8:1:2:${i.toString(16)}::${i}`)), 5, 'one /64');
+        assert.equal(calls, 5);
+        assert.equal(await guesses(['2001:db8:1:3::1']), 1, 'the /64 beside it');
+        assert.equal(await guesses(twenty.map((i) => `::ffff:192.0.2.${i}`)), 20, 'mapped IPv4 addresses are IPv4 addresses, each its own');
+        assert.equal(await guesses(twenty.map((i) => `64:ff9b::198.51.100.${i}`)), 20, 'so are those behind a translator, which are all in one /64');
+        assert.equal(await guesses(Array(7).fill('::1')), 5);
+        assert.equal(await guesses(['127.0.0.1']), 1, '::1 and 127.0.0.1 are two');
+      } finally { await host.close(); }
+    }
+  });
+
   it('a success clears the failure count; a custom key separates callers', async () => {
     const { server, url } = await start({
       auth: { password, rateLimit: { maxFailures: 2, failureDelayMs: 0, key: ({ username }) => username } },

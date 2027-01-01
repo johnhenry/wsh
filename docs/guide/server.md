@@ -263,7 +263,7 @@ same work for an unknown user as for a wrong password. An old unsalted
 not interchangeable. If you write your own callback, compare against stored
 hashes in constant time, never with `===` on plaintext.
 
-Failures are throttled per peer address (override with `rateLimit.key`, for
+Failures are throttled per peer address, or for IPv6 per `/64` network (override with `rateLimit.key`, for
 example to read `x-forwarded-for` behind a proxy). After `maxFailures` inside
 `windowMs` the caller is locked out for `lockoutMs`, and the callback is not
 even consulted during lockout, so the right password does not get through

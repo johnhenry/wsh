@@ -11,7 +11,7 @@
 import { buildAuthorizer, parseAuthorizedKeys, parseAuthorizedKeyEntries, authMethods, FailureLimiter } from './auth.mjs';
 import { loadHostKey } from './host-key.mjs';
 import { assertEd25519HostKey } from '../host-key.mjs';
-import { peerAddressKey } from '../address-class.mjs';
+import { loginPeerKey } from '../address-class.mjs';
 import { buildBackends } from './backends.mjs';
 import { SessionRegistry } from './sessions.mjs';
 import { RelayHub } from './relay.mjs';
@@ -99,7 +99,7 @@ function drainedSocket(ws, socket) {
  * @param {true | { file: string } | CryptoKeyPair} [options.hostKey] - The server's own Ed25519
  *   identity, advertised (with proof of possession) so clients can pin it. See `src/host-key.mjs`.
  * @param {object} [options.auth.rateLimit] - Password-failure throttle: `{ maxFailures=5, windowMs=60000,
- *   lockoutMs=60000, failureDelayMs=250, key(info) }` (`key` defaults to the peer address).
+ *   lockoutMs=60000, failureDelayMs=250, key(info) }` (`key` defaults to the peer address; for IPv6, its /64).
  * @param {{ cert: string | Buffer, key: string | Buffer, ca?: string | Buffer, passphrase?: string }} [options.tls] - Serve the
  *   WebSocket listener over TLS (`wss://`) on the same port: the options of `https.createServer`. Off (plain `ws://`) unless given.
  *   The WebTransport listener has its own certificate (`webTransport.cert` / `selfSigned`).
@@ -175,7 +175,7 @@ export function createWshServer(options = {}) {
   const rl = auth?.rateLimit ?? {};
   const rateLimit = {
     limiter: new FailureLimiter(rl),
-    key: typeof rl.key === 'function' ? rl.key : ({ address }) => peerAddressKey(address) || 'unknown',
+    key: typeof rl.key === 'function' ? rl.key : ({ address }) => loginPeerKey(address) || 'unknown',
     failureDelayMs: rl.failureDelayMs ?? 250,
   };
   if (relay && relay.maxOperatorsPerPeer !== undefined && (!Number.isSafeInteger(relay.maxOperatorsPerPeer) || relay.maxOperatorsPerPeer < 1)) {
