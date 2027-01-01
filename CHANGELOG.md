@@ -1,11 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.78.0 / Rust `rust-v0.45.0` (2027-01-01)
 
-`wsh-server` can be reached over IPv6, `wsh keys | head` no longer crashes, and `createWshServer` tells you about a misspelled option.
+Two security fixes for npm hosts with password logins. `wsh-server` can be reached over IPv6, all output of a command arrives before its exit, `wsh keys | head` no longer crashes, and `createWshServer` tells you about a misspelled option.
 
 ### Upgrading
 
+- **Update the npm package if you run a host with `auth.password` that others can reach.** The limit of failed password logins could be passed in 0.19.0 to 0.77.0; see Security. Nothing has to change in your code. Hosts without `auth.password`, and `wsh-server`, are not affected.
+- Everybody in one IPv6 network (`/64`) now shares the limit of failed password logins of an npm host, and the limit of logins of `wsh-server`. For an npm host behind a VPN or a proxy, `auth.rateLimit.key` can count in another way.
 - `wsh-server` now listens on IPv6 as well as IPv4. It listened on IPv4 only. A host behind NAT often has an IPv6 address that the whole internet can reach without a port forward: if yours is not meant to be reached that way, close the port (4422) for IPv6 in the firewall, or keep IPv4 only with this in `~/.wsh/config.toml`, or with `--bind 0.0.0.0`:
 
   ```toml
@@ -15,6 +17,15 @@
 
 - `wsh-server --port 0` prints `listening on [::]:PORT`, and not `listening on 0.0.0.0:PORT`, where it listens on both. A program that reads this line should take what is after the last colon.
 
+### Security
+
+Both are about the limit of failed password logins of an npm host (`createWshServer` or `createMemoryHost` with `auth.password`): 5 failures in a minute by default, then a minute of lockout. Affected: npm 0.19.0 to 0.77.0. Somebody who could reach the host could try more passwords than that. A password was still needed to get in, so short or common ones were at risk, and long random ones were not.
+
+- **Many guesses at the same moment.** Logins that arrived together were all checked before the first had failed. Now no more passwords of one peer are checked at once than it has failures left. Further logins wait for their turn, up to 1,000 of one peer for up to 8 s, so many users behind one address can still log in together. Only checks that really wait, such as scrypt (`passwordVerifier`) or a database, let such guesses through; with a callback that answers at once the limit held.
+- **Many IPv6 addresses.** Each IPv6 address had a limit of its own, and a single machine can often use a whole network (`/64`) of them. Such a network now counts as one peer. An IPv4 address that arrives in a NAT64 or 6to4 address is counted as that IPv4 address. `auth.rateLimit.key` still decides where you give it.
+
+If you cannot update: turn `auth.password` off and use keys. A limit of connections in front of the host helps too.
+
 ### Added
 
 - `wsh-server`: `[server] bind` and `--bind` choose the address to listen on, for WebSocket and WebTransport. An address means that address only: `127.0.0.1` is this computer over IPv4, `0.0.0.0` every IPv4 address and no IPv6, `::` every IPv6 address and no IPv4. Without it: every address.
@@ -23,8 +34,6 @@
 ### Changed
 
 - `wsh-server`: the limit of 5 logins in a minute counts the IPv6 addresses of one network (`/64`) as one, because a single machine can use them all. IPv4 addresses are counted one by one, as before, also when they arrive in a NAT64 or 6to4 address.
-- The npm host (`createWshServer`, `createMemoryHost`): the limit of failed password logins counts the IPv6 addresses of one network (`/64`) as one, for the same reason. An IPv4 address that arrives in a NAT64 or 6to4 address is counted as that IPv4 address. `auth.rateLimit.key` still decides where you give it.
-- The npm host: the limit of failed password logins also holds for logins that arrive at the same moment. No more passwords of one peer are checked at once than it has failures left (5 by default); further logins wait for their turn, for up to 8 s, so many users behind one address can still log in together.
 
 ### Fixed
 
