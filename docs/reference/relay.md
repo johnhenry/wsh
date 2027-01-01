@@ -520,6 +520,9 @@ wsh-wisp --policy ./wisp-policy.json [--port N] [--host 127.0.0.1|::1|localhost]
   "caps": { "perClient": 32, "total": 128, "streamsPerConnection": 32, "bytesPerConnection": 1073741824, "perHost": 8, "idleTimeout": 300 } }
 ```
 
+The Rust CLI has the same relay, `wsh wisp`, with the same options and the same policy file (#368): what this section says holds for both. Only
+the programs' own names in the lines they print differ. On Windows it has no `SIGUSR2`, so it prints its counters when it stops.
+
 The page then dials `ws://127.0.0.1:<port>/wisp/` with any Wisp client (v1 or v2). On start it prints exactly what it allows:
 the URL, the policy file it read, the origins, the address rule, the ports (and the mail ports it refuses even if listed),
 whether UDP is on, and every cap. The policy is the relay policy format, version 1 (#364, [spec/relay-policy.md](../../spec/relay-policy.md));
@@ -602,7 +605,7 @@ The core imports no other package and no Node module, so a page can bundle it (a
   truthfully as the dialler reports it: use `lookup` and `dial` when you can.
 - **`createWispServer({ guard, requireUdpExtension: true })`** refuses UDP streams from a v2 client whose INFO did not list the UDP extension.
 
-**Not in this release:** the relay in the Rust CLI (`wsh wisp`, a follow-up); admission by key for the WebSocket relay (a
+**Not in this release:** admission by key for the WebSocket relay (a
 WebSocket upgrade carries no key; the core admits keys over carriers that verify one); any address class but public; Wisp
 v2 password or key authentication (the origin is the admission). A browser asks the person before a public page reaches loopback in some cases (Chromium's Local
 Network Access): that prompt is the browser's, not the relay's.

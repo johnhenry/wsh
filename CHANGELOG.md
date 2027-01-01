@@ -5,7 +5,7 @@
 ### Added
 
 - Rust: `wsh http-fetch --allow api.example:443 user@host` (#356) makes the HTTP requests that a host asks for over `http-fetch`, from your computer, under the rules you give. It does what the npm command `wsh-http-fetch` does, with the same refusals, and answers the same hosts. It uses the system's certificates, and `--via` and `--sealed` work with it.
-- Rust: `wsh_core::wisp_session` (#368) serves Wisp versions 1 and 2 over any transport of messages, through `wsh_core::relay_guard`. It is a library module for the `wsh wisp` to come; no command uses it yet.
+- Rust: `wsh wisp --policy FILE` (#368), a Wisp relay on your own computer for the web pages you name. It takes the policy file and the options of `wsh-wisp` from the npm package, refuses the same, and prints the same lines and counters. The protocol is in the library as `wsh_core::wisp_session`, for any transport of messages.
 
 ## 0.76.0 / Rust `rust-v0.43.0` (2027-01-01)
 

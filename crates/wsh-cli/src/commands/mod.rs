@@ -26,3 +26,4 @@ pub mod share;
 pub mod socks;
 pub mod targets;
 pub mod tools;
+pub mod wisp;

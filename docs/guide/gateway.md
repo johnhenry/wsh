@@ -365,6 +365,7 @@ open itself. The usual answer is a public
 the other answer: a relay a person runs on their own computer, for the pages
 they name, so traffic leaves through their own connection. Nothing listens
 until you start it, and it refuses to start without a valid policy file.
+`wsh wisp`, in the Rust CLI, is the same relay with the same options.
 
 ```sh
 wsh-wisp --policy ./wisp-policy.json [--port N] [--host 127.0.0.1|::1|localhost] [--path /wisp/] [--quiet]

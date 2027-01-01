@@ -35,6 +35,7 @@ Commands:
   peers            List peers available on a relay
   reverse-connect  Reverse connect to a browser peer via relay
   pipe-relay       Run a pipe relay on loopback (#343): a browser page that hosts wsh dials `ws://127.0.0.1:PORT/r/<id>?role=host`, and `wsh --via ws://127.0.0.1:PORT/r/<id> ...` reaches it. Copies bytes only (no keys, nothing parsed or run). Web pages must be named with --origin
+  wisp             A Wisp relay on this computer's loopback, for the web pages a policy names (wsh #368): what `wsh-wisp` of the npm package is, with the same policy file
   check            Run self-checks for common relay/bootstrap failures
   mcp              Bridge stdio to the `mcp` rpc channel of a host, so an MCP client that launches a command can use an MCP server behind it (wsh #127). stdout carries MCP messages only (one JSON-RPC message per line); diagnostics go to stderr. Reconnects, answers a request that was in flight with an error, and exits 2 (listing what it offers) when the host has no such channel. An MCP client configuration: {"command": "wsh", "args": ["mcp", "-i", "default", "user@host"]}
   http-fetch       Make the HTTP requests that a wsh host (a page, for example) asks for over its rpc channel `http-fetch`, from this computer, under the rules given (wsh #356). Prints a line for each request
@@ -1663,6 +1664,135 @@ Options:
           Seal the session end to end (#155): after login a key exchange both sides sign (the host's proven key and yours) comes first, and everything after -- gateway and endpoint data included -- crosses the wire encrypted, so a pipe relay that only copies bytes cannot read or alter it. Fails, sending nothing, against a host that does not offer it (no downgrade); a host that serves nothing unsealed is sealed to automatically. On `wsh reverse-connect`: seal the bridge. A key exchange both sides sign comes first and everything after crosses the relay encrypted, so the relay cannot read it, replay it or speak for you. Needs a peer that proves its key and states `e2e-sealed` (a `wsh reverse` / `wsh agent run` with an identity, or a JS reverse host); nothing is sent otherwise. Needed for a host started with `--require-operator-proof`
   -h, --help
           Print help
+```
+
+### `wsh wisp`
+
+```text
+A Wisp relay on this computer's loopback, for the web pages a policy names (wsh #368): what `wsh-wisp` of the npm package is, with the same policy file.
+
+It is an OPEN RELAY FOR THE ALLOWED ORIGINS: any page from those origins, in any browser on this computer, can open TCP connections through it to the public addresses and ports the policy allows, as you.
+
+Stop it (the kill switch) with Ctrl-C, SIGTERM or SIGHUP: every connection is cut at once. SIGUSR2 prints the counters (open connections and streams, bytes, refusals by reason) on stderr.
+
+Exit status: 0 stopped, 2 could not start (no policy, an invalid one, a bad option, the port in use).
+
+Usage: wsh wisp [OPTIONS]
+
+Options:
+      --policy <FILE>
+          The relay policy, a JSON file (spec/relay-policy.md). Without it, or when it is missing or invalid, the relay refuses everything and does not start
+
+      --host <ADDR>
+          A loopback address to listen on; ::1 and localhost also work, nothing else
+          
+          [default: 127.0.0.1]
+
+  -i, --identity <IDENTITY>
+          Key name to use for authentication
+          
+          [default: default]
+
+  -p, --port <N>
+          The port to listen on; 0 is one that the system picks, printed on start
+          
+          [default: 0]
+
+  -t, --transport <TRANSPORT>
+          Force transport type (ws or wt)
+
+      --config <CONFIG>
+          Config file path
+
+      --path <P>
+          The WebSocket path
+          
+          [default: /wisp/]
+
+      --quiet
+          Do not print each refusal and cut on stderr
+
+  -v, --verbose
+          Enable verbose output
+
+      --target <NAME>
+          Run on this execution target of the host (wsh #121): `wsh --target NAME [user@]host [command...]` or `wsh --target NAME connect [user@]host`. `wsh targets [user@]host` lists the names this key may use. Only for a host that advertises `targets`; nothing is sent to any other, and a command that does not run on a target (file transfer, forwarding, ...) refuses the flag
+
+      --via <URL>
+          Reach `[user@]host` through a pipe relay: the operator URL `wss://relay/r/<id>` (the rendezvous id both sides were given). `user@host` stays the identity: its host key is recorded in known_hosts under host:port, not under the relay's address
+
+      --accept-new-host-key
+          Trust a host key seen for the first time (no known_hosts entry) without asking. Without this, a first use is refused unless you answer yes at a terminal. A host key that CHANGED is always refused, and only a key the host proved it holds is ever recorded
+
+      --require-host-key
+          Refuse a host that proves no host key (a bare fingerprint is not a proof), before any credential is sent
+
+      --require-channel-binding
+          Refuse to log in unless the signature is bound to this connection (the host's proven key and, for WebTransport, a pinned certificate): nothing is signed otherwise
+
+      --cert-hash <SHA256>
+          Pin a WebTransport (https://) server to its certificate: the SHA-256 of the certificate, as `openssl x509 -fingerprint -sha256 -noout -in cert.pem` prints it (or `wsh-server` prints it at start-up with --generate-cert). No certificate authority is involved, so this is how a self-signed server is reached. Repeatable (the current and the next certificate of a rotation). The certificate must be ECDSA P-256 and valid for at most 14 days. Without this flag the server's certificate must chain to the system trust store
+
+      --insecure-skip-cert-verification
+          DEVELOPMENT ONLY: do not verify a WebTransport server's certificate at all. Anyone on the network path can then be the server; a warning is printed on every connection. Not allowed with --cert-hash or a password login. Prefer --cert-hash
+
+      --require-operator-proof
+          Reverse host (`wsh reverse`, `wsh agent run`): make every operator prove who it is with its own key instead of taking the relay's word for it, and refuse one that cannot
+
+      --allow-operator <FINGERPRINT>
+          Reverse host: serve only this operator (at least 8 hex digits of its fingerprint). Repeatable. Without `--require-operator-proof` it is matched against what the relay says
+
+      --max-operators <N>
+          Reverse host (`wsh reverse`, `wsh agent run`): serve up to N operators at once, each with its own sessions (default 1). Only on a relay that advertises `relay-multi-operator` (`wsh-server` with `[relay] max_operators_per_peer` above 1, or the JS relay with `maxOperatorsPerPeer`); any other relay is served one operator at a time. Not with `--require-operator-proof`: that needs a sealed bridge, and a seal is one per connection
+          
+          [default: 1]
+
+      --relay-gateway-allow <RULE>
+          Reverse host (`wsh reverse`, `wsh agent run`): let an operator behind the relay use THIS machine's network, to the destinations this rule names (`host`, `host:port`, `*.example.com:443`, `10.0.0.0/8:5432`, `*`; a port may be a range `8000-8100`). Repeatable. A rule written `FINGERPRINT=RULE` (at least 8 hex digits of the operator's fingerprint, one of those `--allow-operator` lets in) is that operator's only; a rule without it is every allowed operator's. An operator no rule reaches gets no gateway. OFF without it, and then the host does not say `relay-gateway`. Needs `--capability gateway`. Nothing is reachable that no rule names, and no loopback, private or otherwise non-public address unless a rule names it. Only on a relay that carries it (`relay-gateway`)
+
+      --relay-gateway-udp
+          Reverse host: with `--relay-gateway-allow`, also answer UDP flows (off by default)
+
+      --relay-gateway-dns
+          Reverse host: with `--relay-gateway-allow`, also answer name lookups (off by default)
+
+      --relay-gateway-listen
+          Reverse host: with `--relay-gateway-allow`, also let an operator open a listening port on this machine (loopback, ports 0 and 1024-65535) and receive its connections (off by default)
+
+      --relay-gateway-udp-for <FINGERPRINT>
+          Reverse host: `--relay-gateway-udp` for this operator only (at least 8 hex digits of its fingerprint; repeatable)
+
+      --relay-gateway-dns-for <FINGERPRINT>
+          Reverse host: `--relay-gateway-dns` for this operator only (repeatable)
+
+      --relay-gateway-listen-for <FINGERPRINT>
+          Reverse host: `--relay-gateway-listen` for this operator only (repeatable)
+
+      --relay-gateway-trust-relay
+          Reverse host: with `--relay-gateway-allow` and without `--require-operator-proof`, say that you trust the relay's word about who is asking (it can stamp an accepted operator's identity on a request, and then open what that operator could). Several operators at once (`--max-operators` above 1) cannot seal their bridges, so they always need this
+
+      --relay-gateway-max-connections <N>
+          Reverse host: connections (TCP, UDP flows, listeners) one operator may hold open at once (default 32, at most 1024)
+          
+          [default: 0]
+
+      --no-half-close-probe-answers
+          Do not watch the ANSWERING socket of a gateway connection for a vanished peer (wsh #286): a reverse host's origin, a `-R`'s local service. With `gateway-lossless-close` negotiated they are watched once half-closed (a vanished one releases the connection, one that sent its whole answer and closed loses nothing); this keeps them unwatched, as before the feature
+
+      --no-lossless-close
+          Reverse host: do not state `gateway-lossless-close` (wsh #286), nor acknowledge an operator's; its operators' gateway connections then behave as they did before the feature
+
+      --operator-proof
+          `wsh reverse-connect`: always offer to prove this operator's identity to the peer (needed for a peer that does not advertise `operator-proof`, such as a JS host)
+
+      --no-operator-proof
+          `wsh reverse-connect`: never offer proof (for a released reverse host that cannot decode it)
+
+      --sealed
+          Seal the session end to end (#155): after login a key exchange both sides sign (the host's proven key and yours) comes first, and everything after -- gateway and endpoint data included -- crosses the wire encrypted, so a pipe relay that only copies bytes cannot read or alter it. Fails, sending nothing, against a host that does not offer it (no downgrade); a host that serves nothing unsealed is sealed to automatically. On `wsh reverse-connect`: seal the bridge. A key exchange both sides sign comes first and everything after crosses the relay encrypted, so the relay cannot read it, replay it or speak for you. Needs a peer that proves its key and states `e2e-sealed` (a `wsh reverse` / `wsh agent run` with an identity, or a JS reverse host); nothing is sent otherwise. Needed for a host started with `--require-operator-proof`
+
+  -h, --help
+          Print help (see a summary with '-h')
 ```
 
 ### `wsh check`

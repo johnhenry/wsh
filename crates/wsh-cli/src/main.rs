@@ -447,6 +447,18 @@ enum Command {
         quiet: bool,
     },
 
+    /// A Wisp relay on this computer's loopback, for the web pages a policy names (wsh #368): what `wsh-wisp` of the
+    /// npm package is, with the same policy file.
+    ///
+    /// It is an OPEN RELAY FOR THE ALLOWED ORIGINS: any page from those origins, in any browser on this computer, can open
+    /// TCP connections through it to the public addresses and ports the policy allows, as you.
+    ///
+    /// Stop it (the kill switch) with Ctrl-C, SIGTERM or SIGHUP: every connection is cut at once. SIGUSR2 prints the
+    /// counters (open connections and streams, bytes, refusals by reason) on stderr.
+    ///
+    /// Exit status: 0 stopped, 2 could not start (no policy, an invalid one, a bad option, the port in use).
+    Wisp(commands::wisp::Options),
+
     /// Run self-checks for common relay/bootstrap failures
     Check {
         #[command(subcommand)]
@@ -1084,6 +1096,7 @@ async fn main() {
                 }
             }
         }
+        Some(Command::Wisp(options)) => std::process::exit(commands::wisp::run(options).await),
         Some(Command::Check { command }) => match command {
             CheckCommand::Relay { relay_host, json } => {
                 commands::check::run_relay(&relay_host, port, &identity, transport.as_deref(), json)

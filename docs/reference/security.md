@@ -334,9 +334,9 @@ out explicitly below rather than left to be discovered.
   password. (The Rust `wsh` CLI refuses a plain `ws://` URL unless the host is
   loopback.)
 
-### The Wisp relay (`wsh-wisp`, #362): an open relay for the origins you name
+### The Wisp relay (`wsh-wisp`, #362; Rust `wsh wisp`, #368): an open relay for the origins you name
 
-`wsh-wisp` is off unless you start it, listens on loopback only, and refuses to start without a valid policy. Once started
+It is off unless you start it, listens on loopback only, and refuses to start without a valid policy. Once started
 it is an **open relay for its allowed origins**: a page from one of them can reach any public address on an allowed port
 through your connection, as you, and nothing distinguishes that traffic from your own to the destination. The origin check
 is only as good as the browser's `Origin` header: a local program (not a page) can send any `Origin`, but such a program
