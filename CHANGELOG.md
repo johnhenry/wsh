@@ -32,6 +32,7 @@
 - Rust: `wsh keys | head -1` no longer aborts. Every command of `wsh` that prints now ends quietly when nobody reads its output any more, with its work done and its connection closed. When the output cannot be written for another reason, such as a full disk, `wsh` says so and exits with 1; `wsh objects` and `wsh mcp` said nothing and exited with 0.
 - Rust: `wsh objects ... watch | head -1` ends with the first event that nobody reads. It went on for ever.
 - Rust: `wsh connect`, and `wsh --tty host command`, leave the connection in order when their output cannot be written. `wsh --tty` then also ends the command on the host, as `wsh host command` does.
+- `wsh-server`: the last part of the output of a command, up to 64 KiB, could be lost when the client read it slowly or late and the command had already ended. The client saw the normal exit status. Everything that the command wrote now arrives before its exit.
 
 ## 0.77.0 / Rust `rust-v0.44.0` (2027-01-01)
 
