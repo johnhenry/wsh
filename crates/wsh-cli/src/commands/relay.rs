@@ -605,14 +605,18 @@ pub async fn run_connect(
         .map_err(|e| anyhow::anyhow!("{e}"))
         .context("failed to open reverse PTY session")?;
 
-    interactive::run_session(
+    let ended = interactive::run_session(
         session,
         &format!(
             "peer {target_fingerprint} ({})",
             reverse_connect_label(&accept)
         ),
     )
-    .await?;
+    .await;
+    if ended.is_err() {
+        interactive::leave(&client).await;
+        return ended;
+    }
     save_last_reverse_peer(&LastReversePeer {
         relay_host: effective_relay.to_string(),
         port,

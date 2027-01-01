@@ -21,7 +21,6 @@
 //!   handle); 5 unsupported (the host does not state the channel or the feature).
 
 use std::collections::HashMap;
-use std::io::Write;
 use std::time::Duration;
 
 use serde_json::Value as Json;
@@ -311,10 +310,7 @@ fn render_error_json(e: &ObjectsError) -> String {
 }
 
 fn out(line: &str) {
-    let mut stdout = std::io::stdout().lock();
-    let _ = stdout.write_all(line.as_bytes());
-    let _ = stdout.write_all(b"\n");
-    let _ = stdout.flush();
+    println!("{line}");
 }
 
 fn note(line: &str) {
@@ -350,7 +346,7 @@ fn json_arg(text: &str) -> Result<Value, String> {
 /// `wsh objects`: never returns; the process exits with the status described at the top.
 pub async fn run(opts: Options) -> anyhow::Result<()> {
     let code = start(opts).await;
-    std::process::exit(code);
+    crate::stdout::exit(code);
 }
 
 async fn start(opts: Options) -> i32 {
@@ -620,7 +616,7 @@ impl Plan {
                     };
                     out(&render_event(&e));
                     seen += 1;
-                    if count.is_some_and(|n| seen >= n) {
+                    if count.is_some_and(|n| seen >= n) || crate::stdout::lost() {
                         let _ = sub.unsubscribe().await;
                         return Ok(());
                     }

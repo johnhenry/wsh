@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Rust: `wsh keys | head -1` no longer aborts. Every command of `wsh` that prints now ends quietly when nobody reads its output any more, with its work done and its connection closed. When the output cannot be written for another reason, such as a full disk, `wsh` says so and exits with 1; `wsh objects` and `wsh mcp` said nothing and exited with 0.
+- Rust: `wsh objects ... watch | head -1` ends with the first event that nobody reads. It went on for ever.
+- Rust: `wsh connect`, and `wsh --tty host command`, leave the connection in order when their output cannot be written. `wsh --tty` then also ends the command on the host, as `wsh host command` does.
+
 ## 0.77.0 / Rust `rust-v0.44.0` (2027-01-01)
 
 The Rust `wsh` can make HTTP requests for a host (`wsh http-fetch`) and be a Wisp relay for web pages (`wsh wisp`), and uploads through the npm host arrive whole.

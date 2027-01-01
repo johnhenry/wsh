@@ -25,14 +25,36 @@ impl Drop for StopOnDrop {
     }
 }
 
+/// How long a goodbye may take when something went wrong before it.
+const LEAVE_WAIT: Duration = Duration::from_secs(1);
+
 /// Run the interactive terminal loop for an already-open session.
 pub async fn run_session(session: Arc<WshSession>, label: &str) -> Result<()> {
-    run_session_with(session, Some(label)).await
+    if let Ended::Unread(e) = run_session_with(session.clone(), Some(label)).await? {
+        crate::stdout::check(Err(e));
+        let _ = tokio::time::timeout(LEAVE_WAIT, session.close()).await;
+    }
+    Ok(())
+}
+
+/// Leave a connection after a failure, which can be that it takes nothing any more.
+pub async fn leave(client: &wsh_client::WshClient) {
+    let _ = tokio::time::timeout(LEAVE_WAIT, client.disconnect()).await;
+}
+
+/// How a session ended.
+pub enum Ended {
+    Closed,
+    /// stdout could not be written.
+    Unread(std::io::Error),
 }
 
 /// [`run_session`], with the "Connected to" / "Connection closed" notices only when
 /// `label` is given (`wsh --tty host cmd` prints nothing of its own).
-pub async fn run_session_with(session: Arc<WshSession>, label: Option<&str>) -> Result<()> {
+///
+/// However it ends, the local terminal is as it was before. With [`Ended::Unread`] the session is still open: there may be a
+/// command to hang up on.
+pub async fn run_session_with(session: Arc<WshSession>, label: Option<&str>) -> Result<Ended> {
     let _guard = term::RawModeGuard::enter().context("failed to enter raw terminal mode")?;
 
     let (tx_input, mut rx_input) = mpsc::channel::<Vec<u8>>(64);
@@ -89,48 +111,55 @@ pub async fn run_session_with(session: Arc<WshSession>, label: Option<&str>) -> 
     let mut stdout = std::io::stdout();
     let mut read_buf = vec![0_u8; 64 * 1024];
 
-    loop {
+    let ended = loop {
         tokio::select! {
             result = session.read(&mut read_buf) => {
-                let n = result.map_err(|e| anyhow::anyhow!("{e}"))?;
-                if n == 0 {
-                    break;
+                match result {
+                    Ok(0) => break Ok(Ended::Closed),
+                    Ok(n) => {
+                        let written = stdout.write_all(&read_buf[..n]).and_then(|()| stdout.flush());
+                        if let Err(e) = written {
+                            break Ok(Ended::Unread(e));
+                        }
+                    }
+                    Err(e) => break Err(anyhow::anyhow!("{e}")),
                 }
-                stdout
-                    .write_all(&read_buf[..n])
-                    .context("failed to write PTY output to stdout")?;
-                stdout.flush().context("failed to flush stdout")?;
             }
             Some(bytes) = rx_input.recv() => {
-                session
-                    .write(&bytes)
-                    .await
-                    .map_err(|e| anyhow::anyhow!("{e}"))
-                    .context("failed to send input to PTY session")?;
+                if let Err(e) = session.write(&bytes).await {
+                    break Err(anyhow::anyhow!("{e}").context("failed to send input to PTY session"));
+                }
             }
             Some((cols, rows)) = rx_resize.recv() => {
-                session
-                    .resize(cols, rows)
-                    .await
-                    .map_err(|e| anyhow::anyhow!("{e}"))
-                    .context("failed to resize PTY session")?;
+                if let Err(e) = session.resize(cols, rows).await {
+                    break Err(anyhow::anyhow!("{e}").context("failed to resize PTY session"));
+                }
                 debug!(cols, rows, "terminal resized");
             }
             _ = rx_quit.recv() => {
                 info!("disconnect requested");
-                break;
+                break Ok(Ended::Closed);
             }
         }
-    }
+    };
 
+    // The thread can be waiting to hand over a key that nobody takes now.
+    drop((rx_input, rx_resize, rx_quit));
     stop.store(true, Ordering::Relaxed);
     let _ = input_handle.await;
-    let _ = session.close().await;
-    if let Some(label) = label {
-        say!("\r\nConnection to {label} closed.");
+    match &ended {
+        Ok(Ended::Closed) => {
+            let _ = session.close().await;
+            if let Some(label) = label {
+                say!("\r\nConnection to {label} closed.");
+            }
+        }
+        Ok(Ended::Unread(_)) => {}
+        Err(_) => {
+            let _ = tokio::time::timeout(LEAVE_WAIT, session.close()).await;
+        }
     }
-
-    Ok(())
+    ended
 }
 
 /// Convert a crossterm key event to raw bytes suitable for a PTY.

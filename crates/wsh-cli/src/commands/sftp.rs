@@ -14,7 +14,7 @@
 //! works.
 
 use anyhow::{Context, Result};
-use std::io::Write as _;
+use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tracing::debug;
@@ -66,8 +66,10 @@ async fn run_interactive(session: &mut Session<'_>) -> Result<()> {
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     loop {
         print!("wsh-sftp> ");
-        io_flush();
-
+        // Nobody sees the prompt. Commands that come from a file or a pipe are still carried out.
+        if crate::stdout::lost() && std::io::stdin().is_terminal() {
+            break;
+        }
         let line = match lines.next_line().await.context("reading command")? {
             Some(l) => l,
             None => {
@@ -108,10 +110,6 @@ async fn run_batch(session: &mut Session<'_>, path: &str) -> Result<()> {
         }
     }
     Ok(())
-}
-
-fn io_flush() {
-    let _ = std::io::stdout().flush();
 }
 
 enum ExecOutcome {

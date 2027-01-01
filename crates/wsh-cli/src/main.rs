@@ -26,7 +26,22 @@ macro_rules! eprint {
     };
 }
 
-/// Do `write`, which may have to wait for whoever reads stderr, and let the other tasks go on meanwhile: a task that this one has
+/// `println!` and `print!` that do not abort when stdout cannot be written, see [`stdout`].
+macro_rules! println {
+    () => {
+        $crate::stdout::print(format_args!("\n"))
+    };
+    ($($arg:tt)*) => {
+        $crate::stdout::print(format_args!("{}\n", format_args!($($arg)*)))
+    };
+}
+macro_rules! print {
+    ($($arg:tt)*) => {
+        $crate::stdout::print(format_args!($($arg)*))
+    };
+}
+
+/// Do `write`, which may have to wait for whoever reads it, and let the other tasks go on meanwhile: a task that this one has
 /// just woken would wait with it, and that can be the connection.
 fn apart<T>(write: impl FnOnce() -> T) -> T {
     use tokio::runtime::{Handle, RuntimeFlavor};
@@ -57,6 +72,7 @@ mod config;
 mod known_hosts;
 #[cfg(unix)]
 mod sharefs;
+mod stdout;
 #[allow(dead_code)]
 mod terminal;
 
@@ -742,7 +758,14 @@ fn parse_cert_hash_arg(text: &str) -> Result<[u8; 32], String> {
 
 #[tokio::main]
 async fn main() {
-    let cli = Cli::parse();
+    let cli = Cli::try_parse().unwrap_or_else(|e| {
+        if e.use_stderr() {
+            e.exit();
+        }
+        // --help and --version
+        stdout::check(e.print());
+        stdout::exit(0);
+    });
 
     // rustls needs a process-wide crypto provider before the first TLS handshake;
     // without one every `wss://` connection panicked (#134).
@@ -1096,7 +1119,7 @@ async fn main() {
                 }
             }
         }
-        Some(Command::Wisp(options)) => std::process::exit(commands::wisp::run(options).await),
+        Some(Command::Wisp(options)) => stdout::exit(commands::wisp::run(options).await),
         Some(Command::Check { command }) => match command {
             CheckCommand::Relay { relay_host, json } => {
                 commands::check::run_relay(&relay_host, port, &identity, transport.as_deref(), json)
@@ -1167,7 +1190,7 @@ async fn main() {
                 fetch,
             })
             .await;
-            std::process::exit(code);
+            stdout::exit(code);
         }
         Some(Command::Objects {
             target,
@@ -1270,5 +1293,5 @@ async fn main() {
     // reader thread blocked on the terminal or stdin cannot be cancelled, and
     // `connect` stayed running behind one after the session had ended (#136).
     commands::forward::cleanup();
-    std::process::exit(0);
+    stdout::exit(0);
 }
