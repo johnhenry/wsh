@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- The gateway of the npm host: when a client drops a connection with `destroy()` without `close()` first, what it had sent is still written to the origin, as `wsh-server` does. Up to 256 KiB of it could be lost when the origin read slowly, and the origin saw an ordinary end. Until it is written the connection counts towards `maxConnections`; an origin that takes nothing is let go after `halfCloseIdleMs`. `close()` and then `destroy()` right after it still drops what is not written yet: wait for `closed` in between.
+
 ## 0.76.0 / Rust `rust-v0.43.0` (2027-01-01)
 
 A signal such as Ctrl-C no longer waits behind much input over WebTransport and on sealed connections; update both ends for it. `wsh` takes IPv6 addresses with a zone, and the npm package has a new command, `wsh-http-fetch`.

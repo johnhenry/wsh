@@ -366,7 +366,7 @@ function normalizeUnixShape(u) {
 }
 
 /**
- * A connection both sides have finished (nothing discarded): end the socket's write side and close it once everything handed to it
+ * A connection both sides have finished, or that the client discarded as its first close: end the socket's write side and close it once everything handed to it
  * has been taken by its peer, instead of destroying it with that still queued. A peer that stops taking what is queued (it
  * reads nothing, or too slowly to matter) is not waited for beyond `idleMs` without a single byte accepted (the half-close idle
  * bound; 0 = never), after which the socket is destroyed as it always was.
@@ -475,8 +475,8 @@ export function createGatewaySession(cfg, send, log = () => {}, ctx = {}) {
       // (the channel's idle rule, not a timer here, reaps a connection nothing moves on).
       onRemoteClose: () => { sock.end(); },
       // Both sides finished by themselves: what this side already handed to the socket still has to reach its peer (a caller that
-      // half-closed first and reads slowly), so the socket is ended and closed once it has taken it. Anything else (an error, a
-      // discard, the idle bound) is the end of the connection, as it was.
+      // half-closed first and reads slowly), so the socket is ended and closed once it has taken it. The same when the client's first
+      // close is a discard. Anything else (an error, a discard after a half-close, the idle bound) is the end of the connection, as it was.
       onClose: (_reason, graceful) => { if (graceful) settleSocket(sock, cfg.halfCloseIdleMs); else sock.destroy(); },
     });
     conns.set(id, { channel, sock });
@@ -485,8 +485,10 @@ export function createGatewaySession(cfg, send, log = () => {}, ctx = {}) {
     sock.on('data', (d) => {
       sock.pause();
       // A write that fails after the peer RELEASED the connection (#286) drops what the socket sends now (it reads nothing more) and leaves the
-      // socket paused: destroying it would drop the tail the peer sent, which is still being written. Any other failed write ends it.
-      tail = channel.write(new Uint8Array(d.buffer, d.byteOffset, d.length)).then(() => { if (!sock.destroyed) sock.resume(); }, () => { if (!channel.peerReleased) sock.destroy(); });
+      // socket paused: destroying it would drop the tail the peer sent, which is still being written. The same after a first close that is a
+      // discard, but there the socket is read on, and what it sends is dropped: closed with bytes unread it would be reset, and the tail with it.
+      // Any other failed write ends it.
+      tail = channel.write(new Uint8Array(d.buffer, d.byteOffset, d.length)).then(() => { if (!sock.destroyed) sock.resume(); }, () => { if (channel.peerDiscarded) sock.resume(); else if (!channel.peerReleased) sock.destroy(); });
     });
     sock.on('error', (e) => log(`gateway ${id}: ${e.message}`));
     // The origin finished sending (its FIN): half-close towards the client once everything it sent has gone out, and keep
