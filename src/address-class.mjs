@@ -319,6 +319,21 @@ export function peerAddressKey(address) {
   return canonicalAddress(text) ?? text.toLowerCase().replace(/\.$/, '');
 }
 
+/**
+ * What the throttle of failed logins counts a peer by: `peerAddressKey`, but the /64 of an IPv6 address, because one machine can use
+ * every address in it. A NAT64 or 6to4 address counts as the IPv4 address it carries: all clients behind a translator share its /64.
+ * `::1` is itself.
+ * @param {unknown} address
+ * @returns {string}
+ */
+export function loginPeerKey(address) {
+  const key = destinationKey(String(address ?? '').trim());
+  if (key === null) return peerAddressKey(address);
+  const { v, bytes } = parseIp(key);
+  if (v === 4 || key === '::1') return key;
+  return `${v6Text(Uint8Array.from(bytes, (b, i) => (i < 8 ? b : 0)))}/64`;
+}
+
 // ── The policy ──────────────────────────────────────────────────────
 
 /** The classes `allowPrivate: true` lets through: private-network space. Everything else needs an `allow` entry. */

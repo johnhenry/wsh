@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm, writeFile, readFile, mkdir, symlink, stat, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { createWshServer } from '@johnhenry/wsh/server';
+import { createWshServer, hashPassword, passwordVerifier } from '@johnhenry/wsh/server';
 import { createMemoryHost, createSocketPair } from '@johnhenry/wsh/memory';
 import { FailureLimiter } from '../src/server/auth.mjs';
 import {
@@ -291,6 +291,33 @@ describe('password auth', () => {
     }
   });
 
+  it('the throttle counts the IPv6 addresses of one /64 as one peer, and no IPv4 address or other network with them', async () => {
+    let calls = 0;
+    const password = async () => { calls++; return false; };
+    const rateLimit = { maxFailures: 5, lockoutMs: 60_000, failureDelayMs: 0 };
+    for (const make of [() => createWshServer({ auth: { password, rateLimit } }), () => createMemoryHost({ auth: { password, rateLimit } })]) {
+      calls = 0;
+      const host = make();
+      const guess = async (address) => {
+        const WebSocket = class { constructor() { const [c, s] = createSocketPair(); void host.accept(s, { remote: { address } }); return c; } };
+        const client = new WshClient({ transportFactories: { ws: () => new WebSocketTransport({ WebSocket }) } });
+        const err = await refusal(client.connect('ws://unused/', { username: 'alice', password: 'wrong', transport: 'ws' }));
+        return !/too many failed attempts/.test(err.message);
+      };
+      const guesses = async (addresses) => { let n = 0; for (const a of addresses) if (await guess(a)) n++; return n; };
+      const twenty = Array.from({ length: 20 }, (_, i) => i + 1);
+      try {
+        assert.equal(await guesses(twenty.map((i) => `2001:db8:1:2:${i.toString(16)}::${i}`)), 5, 'one /64');
+        assert.equal(calls, 5);
+        assert.equal(await guesses(['2001:db8:1:3::1']), 1, 'the /64 beside it');
+        assert.equal(await guesses(twenty.map((i) => `::ffff:192.0.2.${i}`)), 20, 'mapped IPv4 addresses are IPv4 addresses, each its own');
+        assert.equal(await guesses(twenty.map((i) => `64:ff9b::198.51.100.${i}`)), 20, 'so are those behind a translator, which are all in one /64');
+        assert.equal(await guesses(Array(7).fill('::1')), 5);
+        assert.equal(await guesses(['127.0.0.1']), 1, '::1 and 127.0.0.1 are two');
+      } finally { await host.close(); }
+    }
+  });
+
   it('a success clears the failure count; a custom key separates callers', async () => {
     const { server, url } = await start({
       auth: { password, rateLimit: { maxFailures: 2, failureDelayMs: 0, key: ({ username }) => username } },
@@ -307,14 +334,152 @@ describe('password auth', () => {
     } finally { await server.close(); }
   });
 
-  it('FailureLimiter: window expiry and lockout expiry', () => {
+  it('FailureLimiter: window expiry and lockout expiry', async () => {
     let t = 0;
     const l = new FailureLimiter({ maxFailures: 2, windowMs: 1000, lockoutMs: 500, now: () => t });
-    l.fail('k'); assert.equal(l.lockedFor('k'), 0);
-    l.fail('k'); assert.equal(l.lockedFor('k'), 500);
+    const fail = async () => (await l.take('k')).end(false);
+    await fail(); assert.equal(l.lockedFor('k'), 0);
+    await fail(); assert.equal(l.lockedFor('k'), 500);
     t = 499; assert.equal(l.lockedFor('k'), 1);
+    assert.equal(await l.take('k'), null);
     t = 501; assert.equal(l.lockedFor('k'), 0);
-    t = 5000; l.fail('k'); assert.equal(l.lockedFor('k'), 0, 'old failures aged out of the window');
+    const one = await l.take('k'); // the window is not over: one check at a time
+    const gone = new AbortController(); const second = l.take('k', gone.signal); gone.abort();
+    assert.equal(await second, null);
+    one.end(false); assert.equal(l.lockedFor('k'), 500, 'one more failure locks it again');
+    t = 5000; await fail(); assert.equal(l.lockedFor('k'), 0, 'old failures aged out of the window');
+  });
+
+  it('FailureLimiter: failures on both sides of a minute count together', async () => {
+    let t = 0;
+    const l = new FailureLimiter({ now: () => t });
+    for (const at of [0, 59_000, 59_000, 59_000, 59_000 + 1]) { assert.equal(l.lockedFor('k'), 0); t = at; (await l.take('k')).end(false); }
+    assert.equal(l.lockedFor('k'), 60_000);
+    const m = new FailureLimiter({ now: () => t });
+    t = 0; (await m.take('k')).end(false);
+    t = 59_000; for (let i = 0; i < 3; i++) (await m.take('k')).end(false);
+    t = 61_000; (await m.take('k')).end(false); assert.equal(m.lockedFor('k'), 0);
+    (await m.take('k')).end(false); assert.equal(m.lockedFor('k'), 60_000);
+  });
+
+  it('FailureLimiter: a place is given back once, and one that was not used is no success', async () => {
+    const l = new FailureLimiter({ maxFailures: 2 });
+    (await l.take('k')).end(false);
+    const unused = await l.take('k'); unused.end(null); unused.end(true);
+    (await l.take('k')).end(false);
+    assert.ok(l.lockedFor('k') > 0);
+  });
+
+  it('FailureLimiter: a check that never answers counts as a failure after a minute, and not for ever', async (ctx) => {
+    ctx.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+    const l = new FailureLimiter({ maxFailures: 2, now: () => Date.now() });
+    const stuck = [await l.take('k'), await l.take('k')];
+    const waits = l.take('k');
+    ctx.mock.timers.tick(8_000); assert.equal(await waits, null, 'it waited 8 s');
+    ctx.mock.timers.tick(52_000); assert.ok(l.lockedFor('k') > 0);
+    stuck[0].end(false); // too late to count twice
+    ctx.mock.timers.tick(60_000); assert.equal(l.lockedFor('k'), 0);
+    const again = [await l.take('k'), await l.take('k')]; assert.ok(again.every(Boolean));
+    again[0].end(false); stuck[1].end(true); // an answer after all: a success
+    assert.ok(await l.take('k'));
+  });
+
+  describe('logins at the same moment', () => {
+    const hosts = { createWshServer, createMemoryHost };
+    const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+    /** `connect(password, address)` of a new client, and its socket. */
+    const dialler = (host) => (password, address = '192.0.2.7') => {
+      let socket;
+      const WebSocket = class { constructor() { const [c, s] = createSocketPair(); socket = c; void host.accept(s, { remote: { address } }); return c; } };
+      const client = new WshClient({ transportFactories: { ws: () => new WebSocketTransport({ WebSocket }) } });
+      const result = client.connect('ws://unused/', { username: 'alice', password, transport: 'ws' }).then(() => 'ok', (e) => e.code ?? e.message);
+      return { result, drop: () => socket.close() };
+    };
+    const count = (list) => list.reduce((o, r) => ({ ...o, [r]: (o[r] ?? 0) + 1 }), {});
+
+    for (const [name, make] of Object.entries(hosts)) {
+      for (const [how, answer] of Object.entries({ sync: () => false, async: async () => false, slow: () => wait(40).then(() => false), throws: () => { throw new Error('no database'); }, rejects: () => wait(10).then(() => { throw new Error('no database'); }) })) {
+        it(`${name}: of 40 wrong passwords 5 are checked (${how})`, async () => {
+          let calls = 0;
+          const host = make({ auth: { password: () => { calls++; return answer(); }, rateLimit: { failureDelayMs: 0 } } });
+          try {
+            const dial = dialler(host);
+            const results = await Promise.all(Array.from({ length: 40 }, (_, i) => dial(`wrong${i}`).result));
+            assert.equal(calls, 5);
+            assert.deepEqual(count(results), { AUTH_UNAUTHORIZED: 5, AUTH_RATE_LIMITED: 35 });
+            assert.equal(await dial('right').result, 'AUTH_RATE_LIMITED');
+            assert.equal(calls, 5);
+          } finally { await host.close(); }
+        });
+      }
+
+      it(`${name}: 40 right passwords all get in, also after 4 wrong ones`, async () => {
+        let now = 0; let most = 0;
+        const host = make({ auth: { password: async (_u, p) => { most = Math.max(most, ++now); await wait(20); now--; return p === 'right'; }, rateLimit: { failureDelayMs: 0 } } });
+        try {
+          const dial = dialler(host);
+          assert.deepEqual(count(await Promise.all(Array.from({ length: 40 }, () => dial('right').result))), { ok: 40 });
+          assert.equal(most, 5);
+          for (let i = 0; i < 4; i++) assert.equal(await dial('wrong').result, 'AUTH_UNAUTHORIZED');
+          assert.deepEqual(count(await Promise.all(Array.from({ length: 10 }, () => dial('right').result))), { ok: 10 });
+        } finally { await host.close(); }
+      });
+
+      it(`${name}: a client that goes while it waits is not checked, and holds nobody up; another peer does not wait`, async () => {
+        const open = []; const checked = [];
+        const host = make({ auth: { password: (_u, p) => { checked.push(p); return new Promise((r) => open.push(r)); }, rateLimit: { maxFailures: 1, failureDelayMs: 0 } } });
+        try {
+          const dial = dialler(host);
+          const first = dial('first'); while (!open.length) await wait(5);
+          const leaves = dial('leaves'); await wait(30);
+          const last = dial('last'); await wait(30);
+          leaves.drop(); await wait(30);
+          const other = dial('other', '192.0.2.8'); while (open.length < 2) await wait(5);
+          assert.deepEqual(checked, ['first', 'other']);
+          open[1](true); assert.equal(await other.result, 'ok');
+          open[0](true); assert.equal(await first.result, 'ok');
+          while (open.length < 3) await wait(5);
+          open[2](true); assert.equal(await last.result, 'ok');
+          assert.deepEqual(checked, ['first', 'other', 'last']);
+        } finally { await host.close(); }
+      });
+
+      it(`${name}: a client that goes during its check has used its guess; no more than 1000 wait`, async () => {
+        const open = [];
+        const host = make({ auth: { password: () => new Promise((r) => open.push(r)), rateLimit: { maxFailures: 2, failureDelayMs: 0 } } });
+        try {
+          const dial = dialler(host);
+          const two = [dial('a'), dial('b')]; while (open.length < 2) await wait(5);
+          for (const d of two) d.drop();
+          const rest = Array.from({ length: 1003 }, () => dial('c').result);
+          const early = await Promise.race(rest);
+          assert.equal(early, 'AUTH_RATE_LIMITED');
+          await wait(50); assert.equal(open.length, 2);
+          for (const answer of open) answer(false);
+          assert.deepEqual(count(await Promise.all(rest)), { AUTH_RATE_LIMITED: 1003 });
+          assert.equal(open.length, 2);
+        } finally { await host.close(); }
+      });
+    }
+
+    it('200 right passwords with scrypt all get in', async () => {
+      const verify = passwordVerifier({ alice: await hashPassword('right', { ln: 14 }) });
+      const host = createMemoryHost({ auth: { password: verify } });
+      try {
+        const dial = dialler(host);
+        assert.deepEqual(count(await Promise.all(Array.from({ length: 200 }, () => dial('right').result))), { ok: 200 });
+      } finally { await host.close(); }
+    });
+
+    it('over real sockets, with a key of your own', async () => {
+      let calls = 0;
+      const { server, url } = await start({ auth: { password: async () => { calls++; await wait(20); return false; }, rateLimit: { failureDelayMs: 0, key: ({ username }) => username } } });
+      try {
+        const guess = (username) => new WshClient().connect(url, { username, password: 'wrong' }).catch((e) => e.code);
+        await Promise.all(Array.from({ length: 30 }, (_, i) => guess(i % 2 ? 'alice' : 'bob')));
+        assert.equal(calls, 10);
+      } finally { await server.close(); }
+    });
   });
 
   it('works together with a verified host key (password sent only to the pinned host)', async () => {

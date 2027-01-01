@@ -137,5 +137,15 @@ mod tests {
         assert!(limits.check_auth(&ip("2001:db8:0:1::2")));
         assert!(!limits.check_auth(&ip("2001:db8:0:1:ffff::3")));
         assert!(limits.check_auth(&ip("2001:db8:0:2::1")));
+        // Behind a translator: each its own IPv4 address, however it comes in, though all are in one /64.
+        for last in 1..=9 {
+            assert!(limits.check_auth(&ip(&format!("64:ff9b::198.51.100.{last}"))));
+        }
+        assert!(limits.check_auth(&ip("2002:c633:6401:5::1"))); // 198.51.100.1
+        assert!(!limits.check_auth(&ip("198.51.100.1")));
+        // The translation prefix of a local network says nothing about the address in it.
+        assert!(limits.check_auth(&ip("64:ff9b:1::198.51.100.1")));
+        assert!(limits.check_auth(&ip("64:ff9b:1::198.51.100.2")));
+        assert!(!limits.check_auth(&ip("64:ff9b:1::198.51.100.3")));
     }
 }

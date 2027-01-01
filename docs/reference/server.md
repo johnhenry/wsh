@@ -595,13 +595,17 @@ see the Security model); `scrypt` is not available to a host that lives in a pag
 hash is yours to choose (WebCrypto offers PBKDF2, not scrypt or Argon2; use a high iteration count and a per-user salt); and the
 throttle's counters are per process.
 
-Failures are throttled per peer address (without the port, on both transports; an IPv4-mapped IPv6 address counts as
-the IPv4 address it wraps; override with `rateLimit.key`, e.g.
+Failures are throttled per peer address (without the port, on both transports; an IPv4-mapped, NAT64
+(`64:ff9b::/96`) or 6to4 address counts as the IPv4 address it carries, and the other IPv6 addresses of one `/64` count as one peer,
+because a single machine can use them all; override with `rateLimit.key`, e.g.
 read `x-forwarded-for` from `headers` behind a proxy): each connection gets one
 guess, a failed one is answered after `failureDelayMs`, and after
 `maxFailures` in `windowMs` the caller is locked out for `lockoutMs` -- the
 callback is not even consulted during lockout, so the right password does not
-get through either. The counter is in-process memory and per server.
+get through either. The limit also holds for guesses made at the same moment: no more passwords of one peer are checked at once
+than it has failures left, and further logins wait for their turn, up to 1,000 of them for up to 8 s (then `rate-limited`). So many users
+behind one address can log in at the same time. A check that throws is a failure; one that has not answered after 60 s counts as one
+until it answers. The counter is in-process memory and per server.
 
 ### Files: write and rename
 

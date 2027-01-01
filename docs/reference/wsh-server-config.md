@@ -63,7 +63,8 @@ An address is never widened. A host behind NAT can often be reached directly ove
 firewall, or set `bind`, if it is not meant to be reached from outside. Up to `rust-v0.44.0` the server listened on IPv4 only, as with `"0.0.0.0"`.
 
 An IPv4 client is shown and counted by its IPv4 address. The limit of logins, 5 in a minute, is for one IPv4 address, or for one IPv6
-network (`/64`), because a single machine can use every address in that.
+network (`/64`), because a single machine can use every address in that. A NAT64
+(`64:ff9b::/96`) or 6to4 address counts as the IPv4 address it carries.
 So everybody in one `/64` shares the limit, which can be all devices of a private network such as a VPN. There is no setting for it; devices that
 connect over IPv4, each with an address of its own, are counted one by one. The listeners that clients ask for (`-R`) are not affected:
 they have `[gateway] reverse_bind_addr`.

@@ -132,12 +132,26 @@ export function authMethods(auth) {
 }
 
 /**
+ * Logins of one key that may wait for a place, and how long: less than the 10 s that a client gives the answer. There is no bound over
+ * all keys: each that waits is an open connection, which takes far more memory than its place in the queue.
+ */
+const MAX_WAITING = 1000;
+const WAIT_MS = 8_000;
+/** A password check that has not answered after this long counts as a failure, until it does answer. */
+const CHECK_MS = 60_000;
+const MAX_KEYS = 10_000;
+
+/**
  * Failure throttle for password logins, keyed (by default) on the peer's
  * address. After `maxFailures` failures inside `windowMs` the key is locked
  * for `lockoutMs`, during which the password callback is not even called.
  * A success clears the key. In-memory and per-process, by design.
+ *
+ * Each check holds a place from before it starts (`take`) until its result is known, and there are only as many places as failures
+ * are left: guesses made at the same moment cannot all pass before the first has failed. A login that finds no place waits for one.
  */
 export class FailureLimiter {
+  /** @type {Map<string, { failures: number[], lockedUntil: number, checking: number, waiting: Set<(ok: boolean) => void> }>} */
   #entries = new Map();
   #now;
   constructor({ maxFailures = 5, windowMs = 60_000, lockoutMs = 60_000, now = Date.now } = {}) {
@@ -150,21 +164,87 @@ export class FailureLimiter {
   /** @returns {number} ms the key is still locked out (0 = free to try) */
   lockedFor(key) {
     const e = this.#entries.get(key);
-    if (!e) return 0;
-    const t = this.#now();
-    if (e.lockedUntil > t) return e.lockedUntil - t;
-    if (t - e.first > this.windowMs) this.#entries.delete(key);
-    return 0;
+    return e ? Math.max(0, e.lockedUntil - this.#now()) : 0;
   }
 
-  fail(key) {
-    const t = this.#now();
+  /**
+   * A place to check one password in. `end(ok)` gives it back, with the result: null when nothing was checked.
+   * @param {string} key
+   * @param {AbortSignal} [signal] - the client has gone: stop waiting
+   * @returns {Promise<{ end(ok: boolean | null): void } | null>} null: locked out, too many are waiting, or it took too long
+   */
+  async take(key, signal) {
+    if (signal?.aborted || this.lockedFor(key) > 0) return null;
+    const e = this.#entry(key);
+    if (e.waiting.size === 0 && this.#hasPlace(e)) return this.#place(key, e);
+    if (e.waiting.size >= MAX_WAITING) return null;
+    return new Promise((resolve) => {
+      const leave = () => done(false);
+      const timer = setTimeout(leave, WAIT_MS);
+      timer.unref?.();
+      const done = (ok) => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', leave);
+        e.waiting.delete(done);
+        resolve(ok ? this.#place(key, e) : null);
+      };
+      signal?.addEventListener('abort', leave, { once: true });
+      e.waiting.add(done);
+    });
+  }
+
+  #entry(key) {
     let e = this.#entries.get(key);
-    if (!e || t - e.first > this.windowMs) { e = { count: 0, first: t, lockedUntil: 0 }; this.#entries.set(key, e); }
-    e.count++;
-    if (e.count >= this.maxFailures) e.lockedUntil = t + this.lockoutMs;
-    if (this.#entries.size > 10_000) this.#entries.delete(this.#entries.keys().next().value);
+    if (e) return e;
+    e = { failures: [], lockedUntil: 0, checking: 0, waiting: new Set() };
+    this.#entries.set(key, e);
+    if (this.#entries.size > MAX_KEYS) {
+      for (const [k, old] of this.#entries) if (old !== e && old.checking === 0) { this.#entries.delete(k); break; }
+    }
+    return e;
   }
 
-  succeed(key) { this.#entries.delete(key); }
+  /** There is always one: after a lockout that is shorter than the window, one check at a time. */
+  #hasPlace(e) {
+    const t = this.#now();
+    while (e.failures.length && t - e.failures[0] >= this.windowMs) e.failures.shift();
+    return !(e.checking >= Math.max(1, this.maxFailures - e.failures.length));
+  }
+
+  #place(key, e) {
+    e.checking++;
+    let held = true;
+    let ended = false;
+    const giveBack = (ok) => {
+      if (held) {
+        held = false;
+        clearTimeout(timer);
+        e.checking--;
+        if (ok === false) this.#failed(e);
+      }
+      if (ok) { e.failures.length = 0; e.lockedUntil = 0; }
+      this.#next(key, e);
+    };
+    const timer = setTimeout(() => giveBack(false), CHECK_MS);
+    timer.unref?.();
+    return { end: (ok) => { if (!ended) { ended = true; giveBack(ok); } } };
+  }
+
+  #failed(e) {
+    const t = this.#now();
+    e.failures.push(t);
+    this.#hasPlace(e); // forgets the old ones
+    if (e.failures.length >= this.maxFailures) e.lockedUntil = t + this.lockoutMs;
+  }
+
+  /** Let those in that now have a place; nobody waits for the end of a lockout. */
+  #next(key, e) {
+    const locked = e.lockedUntil > this.#now();
+    for (const done of e.waiting) {
+      if (locked) done(false);
+      else if (this.#hasPlace(e)) done(true);
+      else break;
+    }
+    if (!locked && e.checking === 0 && e.failures.length === 0 && this.#entries.get(key) === e) this.#entries.delete(key);
+  }
 }

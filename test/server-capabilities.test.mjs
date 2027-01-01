@@ -77,7 +77,6 @@ describe('per-key capabilities on the Node host (#122, step two)', () => {
           logs: async (duplex) => { const w = duplex.writable.getWriter(); await w.write(new TextEncoder().encode('logs')); await w.close(); },
           db: async (duplex) => { await duplex.writable.getWriter().close(); },
         },
-        udp: { allow: ['*'] },
       },
       targets: { web: { exec: labelled('web') }, db: { exec: labelled('db') } },
       relay: { canRegister: () => true, canConnect: () => true },
