@@ -7,7 +7,7 @@ A security fix for npm hosts with password logins. The Rust programs are not aff
 ### Upgrading
 
 - **Update the npm package if several people log in to your host with passwords.** Nothing has to change in your code.
-- The failed logins of several users behind one address now add up, whoever logs in between. If many users reach your host through one proxy or VPN, `auth.rateLimit.key` can count in another way, for example by the address in `x-forwarded-for`.
+- The failed logins of several users behind one address now add up, whoever logs in between. If many users reach your host through one proxy or VPN, `auth.rateLimit.key` can count in another way, for example by the address your own proxy added to `x-forwarded-for` (a client can write the rest of that header).
 
 ### Security
 

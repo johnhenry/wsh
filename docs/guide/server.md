@@ -268,7 +268,11 @@ example to read `x-forwarded-for` behind a proxy). After `maxFailures` inside
 `windowMs` the caller is locked out for `lockoutMs`, and the callback is not
 even consulted during lockout, so the right password does not get through
 either. A successful login clears the failures of that user name only, so the
-failures of several users behind one address add up. The counter lives in
+failures of several users behind one address add up. With one failure left,
+logins are checked one at a time. In a key of your own, take from
+`x-forwarded-for` only the part your own proxy added (a client can write the
+rest), and bring a user name to the form your password check uses, for example
+lower case. The counter lives in
 process memory, per server. A host configured
 with only `password` refuses key logins, and vice versa.
 
