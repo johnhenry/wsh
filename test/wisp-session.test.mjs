@@ -379,7 +379,23 @@ describe('flow control', () => {
     }
   });
 
-  it('of the closed streams one with data to send goes last, and one whose destination closed makes room', async () => {
+  it('a closed stream whose destination closed makes room: the first may linger on', async () => {
+    const { dial, sockets } = silent();
+    const { c, cli } = await dcRelay(doc({ caps: { perClient: 2 } }), { dial });
+    await c.ready();
+    for (let id = 1; id <= 10; id++) {
+      c.connect(id, 'public.test', 443);
+      await tick(5);
+      cli.send(encodeWispClose(id, 2));
+      await tick(5);
+      if (id > 1) sockets[id - 1].destroy();
+      await tick(1);
+    }
+    assert.equal(sockets[0].destroyed, false);
+    cli.close();
+  });
+
+  it('of the closed streams one with data to send goes last, and none is refused', async () => {
     const { dial, sockets } = silent((n) => n !== 2);
     const { c, cli } = await dcRelay(doc({ caps: { perClient: 2 } }), { dial });
     await c.ready();
@@ -395,8 +411,6 @@ describe('flow control', () => {
     };
     for (let id = 1; id <= 4; id++) await next(id);
     assert.deepEqual(gone, [[false], [false, false], [false, true, false], [true, true, false, false]]);
-    for (let id = 5; id <= 10; id++) { sockets[id - 2].destroy(); await next(id); }
-    assert.equal(sockets[2].destroyed, false, 'the third: there was always room');
     assert.equal(c.packets.some((p) => p.type === 0x04), false, 'none is refused');
     cli.close();
   });
