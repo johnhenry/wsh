@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-`wsh-server` can be reached over IPv6, and `wsh keys | head` no longer crashes.
+`wsh-server` can be reached over IPv6, `wsh keys | head` no longer crashes, and `createWshServer` tells you about a misspelled option.
 
 ### Upgrading
 
@@ -18,6 +18,7 @@
 ### Added
 
 - `wsh-server`: `[server] bind` and `--bind` choose the address to listen on, for WebSocket and WebTransport. An address means that address only: `127.0.0.1` is this computer over IPv4, `0.0.0.0` every IPv4 address and no IPv6, `::` every IPv6 address and no IPv4. Without it: every address.
+- `createWshServer` warns about options it does not know, which it ignored without a word: `createWshServer: unknown option, ignored: "auth.autorize" (did you mean "auth.authorize"?)`. It is one Node warning per call, with the code `WSH_UNKNOWN_OPTION`, and looks into nested options too. It shows names, never values. Nothing is refused, so existing code works as before.
 
 ### Changed
 

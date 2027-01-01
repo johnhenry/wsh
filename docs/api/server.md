@@ -8,7 +8,7 @@ Every runtime export of `@johnhenry/wsh/server`: 10 names (9 with a doc comment,
 | --- | --- | --- | --- | --- |
 | `STREAM_ANNOUNCE` | constant | `'stream-announce'` | ServerHello feature: the host discovers client-opened exec data streams itself (no primer byte). | `src/server/connection.mjs` |
 | `createReverseHost` | function | `createReverseHost(options = {})` | A host that dials OUT to a relay and serves the operator it bridges to it, with the same exec / pty / fs / mcp backends `createWshServer` serves direct clients with. | `src/server/reverse-host.mjs` |
-| `createWshServer` | function | `createWshServer({ host = '127.0.0.1', port = 0, tls, auth, exec, pty, fs, hostKey, mcp, rpc, rpcMaxMessageByt…` | _No doc comment._ | `src/server/index.mjs` |
+| `createWshServer` | function | `createWshServer(options = {})` | _No doc comment._ | `src/server/index.mjs` |
 | `generateSelfSignedCertificate` | function | `generateSelfSignedCertificate({ hosts = ['localhost', '127.0.0.1', '::1'], validityDays = 13, now = new Date…` | A dependency-free self-signed ECDSA P-256 certificate fit for WebTransport's `serverCertificateHashes`. | `src/server/self-signed.mjs` |
 | `hashPassword` | function | `async hashPassword(password, opts = {})` | Hash a password for storage. | `src/server/password.mjs` |
 | `mcpServerAdapter` | function | `mcpServerAdapter(serverOrFactory)` | Expose an MCP `Server` (`@modelcontextprotocol/sdk`) over an `rpc` channel: `rpc: { mcp: mcpServerAdapter(server) }`. | `src/server/rpc.mjs` |

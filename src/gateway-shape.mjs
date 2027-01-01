@@ -12,11 +12,11 @@ export const OUTBOUND_METHODS = ['connectTcp', 'resolve', 'openUdp'];
 /** Does this network have a way to reach out (so that `allow` is required)? */
 export const reachesOut = (network) => OUTBOUND_METHODS.some((k) => typeof network?.[k] === 'function');
 
-/** Every key of a `gateway` option that names an injected network. A key outside it is a typo, not an option that silently does nothing. */
-const KNOWN_KEYS = new Set([
+/** Every key of a `gateway` option. One that names an injected network may have no other: that is a typo, not an option that silently does nothing. */
+export const GATEWAY_OPTIONS = [
   'allow', 'allowPrivate', 'maxConnections', 'maxBufferedBytes', 'maxClientBufferedBytes', 'connectTimeoutMs', 'halfCloseIdleMs', 'halfCloseProbeMs',
   'losslessClose', 'halfCloseProbeAnswers', 'halfCloseProbeRemoteMs', 'udpIdleMs', 'udp', 'dns', 'reverse', 'network', 'log', 'socks', 'unix', 'tcp', 'endpoints',
-]);
+];
 
 /**
  * Unknown keys and wrongly typed switches (`dns`, `reverse`, `udp`) of a gateway with a network, the same for every host that takes one.
@@ -25,7 +25,7 @@ const KNOWN_KEYS = new Set([
  * @param {string[]} [extraKeys] keys this host also takes (the reverse host's `trustRelayIdentity`)
  */
 export function checkGatewayOptions(gateway, who, extraKeys = []) {
-  for (const k of Object.keys(gateway)) if (!KNOWN_KEYS.has(k) && !extraKeys.includes(k)) throw new TypeError(`${who}: unknown gateway option "${k}"`);
+  for (const k of Object.keys(gateway)) if (!GATEWAY_OPTIONS.includes(k) && !extraKeys.includes(k)) throw new TypeError(`${who}: unknown gateway option "${k}"`);
   if (gateway.dns !== undefined && typeof gateway.dns !== 'boolean') throw new TypeError(`${who}: gateway.dns must be a boolean`);
   const objectOrBool = (v) => v === undefined || v === null || typeof v === 'boolean' || (typeof v === 'object' && !Array.isArray(v));
   if (!objectOrBool(gateway.udp)) throw new TypeError(`${who}: gateway.udp must be true, false or an options object`);

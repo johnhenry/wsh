@@ -23,6 +23,7 @@ import { normalizeGateway, createGatewaySession } from './gateway.mjs';
 import { createRpcHost, mcpServerAdapter } from './rpc.mjs';
 import { bindSocket } from './socket.mjs';
 import { resolveUsernamePattern } from './username.mjs';
+import { warnUnknownOptions } from './known-options.mjs';
 import { limitPongs } from '../wisp/replies.mjs';
 import { TLS_EXPORTER_LABEL, TLS_EXPORTER_LENGTH, CHANNEL_BINDING_KINDS } from '../channel-binding.mjs';
 
@@ -146,10 +147,12 @@ function drainedSocket(ws, socket) {
  * @param {(line: string) => void} [options.onLog]
  * @returns {{ listen(): Promise<{address: string, port: number}>, accept(socket: object, options?: object): Promise<{ close(): void }>, close(): Promise<void>, address(): ({address: string, port: number} | null) }}
  */
-export function createWshServer({
-  host = '127.0.0.1', port = 0, tls, auth, exec, pty, fs, hostKey, mcp, rpc, rpcMaxMessageBytes, rpcMaxInflight, sessions, sessionSecret, relay, extensions, gateway, webTransport, bindTimeoutMs = 3000, connectionTtlMs = 0, sealTimeoutMs = DEFAULT_SEAL_TIMEOUT_MS, loginTimeoutMs = DEFAULT_LOGIN_TIMEOUT_MS, requireChannelBinding = false, sealSession = false, onSealed, onLog = () => {},
-  onShare, onRefused, targets, requireTarget, usernamePattern,
-} = {}) {
+export function createWshServer(options = {}) {
+  const {
+    host = '127.0.0.1', port = 0, tls, auth, exec, pty, fs, hostKey, mcp, rpc, rpcMaxMessageBytes, rpcMaxInflight, sessions, sessionSecret, relay, extensions, gateway, webTransport, bindTimeoutMs = 3000, connectionTtlMs = 0, sealTimeoutMs = DEFAULT_SEAL_TIMEOUT_MS, loginTimeoutMs = DEFAULT_LOGIN_TIMEOUT_MS, requireChannelBinding = false, sealSession = false, onSealed, onLog = () => {},
+    onShare, onRefused, targets, requireTarget, usernamePattern,
+  } = options;
+  warnUnknownOptions(options);
   resolveUsernamePattern(usernamePattern, 'createWshServer');
   validateOnShare(onShare, 'createWshServer');
   validateOnRefused(onRefused, 'createWshServer');
