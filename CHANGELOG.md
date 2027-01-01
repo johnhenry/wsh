@@ -1,6 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.77.0 / Rust `rust-v0.44.0` (2027-01-01)
+
+The Rust `wsh` can make HTTP requests for a host (`wsh http-fetch`) and be a Wisp relay for web pages (`wsh wisp`), and uploads through the npm host arrive whole.
+
+### Upgrading
+
+- Nothing has to change in your code. Update the host for the gateway fix (npm) and the WISP tunnels (`wsh-server`), and the relay (`wsh-wisp`) for its new limits.
+- `wsh wisp` and `wsh-wisp` listen on your own computer: other programs and users of that computer can use the relay too, within its policy.
 
 ### Added
 
